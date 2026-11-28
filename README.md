@@ -1816,11 +1816,19 @@ A file that a row stored by that write holds, or the original the render read, i
 
 **The rule.** Such a file is deleted only when a fresh `loadMedia` after the write shows the media
 gone, or shows no preview row (of any Resizer or pipeline) and not the original naming its ref. Refs
-compare as JSON with sorted keys. A failed read keeps every file and logs their refs as a `warn`; a
-write that threw keeps them too, and its log line names the uploads it left unrecorded. A lagging
-read can only keep more files. The worker uses the reload it makes anyway to check that the task is
-complete. `generate()` reads once, and only when it has files to delete or a variant was refused.
-`generate({ persist: false })` stores nothing and deletes nothing.
+compare in their stored form (a `toJSON` is called with `'storageRef'`), as JSON with sorted keys
+and without a top-level `namespace`, so a ref with and without one names one file. A failed read
+keeps every file and logs their refs as a `warn`; a write that threw keeps them too, and its log
+line names the uploads it left unrecorded. A read that lags can keep more files, but it must come
+from the primary: a secondary that has not received a new media reads it as gone, and one that has
+not received a new original or row cannot show that it names the file, so keep the media model on
+the primary (Mongoose's default) in every process that runs the module. The worker uses the reload
+it makes anyway to check that the task is complete. `generate()` reads once, and only when it has
+files to delete or a variant was refused. `generate({ persist: false })` stores nothing and deletes
+nothing. Call `deleteMedia()`, and `generate()` for a media that already has previews, outside a
+database transaction: with Mongoose's `transactionAsyncLocalStorage` the module's reads and writes
+join the caller's transaction, a deleted file does not come back when it aborts, and the document
+and its rows do.
 
 **Inside the task.** Deletes run one at a time, awaited, inside the task or the `generate()` call: a
 delete that hangs holds the task, which can then end with `RESIZE_TASK_TIMEOUT`. A failed delete
@@ -1855,7 +1863,10 @@ catch it and the framework's `app.events` is a plain `EventEmitter`.
 
 A host that copies `previews` between documents, or adopts a preview as another media's original,
 sets `cleanup: false` and never calls `deleteMedia()`: the fresh read sees one media only, so the
-module would delete a file another document still names.
+module would delete a file another document still names. A preview file stays the module's to
+delete, whichever media adopts it: to make one an original, copy it to a new key and adopt the copy,
+because a task can delete it after a fresh read that came before the adoption was saved, and the
+`invalidate()` loop deletes every ref it returns.
 
 **Late writes.** A delivery past `taskTimeoutMs` keeps its variants running, and their write can
 come after a newer task's; `generate()` has no timer at all. An append never replaces a row: the
@@ -2404,7 +2415,7 @@ const refs = await getResizer().invalidate({ media: file, pipeline: 'photo' }); 
 for (const ref of refs) await getResizer().storage.delete?.(ref);
 ```
 
-- **Deleting a media:** delete the document first, then call
+- **Deleting a media:** delete the document first, committed, then call
   `resizer.deleteMedia({ media, originals? })` with the copy you loaded before. One `loadMedia` must
   find the media gone: a document still there throws `ResizeMediaError` `RESIZE_MEDIA_STILL_EXISTS`,
   a load that fails rejects, and either way nothing is deleted. A storage without `delete` throws

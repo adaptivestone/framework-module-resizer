@@ -430,7 +430,8 @@ still logged. See [Metrics](./README.md#metrics).
   own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
   media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
   document is gone. A host that copies `previews` between documents sets `cleanup: false` and never
-  calls `deleteMedia()`.
+  calls `deleteMedia()`. Never adopt a preview's own file as an original: copy it to a new key and
+  adopt the copy.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from
   a client's input: within the two configured buckets it would publish previews of someone else's
   object.

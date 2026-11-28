@@ -2,7 +2,9 @@
 // write that dropped it or never stored it, and a successful fresh `loadMedia` shows the media
 // gone, or no preview row and not the original naming that ref (compared by `refKey`). A
 // failed read keeps the file and logs its ref; a write that threw keeps it too, and the recorder
-// logs its ref. A lagging read can only keep more files.
+// logs its ref. A read that lags can keep more files, but only on the primary: a secondary that has
+// not received a new media reads it as gone, and one without a new original or row cannot show
+// that it names the file, so the media model must be read from the primary.
 // Callers pass only the candidates of a write that resolved: a write that threw yields none.
 // Internal: not exported from any entry.
 import type { ResizeStorage } from './contracts/storage.ts';
