@@ -288,6 +288,7 @@ describe('FrameworkMediaStore.replacePreviews', () => {
       returnDocument: 'before',
       updatePipeline: true,
       lean: true,
+      strictQuery: false,
     });
     assert.deepEqual(result, { stored: written, removed: [oldA, oldB] });
   });

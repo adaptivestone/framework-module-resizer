@@ -1461,6 +1461,27 @@ describe('MongoMediaStore.replacePreviews: a replace over changed rows is refuse
     assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
   });
 
+  test("a pair made of two seen pairs' halves refuses the write", async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a9', 'o1', 'e2')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A],
+        [signed(ID_A, 'a3', 'o1', 'e1')],
+        {
+          expected: [
+            signed(ID_A, 'a1', 'o1', 'e1'),
+            signed(ID_A, 'a2', 'o2', 'e2'),
+          ],
+        },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a9.webp' }]);
+  });
+
   test('a write that removes two identities, one of them changed, is refused whole', async () => {
     const store = mediaStore();
     const id = await newMedia([
@@ -1618,25 +1639,48 @@ describe('MongoMediaStore.replacePreviews: a replace over changed rows is refuse
     assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'x.webp' }]);
   });
 
-  // Mongoose casts what `$elemMatch` holds by the shape of `previews`, and under `strictQuery`
-  // (a framework host's global default) it drops the paths it does not know; the fence must reach
-  // MongoDB whole on every shape the store supports.
+  // Mongoose casts what `$elemMatch` holds by the shape of `previews`, and under `strictQuery` (a
+  // framework host's global default) it drops the paths it does not know, or throws. The fence
+  // must reach MongoDB whole on each shape the store supports: declared rows (the fragment), loose
+  // rows that declare neither signature, an array of Mixed, a plain array and a Mixed path. The
+  // setting is given where it governs that cast: on loose rows, their own schema.
   const rowFields = resizeMediaSchemaFragment.previews[0];
   for (const [shape, previews] of [
     ['the fragment', () => [rowFields]],
+    [
+      'loose rows',
+      (strictQuery) => [
+        new mongoose.Schema(
+          { identity: String, sizeKey: String },
+          { strict: false, strictQuery },
+        ),
+      ],
+    ],
     ['an array of Mixed', () => [{ type: 'Mixed' }]],
     ['a plain array', () => []],
     ['a Mixed path', () => ({ type: 'Mixed' })],
-  ] as [string, () => unknown][]) {
+  ] as [string, (strictQuery: true | 'throw') => unknown][]) {
     for (const strictQuery of [true, 'throw'] as const) {
-      test(`${shape}, strictQuery ${strictQuery}: a late replace is refused, and a legacy row matches as null`, async () => {
+      test(`${shape}, strictQuery ${strictQuery}: an unchanged row is replaced, a changed one is refused, and a legacy row matches as null`, async () => {
         const model = mediaModelWith(
           `Fence${shape.replaceAll(/[^A-Za-z]/g, '')}${strictQuery === true ? 'Strict' : 'Throw'}`,
-          previews(),
+          previews(strictQuery),
           { strictQuery },
         );
         const store = new MongoMediaStore({ model });
         const next = signed(ID_A, 'a3', 'o1', 'e1');
+
+        const unchanged = await newMedia(
+          [signed(ID_A, 'a1', 'o1', 'e1')],
+          model,
+        );
+        const applied = await store.replacePreviews(unchanged, [ID_A], [next], {
+          expected: [signed(ID_A, 'a1', 'o1', 'e1')],
+        });
+        assert.deepEqual(refs(applied.removed), [{ path: 'a1.webp' }]);
+        assert.deepEqual(refs(await storedPreviews(unchanged, model)), [
+          { path: 'a3.webp' },
+        ]);
 
         const changed = await newMedia([signed(ID_A, 'a2', 'o2', 'e2')], model);
         assert.deepEqual(

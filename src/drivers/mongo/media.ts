@@ -51,12 +51,15 @@ const ID_ONLY = { projection: { _id: 1 as const } };
 const BACKFILL_OPTIONS = { ...ID_ONLY, strictQuery: false as const };
 
 // A replacement reads the rows it removes from the document as it was before the write, in the
-// same write. Mongoose refuses an update pipeline unless `updatePipeline` is set.
+// same write. Mongoose refuses an update pipeline unless `updatePipeline` is set. `strictQuery:
+// false` keeps the fence whole on loose rows (`strict: false`) that declare neither signature:
+// `strictQuery` would drop both from the filter, refusing every replace, or throw.
 const PREVIEWS_BEFORE: MongoMediaUpdateOptions = {
   projection: { previews: 1 },
   returnDocument: 'before',
   updatePipeline: true,
   lean: true,
+  strictQuery: false,
 };
 
 // The rows a replacement writes: the first row per identity (a row without an identity cannot be
