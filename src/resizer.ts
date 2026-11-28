@@ -7,7 +7,7 @@
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
-import { hasDelete } from './cleanup.ts';
+import { deleteRefs, hasDelete } from './cleanup.ts';
 import defaultResizeConfig, { defaultCoordination } from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
@@ -26,9 +26,14 @@ import {
 import { createDecoderSet, type DecoderSet } from './decoderSet.ts';
 import { Dispatcher } from './dispatcher.ts';
 import { createEngine, verifyEngine } from './engineCheck.ts';
-import { ResizeConfigError, ResizeSetupError } from './errors.ts';
+import {
+  ResizeConfigError,
+  ResizeMediaError,
+  ResizeSetupError,
+} from './errors.ts';
 import { firstTime, logNeverThrow, messageText } from './helpers/log.ts';
 import { HookBus } from './hooks.ts';
+import { previewScope, requireMediaId } from './images.ts';
 import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { requireReplacePreviews } from './previewRecorder.ts';
@@ -45,6 +50,7 @@ import type {
   GenerateResult,
   InvalidateOpts,
   LazyPart,
+  MediaLike,
   Original,
   PrewarmOpts,
   PrewarmResult,
@@ -849,6 +855,51 @@ export class Resizer {
    */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
     return (await this.#services()).processor.invalidate(opts);
+  }
+
+  /**
+   * Only for a media whose document the host already deleted: delete the files `media` (the copy
+   * the host loaded before) names, this Resizer's previews of every pipeline, each distinct ref
+   * once, and the original only with `originals: 'delete'`. It ignores `cleanup`. One loadMedia
+   * must find the document gone: a document still there is RESIZE_MEDIA_STILL_EXISTS, a load that
+   * rejects rejects, and either way nothing is deleted. A storage without `delete(ref)` is
+   * RESIZE_STORAGE_DELETE_MISSING, before any load. A delete that rejects is returned in `failed`,
+   * never thrown. A task still running for the media finds it gone and deletes its own uploads.
+   */
+  async deleteMedia(opts: {
+    media: MediaLike;
+    originals?: 'retain' | 'delete';
+  }): Promise<{
+    deleted: StorageRef[];
+    failed: { ref: StorageRef; error: unknown }[];
+  }> {
+    await this.#services();
+    const storage = this.storage;
+    if (!hasDelete(storage)) {
+      throw new ResizeSetupError(
+        'resize: deleteMedia() needs a storage with delete(ref) — add delete() to the storage driver, or delete the files yourself',
+        { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
+      );
+    }
+    const mediaId = requireMediaId(opts.media);
+    if (await this.media.loadMedia(mediaId)) {
+      throw new ResizeMediaError(
+        `resize: deleteMedia() found media ${mediaId} still in the media store, so nothing was deleted — delete the document first, then call deleteMedia() with the copy you loaded before; for a media that stays, use invalidate()`,
+        { code: 'RESIZE_MEDIA_STILL_EXISTS', mediaId },
+      );
+    }
+    // A lean copy can hold `previews: null` or `original: null`.
+    const refs: StorageRef[] = [];
+    for (const row of opts.media.previews ?? []) {
+      if (row.storageRef != null && previewScope(row).resizer === this.name) {
+        refs.push(row.storageRef);
+      }
+    }
+    const original = opts.media.original?.storageRef;
+    if (opts.originals === 'delete' && original != null) {
+      refs.push(original);
+    }
+    return deleteRefs(storage, refs);
   }
 
   /** Store an untouched, byte-sniffed original. Does not create media or queue work. */

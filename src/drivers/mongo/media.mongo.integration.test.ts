@@ -1,8 +1,12 @@
 // MongoMediaStore against a real MongoDB: one stored preview row per preview identity, however
 // many workers render it, rows swapped by identity in one write (refused over rows whose
 // signatures changed since the task started), the preview metadata a row records, the startup
-// check for a media model without those fields, and the `model` / `getModel` options.
+// check for a media model without those fields, the `model` / `getModel` options, and
+// deleteMedia() while a worker uploads.
 import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { types } from 'node:util';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -20,6 +24,7 @@ import {
 import { makeImageConfig } from '../../testHelpers/resizeConfig.ts';
 import { workUntil } from '../../testHelpers/work.ts';
 import type { MediaLike, Preview, ResizeLogger } from '../../types.d.ts';
+import { LocalFsStorage } from '../fs.ts';
 import { MongoMediaStore, type MongoMediaStoreOptions } from './index.ts';
 import { resizeMediaSchemaFragment } from './mediaFragment.ts';
 
@@ -2843,6 +2848,97 @@ describe('a ref compared through BSON, on a driver that names files by their byt
     assert.equal(
       (after.storageRef as { key: string }).key,
       (fired[0].storageRef as { key: string }).key,
+    );
+  });
+});
+
+// The spec's end-to-end case: the host deletes the document and calls deleteMedia() with the copy it
+// loaded before, while a worker is uploading a preview of the same media. deleteMedia() deletes the
+// files the copy names; the task finds the media gone at its write and deletes its own upload.
+describe('deleteMedia() while a worker uploads', () => {
+  test('the document deleted while a worker uploads: after idle only the original is on disk', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'resize-delete-media-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const publicRoot = join(root, 'public');
+    const storage = new LocalFsStorage({
+      rootDir: publicRoot,
+      publicBaseUrl: '/m',
+    });
+    // Once armed, the next public upload first runs the hook.
+    let hook: (() => Promise<void>) | undefined;
+    const upload = storage.upload.bind(storage);
+    storage.upload = async (args) => {
+      if (hook && args.visibility === 'public') {
+        const run = hook;
+        hook = undefined;
+        await run();
+      }
+      return upload(args);
+    };
+    const webps = async () =>
+      (await readdir(publicRoot, { recursive: true })).filter((file) =>
+        file.endsWith('.webp'),
+      );
+    const logger: ResizeLogger = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    const tasks = new MemoryTaskQueue({
+      timing: { idlePollMs: 5, retryBackoffMs: { base: 5, max: 5 } },
+    });
+    const store = mediaStore();
+    const r = new Resizer({
+      config: makeImageConfig({ formats: ['webp'] }),
+      logger,
+      storage,
+      media: store,
+      tasks,
+    });
+    const png = await sharp({
+      create: {
+        width: 64,
+        height: 48,
+        channels: 3,
+        background: { r: 0, g: 120, b: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const original = await r.uploadOriginal({
+      body: png,
+      visibility: 'private',
+    });
+    const id = String((await Media().create({ original }))._id);
+    await r.generate({
+      media: (await store.loadMedia(id)) as MediaLike,
+      sizes: [{ width: 16, height: 16 }],
+    });
+    assert.equal((await webps()).length, 1, 'sanity check: one preview file');
+    const copy = (await Media().findById(id).lean()) as unknown as MediaLike;
+    let removed: Awaited<ReturnType<Resizer['deleteMedia']>> | undefined;
+    hook = async () => {
+      await Media().deleteOne({ _id: id });
+      removed = await r.deleteMedia({ media: copy });
+    };
+
+    await r.resolve({ media: copy, sizes: [{ width: 32, height: 32 }] });
+    await workUntil({ logger, resizers: [r] }, () =>
+      tasks.rows.every(
+        (row) => row.status === 'completed' || row.status === 'dead',
+      ),
+    );
+
+    assert.deepEqual(removed, {
+      deleted: [copy.previews?.[0]?.storageRef],
+      failed: [],
+    });
+    assert.deepEqual(await webps(), []);
+    await storage.download(original.storageRef);
+    // One delivery: the upload after the hook succeeded, and the task deleted it itself.
+    assert.deepEqual(
+      tasks.rows.map((row) => [row.status, row.attempts]),
+      [['completed', 1]],
     );
   });
 });
