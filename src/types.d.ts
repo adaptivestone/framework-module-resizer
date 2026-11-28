@@ -281,9 +281,12 @@ export interface GenerateResult {
   // The storage refs of the stored rows the write that stored `created` removed (one write): the
   // outdated rows, or a row of the same identity another worker stored meanwhile. Set only when
   // there are any, so never with `persist: false`. A ref a new row of that write or the original
-  // holds is left out, because that file is in use. Their files are not deleted: that is the host's
-  // job.
+  // holds is left out, because that file is in use. With cleanup on and a storage with delete(),
+  // the module deleted those files, except those in `undeleted` or kept on doubt.
   replaced?: StorageRef[];
+  // The refs the cleanup could not delete (each logged); set only when there are any. See README
+  // Deleting files.
+  undeleted?: StorageRef[];
 }
 
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.

@@ -5,13 +5,15 @@
 // be left out because another worker stored the same identity first, or because the media is
 // gone. A row left out for a fresh row of another worker is covered; one left out for a row with
 // other signatures is blocked, so the variant is not covered and its task retries (the retry
-// replaces that row). A failed write is logged with the uploads no row points at and returned as
-// the result's `failure`, beside what the store kept before it failed (an earlier write of the
-// same persist, or the part a failed append stored), so the caller can tell which variants were
-// stored before it rethrows. It renders nothing and fires no observer: the Processor fires
-// onPreviewGenerated over the rows it returns, and onPreviewReplaced over those it removed.
-// rowsNotKept() and rowsWithoutIdentity() are the worker's later check that the rows a reload holds
-// under each written storageRef are the rows that were written.
+// replaces that row). A replace the store refused, and an appended row left out when the reload
+// that would tell why failed, are refused: written, not confirmed stored. A failed write is logged
+// with the uploads no row points at and returned as the result's `failure`, beside what the store
+// kept before it failed (an earlier write of the same persist, or the part a failed append
+// stored), so the caller can tell which variants were stored before it rethrows. It renders
+// nothing and fires no observer: the Processor fires onPreviewGenerated over the rows it returns,
+// and onPreviewReplaced over those it removed. rowsNotKept() and rowsWithoutIdentity() are the
+// worker's later check that the rows a reload holds under each written storageRef are the rows
+// that were written.
 import type { Catalog } from './catalog.ts';
 import type { MediaStore, ReplacedPreviews } from './contracts/media.ts';
 import { ResizeSetupError } from './errors.ts';
@@ -326,9 +328,10 @@ export interface RecordResult {
   // Identities left out because the media store holds them in a row with other signatures: not
   // covered, so the task fails and its retry replaces that row.
   blocked: string[];
-  // Identities of the replacement rows the media store refused to write: its replace stored and
-  // removed nothing while the reload shows the media (or the reload failed), so the stored rows of
-  // those identities changed since the render started. Not covered.
+  // Identities written but not confirmed stored: a replace the media store refused (it stored and
+  // removed nothing while the reload shows the media, or the reload failed, so the stored rows of
+  // those identities changed since the render started), or an append it left out whose reload
+  // failed. Not covered.
   refused: string[];
   // The stored rows the replacement removed.
   removed: Preview[];
@@ -399,6 +402,7 @@ export class PreviewRecorder {
         }
         result.alreadyStored = appended.alreadyStored;
         result.blocked = appended.blocked;
+        result.refused = appended.refused;
       }
       if (replacements.length > 0) {
         const replaced = await this.#replace(
@@ -410,7 +414,7 @@ export class PreviewRecorder {
         for (const p of replaced.stored) {
           kept.add(p);
         }
-        result.refused = replaced.refused;
+        result.refused = [...result.refused, ...replaced.refused];
         result.removed = replaced.removed;
       }
     } catch (error) {
@@ -465,12 +469,15 @@ export class PreviewRecorder {
       originDims: { width: number; height: number } | undefined;
       kept: Set<Preview>;
     },
-  ): Promise<Pick<RecordResult, 'stored' | 'alreadyStored' | 'blocked'>> {
+  ): Promise<
+    Pick<RecordResult, 'stored' | 'alreadyStored' | 'blocked' | 'refused'>
+  > {
     const { catalog, logger, media: mediaStore } = this.#deps;
     const { pending, backfillDims, originDims } = opts;
     const identity = (p: Preview): string => this.#identity(scope, p);
     const alreadyStored: string[] = [];
     const blocked: string[] = [];
+    const refused: string[] = [];
     const stored = await mediaStore
       .appendPreviews(mediaId, appends, backfillDims)
       .catch(async (err: unknown) => {
@@ -530,10 +537,12 @@ export class PreviewRecorder {
       if (reloaded === null) {
         this.#warnGone(mediaId, leftOut);
       } else if (reloaded === undefined) {
-        // A failed reload cannot say why: the rows are neither covered nor blocked.
+        // A failed reload cannot say why: the rows are neither covered nor blocked, but refused,
+        // written and not confirmed stored.
         logger.warn(
           `resize: the media store left out ${leftOut.length} preview(s) for media ${mediaId}, and the media could not be reloaded to tell why; uploaded but not recorded storage refs: ${describeRefs(leftOut)}`,
         );
+        refused.push(...leftOut.map(identity));
       } else {
         const recorded = catalog.storedIdentities(reloaded, scope);
         const fresh = catalog.freshIdentities(reloaded, scope, originDims);
@@ -563,6 +572,7 @@ export class PreviewRecorder {
       stored: appends.filter((p) => kept.has(identity(p))),
       alreadyStored,
       blocked,
+      refused,
     };
   }
 

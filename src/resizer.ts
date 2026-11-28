@@ -525,6 +525,7 @@ export class Resizer {
           logger: this.logger,
           name: this.name,
           metrics: this.#boundMetrics,
+          cleanup: this.#cleanup(),
         }),
       };
       this.onServicesBuilt();

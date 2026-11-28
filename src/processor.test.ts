@@ -60,6 +60,7 @@ import { Processor, type ProcessorDeps } from './processor.ts';
 import { processorOf, Resizer, resetResizerForTests } from './resizer.ts';
 import { encodeSignature, previewOrigin } from './signatures.ts';
 import {
+  docMedia,
   fakeMedia,
   MemoryTaskQueue,
   memoryLocks,
@@ -6664,6 +6665,424 @@ describe('variant metrics', () => {
       ),
       taskId: 'task-7',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The cleanup: after its persist, the worker (on its coverage read) and generate() (on one read
+// of its own) delete the files the write left unreferenced, then fire onPreviewReplaced. After a
+// refused replace, coverage and eager's failed count come from that read.
+// ---------------------------------------------------------------------------
+
+describe('cleanup after the persist', () => {
+  const scope = { resizer: 'default', pipeline: 'default' };
+  const dims = { width: 64, height: 48 };
+  const oldRef = { bucket: 'previews', key: 'old' };
+  // Every Processor below shares this config, so it builds identities and signatures.
+  const base = processorDeps();
+  const identityOf = (v: MissingPreview) => base.catalog.identity(scope, v);
+  const ten = variant({
+    sizeKey: '10x10',
+    requestedWidth: 10,
+    requestedHeight: 10,
+  });
+  const thirty = variant({
+    sizeKey: '30x30',
+    requestedWidth: 30,
+    requestedHeight: 30,
+  });
+
+  /** A stored row of `v` with no signatures: stale, so a render replaces it. */
+  function staleRow(
+    v: MissingPreview = variant(),
+    storageRef: Preview['storageRef'] = oldRef,
+  ): Preview {
+    return {
+      identity: identityOf(v),
+      storageRef,
+      sizeKey: v.sizeKey,
+      format: 'jpeg',
+      contentType: 'image/jpeg',
+    };
+  }
+
+  /** A row of `v` stored with this config's signatures (another worker's): fresh. */
+  function freshRow(v: MissingPreview, key: string): Preview {
+    const doc = stampFresh(
+      mediaDoc({
+        original: dims,
+        previews: [staleRow(v, { bucket: 'previews', key })],
+      }),
+      { config: base.config },
+    );
+    return (doc.previews ?? [])[0];
+  }
+
+  /**
+   * A Processor over one media document (docMedia) whose storage records every delete, with the
+   * loads counted and the deletes and onPreviewReplaced taps in one `events` list.
+   */
+  function cleanupWorld(opts: { cleanup?: boolean; previews?: Preview[] }) {
+    const deps = processorDeps();
+    if (opts.cleanup !== undefined) {
+      deps.cleanup = opts.cleanup;
+    }
+    const { logger, logs } = recordingLogger();
+    deps.logger = logger;
+    const doc = mediaDoc({ original: dims, previews: opts.previews });
+    const store = docMedia(new Map([['m1', doc]]));
+    let loads = 0;
+    const load = store.loadMedia;
+    store.loadMedia = async (id) => {
+      loads += 1;
+      return load(id);
+    };
+    deps.media = store;
+    const events: string[] = [];
+    const deleted: string[] = [];
+    const { storage, uploads } = makeStorage(redPng);
+    storage.delete = async (ref) => {
+      deleted.push(refKey(ref));
+      events.push(`delete:${refKey(ref)}`);
+    };
+    deps.storage = storage;
+    deps.hooks.add('onPreviewReplaced', (row) => {
+      events.push(`replaced:${refKey((row as Preview).storageRef)}`);
+    });
+    return {
+      deps,
+      doc,
+      store,
+      storage,
+      uploads,
+      deleted,
+      events,
+      logs,
+      loads: () => loads,
+    };
+  }
+
+  test('the worker deletes a replaced file after its coverage read, then fires onPreviewReplaced', async () => {
+    const w = cleanupWorld({ previews: [staleRow()] });
+    let loadsAtDelete = -1;
+    const remove = w.storage.delete;
+    w.storage.delete = async (ref) => {
+      loadsAtDelete = w.loads();
+      await remove?.(ref);
+    };
+    await new Processor(w.deps).processTask(task({ previews: [variant()] }));
+    assert.deepEqual(w.events, ['delete:old', 'replaced:old']);
+    // Task start, then the coverage read; the delete waits for the second.
+    assert.equal(w.loads(), 2);
+    assert.equal(loadsAtDelete, 2);
+    assert.deepEqual(w.deleted, ['old']);
+  });
+
+  test('generate() reads the media once, and only when it has files to delete', async () => {
+    const sizes = [{ width: 20, height: 20 }];
+    const fresh = cleanupWorld({});
+    const first = await new Processor(fresh.deps).generate({
+      media: structuredClone(fresh.doc),
+      sizes,
+    });
+    assert.equal(first.created.length, 1);
+    assert.equal(fresh.loads(), 0);
+    assert.deepEqual(fresh.deleted, []);
+
+    const stale = cleanupWorld({ previews: [staleRow()] });
+    const result = await new Processor(stale.deps).generate({
+      media: structuredClone(stale.doc),
+      sizes,
+    });
+    assert.equal(result.created.length, 1);
+    assert.equal(stale.loads(), 1);
+    assert.deepEqual(stale.deleted, ['old']);
+    assert.deepEqual(stale.events, ['delete:old', 'replaced:old']);
+    assert.deepEqual(result.replaced, [oldRef]);
+    assert.equal('undeleted' in result, false);
+  });
+
+  test('a thrown append deletes nothing', async () => {
+    const w = cleanupWorld({});
+    w.store.appendPreviews = async () => {
+      throw new Error('db');
+    };
+    await assert.rejects(
+      () => new Processor(w.deps).processTask(task({ previews: [variant()] })),
+      /db/,
+    );
+    assert.equal(w.uploads.length, 1);
+    assert.deepEqual(w.deleted, []);
+  });
+
+  test('a failed fresh read deletes nothing and logs what it kept', async () => {
+    const w = cleanupWorld({});
+    w.store.appendPreviews = async () => [];
+    let calls = 0;
+    w.store.loadMedia = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return w.doc;
+      }
+      throw new Error('read');
+    };
+    await assert.rejects(
+      () => new Processor(w.deps).processTask(task({ previews: [variant()] })),
+      /read/,
+    );
+    assert.deepEqual(w.deleted, []);
+    const [upload] = w.uploads;
+    assert.ok(upload);
+    const kept = w.logs.warn.filter((args) =>
+      /could not reload media m1/.test(String(args[0])),
+    );
+    assert.equal(kept.length, 1);
+    assert.ok(String(kept[0][0]).includes(upload.key));
+  });
+
+  test('a ref another row or the original names is never deleted', async () => {
+    // (a) The store leaves the upload out, but its fresh read holds a row of another Resizer
+    // under the same ref (its keys in another order).
+    const a = cleanupWorld({});
+    a.store.appendPreviews = async (_id, previews) => {
+      a.doc.previews = [
+        {
+          identity: 'other:default:20x20:jpeg:none',
+          resizer: 'other',
+          storageRef: {
+            key: refKey(previews[0].storageRef),
+            bucket: 'previews',
+          },
+          sizeKey: '20x20',
+          format: 'jpeg',
+          contentType: 'image/jpeg',
+        },
+      ];
+      return [];
+    };
+    // The cleanup runs first and keeps the file; then the store check compares the left-out row
+    // with the other Resizer's row under its ref, and fails the task.
+    await assert.rejects(
+      () => new Processor(a.deps).processTask(task({ previews: [variant()] })),
+      { code: 'RESIZE_MEDIA_ROW_NOT_KEPT' },
+    );
+    assert.equal(a.uploads.length, 1);
+    assert.deepEqual(a.deleted, []);
+
+    // (b) A stale row that names the original's file: replaced, but never deleted or reported.
+    const b = cleanupWorld({
+      previews: [staleRow(variant(), { key: 'uploads/orig' })],
+    });
+    const result = await new Processor(b.deps).generate({
+      media: structuredClone(b.doc),
+      sizes: [{ width: 20, height: 20 }],
+    });
+    assert.equal(result.created.length, 1);
+    assert.deepEqual(b.deleted, []);
+    assert.equal('replaced' in result, false);
+  });
+
+  test('a failed delete is returned in undeleted and logged; the new row stays', async () => {
+    const w = cleanupWorld({ previews: [staleRow()] });
+    w.storage.delete = async (ref) => {
+      throw new Error(`denied ${refKey(ref)}`);
+    };
+    const result = await new Processor(w.deps).generate({
+      media: structuredClone(w.doc),
+      sizes: [{ width: 20, height: 20 }],
+    });
+    assert.deepEqual(result.undeleted, [oldRef]);
+    assert.equal(result.created.length, 1);
+    assert.deepEqual(
+      (w.doc.previews ?? []).map((row) => row.storageRef),
+      [result.created[0].storageRef],
+    );
+    const failed = w.logs.warn.filter((args) =>
+      /could not delete/.test(String(args[0])),
+    );
+    assert.equal(failed.length, 1);
+  });
+
+  test('cleanup: false, or a 0.4 media store and a storage without delete, keep 0.4 behaviour', async () => {
+    const sizes = [{ width: 20, height: 20 }];
+    const off = cleanupWorld({ cleanup: false, previews: [staleRow()] });
+    const offResult = await new Processor(off.deps).generate({
+      media: structuredClone(off.doc),
+      sizes,
+    });
+    assert.equal(off.loads(), 0);
+    assert.deepEqual(off.deleted, []);
+    assert.deepEqual(off.events, ['replaced:old']);
+    assert.deepEqual(offResult.replaced, [oldRef]);
+
+    // A store written to the 0.4 contract (three arguments) over a storage without delete().
+    const deps = processorDeps();
+    let loads = 0;
+    const rows = new Map([['m1', [staleRow()]]]);
+    deps.media = fakeMedia({
+      load: async () => {
+        loads += 1;
+        return mediaDoc({ original: dims, previews: rows.get('m1') });
+      },
+      previews: rows,
+    });
+    assert.equal(deps.storage.delete, undefined);
+    const result = await new Processor(deps).generate({
+      media: mediaDoc({ original: dims, previews: [staleRow()] }),
+      sizes,
+    });
+    assert.equal(result.created.length, 1);
+    assert.deepEqual(result.replaced, [oldRef]);
+    assert.equal('undeleted' in result, false);
+    assert.equal(loads, 0);
+  });
+
+  test('coverage after a refused replace comes from the fresh read alone', async () => {
+    const w = cleanupWorld({
+      previews: [freshRow(ten, 'y-at-start'), staleRow()],
+    });
+    w.store.loadMedia = async () => structuredClone(w.doc);
+    // Another worker replaced the rows meanwhile: its fresh row of 20x20 is all the media holds.
+    w.store.replacePreviews = async () => {
+      w.doc.previews = [freshRow(variant(), 'x-other-worker')];
+      return { stored: [], removed: [] };
+    };
+    const err = await new Processor(w.deps)
+      .processTask(task({ previews: [variant(), ten] }))
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    // 0.4 counted 10x10 from the rows at task start, and completed.
+    assert.ok(err instanceof ResizeGenerateError);
+    assert.equal(err.code, 'RESIZE_WORKER_INCOMPLETE');
+    assert.deepEqual(err.missing, [identityOf(ten)]);
+    assert.equal(w.uploads.length, 1);
+    assert.deepEqual(w.deleted, [w.uploads[0].key]);
+  });
+
+  test('generate() counts each refused variant the fresh read does not show fresh in failed', async () => {
+    const tenRef = { bucket: 'previews', key: 'old-ten' };
+    const w = cleanupWorld({ previews: [staleRow(), staleRow(ten, tenRef)] });
+    // Another worker stored a fresh 20x20 meanwhile; 10x10 is still the stale row, and 30x30 is
+    // the row this call appended.
+    w.store.replacePreviews = async () => {
+      const appended = (w.doc.previews ?? []).filter(
+        (row) => row.identity === identityOf(thirty),
+      );
+      w.doc.previews = [
+        freshRow(variant(), 'x-other-worker'),
+        staleRow(ten, tenRef),
+        ...appended,
+      ];
+      return { stored: [], removed: [] };
+    };
+    const result = await new Processor(w.deps).generate({
+      media: structuredClone(w.doc),
+      sizes: [
+        { width: 20, height: 20 },
+        { width: 10, height: 10 },
+        { width: 30, height: 30 },
+      ],
+    });
+    assert.deepEqual(
+      result.created.map((row) => row.sizeKey),
+      ['30x30'],
+    );
+    assert.equal(result.failed, 1);
+    const kept = refKey(result.created[0].storageRef);
+    assert.equal(w.uploads.length, 3);
+    assert.deepEqual(
+      [...w.deleted].sort(),
+      w.uploads
+        .map((upload) => upload.key)
+        .filter((key) => key !== kept)
+        .sort(),
+    );
+  });
+
+  test('a left-out append whose reload failed is refused: the worker counts only the fresh read and does not compare the row', async () => {
+    const w = cleanupWorld({ previews: [freshRow(ten, 'y-at-start')] });
+    w.store.appendPreviews = async () => [];
+    let calls = 0;
+    w.store.loadMedia = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return structuredClone(w.doc);
+      }
+      if (calls === 2) {
+        throw new Error('reload');
+      }
+      // Another worker's 20x20 row, made with other settings, holds the upload's ref (a store
+      // that names files by their bytes): stale, and no store that lost a field.
+      const theirs = stampFresh(
+        mediaDoc({
+          original: dims,
+          previews: [staleRow(variant(), { ...oldRef, key: w.uploads[0].key })],
+        }),
+        {
+          config: makeImageConfig({
+            formats: ['jpeg'],
+            encode: { formats: { jpeg: { quality: 11 } } },
+          }),
+        },
+      );
+      return theirs;
+    };
+    const err = await new Processor(w.deps)
+      .processTask(task({ previews: [variant(), ten] }))
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    assert.equal(calls, 3);
+    // 10x10 was fresh at task start, but the fresh read does not hold it.
+    assert.ok(err instanceof ResizeGenerateError);
+    assert.equal(err.code, 'RESIZE_WORKER_INCOMPLETE');
+    assert.deepEqual(
+      [...err.missing].sort(),
+      [identityOf(ten), identityOf(variant())].sort(),
+    );
+    // The other worker's row names the file, so it is kept.
+    assert.deepEqual(w.deleted, []);
+  });
+
+  test('generate() counts a left-out append whose reload failed in failed, unless the fresh read shows it fresh', async () => {
+    const sizes = [
+      { width: 20, height: 20 },
+      { width: 30, height: 30 },
+    ];
+    for (const shown of [false, true]) {
+      const w = cleanupWorld({});
+      // The store keeps 30x30 and leaves 20x20 out; the reload that would tell why fails.
+      w.store.appendPreviews = async (_id, previews) =>
+        previews.filter((row) => row.sizeKey === '30x30');
+      let calls = 0;
+      w.store.loadMedia = async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error('reload');
+        }
+        return mediaDoc({
+          original: dims,
+          previews: shown ? [freshRow(variant(), 'x-other-worker')] : [],
+        });
+      };
+      const result = await new Processor(w.deps).generate({
+        media: structuredClone(w.doc),
+        sizes,
+      });
+      assert.equal(calls, 2);
+      assert.deepEqual(
+        result.created.map((row) => row.sizeKey),
+        ['30x30'],
+      );
+      assert.equal(result.failed, shown ? 0 : 1, `shown: ${shown}`);
+      const leftOut = w.uploads.find(
+        (upload) => upload.key !== refKey(result.created[0].storageRef),
+      );
+      assert.deepEqual(w.deleted, [leftOut?.key]);
+    }
   });
 });
 

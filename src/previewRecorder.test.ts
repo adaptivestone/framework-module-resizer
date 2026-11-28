@@ -373,7 +373,7 @@ test('record() passes opts.expected to replacePreviews', async () => {
   assert.equal(calls[1].length, 3);
 });
 
-test('a left-out append whose reload fails is neither already stored nor blocked', async () => {
+test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {
   const media = fakeMedia({
     load: async () => {
       throw new Error('db down');
@@ -387,7 +387,7 @@ test('a left-out append whose reload fails is neither already stored nor blocked
   assert.deepEqual(result.stored, []);
   assert.deepEqual(result.alreadyStored, []);
   assert.deepEqual(result.blocked, []);
-  assert.deepEqual(result.refused, []);
+  assert.deepEqual(result.refused, [mine.identity]);
   assert.equal(logs.warn.length, 1);
   assert.match(String(logs.warn[0][0]), /could not be reloaded to tell why/);
   assert.match(String(logs.warn[0][0]), /mine\.jpg/);
