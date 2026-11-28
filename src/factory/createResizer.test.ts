@@ -418,6 +418,14 @@ test('image settings merge over the package defaults', async () => {
   );
 });
 
+test('cleanup in a createResizer config reaches the Resizer config', () => {
+  const resizer = createResizer(
+    { formats: ['webp'], cleanup: false },
+    { storage: memoryStorage().storage, media: fakeMedia() },
+  );
+  assert.equal(resizer.config.cleanup, false);
+});
+
 test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINATION_INVALID from verify() and prewarm()', async () => {
   const drivers = () => ({
     storage: { memory: memoryStorageDriver() },

@@ -220,6 +220,12 @@ function validateRequiredResizeConfigFields(
       'RESIZE_CONFIG_INVALID',
     );
   }
+  if (root.cleanup !== undefined && typeof root.cleanup !== 'boolean') {
+    invalid(
+      'resize config: `cleanup` must be true or false',
+      'RESIZE_CONFIG_INVALID',
+    );
+  }
 }
 
 /**

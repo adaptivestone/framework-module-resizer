@@ -1,0 +1,187 @@
+// The one rule for every automatic delete: a candidate file is deleted only when the fresh read
+// after the write shows the media gone, or no preview row and not the original naming it. A failed
+// read or a ref that cannot be read keeps every candidate; a delete that rejects is logged and
+// returned.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  type CleanupArgs,
+  type DeletableStorage,
+  deleteRefs,
+  deleteUnreferenced,
+} from './cleanup.ts';
+import { memoryStorage } from './testHelpers/fakes.ts';
+import type { MediaLike, ResizeLogger, StorageRef } from './types.d.ts';
+
+function recordingLogger() {
+  const logs: Record<'info' | 'warn' | 'error', unknown[][]> = {
+    info: [],
+    warn: [],
+    error: [],
+  };
+  const logger: ResizeLogger = {
+    info: (...args) => void logs.info.push(args),
+    warn: (...args) => void logs.warn.push(args),
+    error: (...args) => void logs.error.push(args),
+  };
+  return { logger, logs };
+}
+
+/** A storage with `delete` holding the files a, b and c, a recording logger, and the base args. */
+function world(opts: { withDelete?: boolean } = { withDelete: true }) {
+  const memory = memoryStorage(opts);
+  for (const key of ['a', 'b', 'c']) {
+    memory.files.set(key, Buffer.from(key));
+  }
+  const { logger, logs } = recordingLogger();
+  const args: CleanupArgs = {
+    storage: memory.storage,
+    logger,
+    enabled: true,
+    who: 'resize worker',
+    mediaId: 'm1',
+    candidates: [{ key: 'a' }, { key: 'b' }],
+    fresh: null,
+  };
+  return { ...memory, logs, args };
+}
+
+const keyOf = (ref: StorageRef) => (ref as { key: string }).key;
+
+test('a media that is gone: every candidate is deleted, each once', async () => {
+  const { args, deleted, files, logs } = world();
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'b' }, { key: 'a' }],
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['a', 'b']);
+  assert.deepEqual([...files.keys()], ['c']);
+  assert.deepEqual(logs.warn, []);
+});
+
+test('a ref any preview row or the original names is kept, whatever its key order', async () => {
+  const { args, deleted, logs } = world();
+  const fresh = {
+    original: { storageRef: { key: 'a' } },
+    previews: [
+      {
+        resizer: 'other',
+        pipeline: 'x',
+        storageRef: { bucket: 'p', key: 'b' },
+        sizeKey: '10x10',
+        format: 'jpeg',
+        contentType: 'image/jpeg',
+      },
+    ],
+  } as MediaLike;
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'b', bucket: 'p' }, { key: 'c' }],
+    fresh,
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['c']);
+  assert.deepEqual(logs, { info: [], warn: [], error: [] });
+});
+
+test('a failed or skipped read keeps every candidate and logs their refs', async () => {
+  const { args, deleted, logs } = world();
+  const failed = await deleteUnreferenced({ ...args, fresh: undefined });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(logs.warn.length, 1);
+  const line = String(logs.warn[0][0]);
+  assert.match(line, /could not reload media m1/);
+  assert.ok(line.includes('"a"'), line);
+  assert.ok(line.includes('"b"'), line);
+});
+
+test('a row whose ref cannot be read keeps every candidate', async () => {
+  const { args, deleted, logs } = world();
+  const fresh = {
+    previews: [
+      {
+        storageRef: { n: 1n },
+        sizeKey: '10x10',
+        format: 'jpeg',
+        contentType: 'image/jpeg',
+      },
+    ],
+  } as MediaLike;
+  const failed = await deleteUnreferenced({ ...args, fresh });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /cannot be read/);
+});
+
+test('a delete that rejects is logged and returned; the others still run', async () => {
+  const { args, storage, deleted, logs } = world();
+  const inner = storage.delete;
+  assert.ok(inner);
+  const denied = new Error('denied');
+  storage.delete = async (ref) => {
+    if (keyOf(ref) === 'a') {
+      throw denied;
+    }
+    return inner(ref);
+  };
+  const failed = await deleteUnreferenced(args);
+  assert.deepEqual(failed, [{ key: 'a' }]);
+  assert.deepEqual(deleted, ['b']);
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /could not delete/);
+  assert.equal(logs.warn[0][1], denied);
+});
+
+test('deleteRefs starts no delete once stop is aborted', async () => {
+  // A storage whose delete of 'a' aborts the controller.
+  const stopping = () => {
+    const { storage, files } = world();
+    const inner = storage.delete;
+    assert.ok(inner);
+    const ctl = new AbortController();
+    const aborting: DeletableStorage = Object.assign(storage, {
+      delete: async (ref: StorageRef) => {
+        await inner(ref);
+        if (keyOf(ref) === 'a') {
+          ctl.abort();
+        }
+      },
+    });
+    return { storage: aborting, files, ctl };
+  };
+  const refs = [{ key: 'a' }, { key: 'b' }];
+
+  const stopped = stopping();
+  assert.deepEqual(
+    await deleteRefs(stopped.storage, refs, stopped.ctl.signal),
+    { deleted: [{ key: 'a' }], failed: [] },
+  );
+  assert.ok(stopped.files.has('b'));
+
+  const free = stopping();
+  assert.deepEqual(await deleteRefs(free.storage, refs), {
+    deleted: refs,
+    failed: [],
+  });
+  assert.deepEqual([...free.files.keys()], ['c']);
+});
+
+test('off, or a storage without delete: nothing is deleted or logged', async () => {
+  const off = world();
+  assert.deepEqual(
+    await deleteUnreferenced({ ...off.args, enabled: false }),
+    [],
+  );
+  assert.deepEqual(off.deleted, []);
+  assert.equal(off.files.size, 3);
+  assert.deepEqual(off.logs, { info: [], warn: [], error: [] });
+
+  const without = world({});
+  assert.equal(without.storage.delete, undefined);
+  assert.deepEqual(await deleteUnreferenced(without.args), []);
+  assert.equal(without.files.size, 3);
+  assert.deepEqual(without.logs, { info: [], warn: [], error: [] });
+});

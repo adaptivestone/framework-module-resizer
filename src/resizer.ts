@@ -7,6 +7,7 @@
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
+import { hasDelete } from './cleanup.ts';
 import defaultResizeConfig, { defaultCoordination } from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
@@ -25,7 +26,7 @@ import {
 import { createDecoderSet, type DecoderSet } from './decoderSet.ts';
 import { Dispatcher } from './dispatcher.ts';
 import { createEngine, verifyEngine } from './engineCheck.ts';
-import { ResizeSetupError } from './errors.ts';
+import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { firstTime, logNeverThrow, messageText } from './helpers/log.ts';
 import { HookBus } from './hooks.ts';
 import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
@@ -98,6 +99,9 @@ export interface ResizerOptions {
   engine?: ImageEngine; // resizes and encodes; default SharpEngine. Pass it in every process that renders or calls verify(). Not part of encodeSig.
   // Initial taps — each name infers its typed signature (single fn or array); hook() adds more.
   hooks?: HookTaps;
+  // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
+  // `cleanup`, else true); `false` keeps 0.4 behaviour.
+  cleanup?: boolean;
 }
 
 // Constructed Resizers by name (see src/registry.ts).
@@ -234,6 +238,10 @@ export class Resizer {
   #coordination: Coordination | undefined;
   // The Dispatcher was built or its failure changed after the Reader was built.
   #readerStale = false;
+  // The `cleanup` option, which wins over the config's; and whether verify() has warned that
+  // cleanup is on over a storage without delete.
+  readonly #cleanupOption: boolean | undefined;
+  #warnedNoDelete = false;
 
   static {
     // processorOf(), tasksPartOf(), taskCoordinationOf(), verifyServicesOf(), verifyRouteOf() and
@@ -301,6 +309,12 @@ export class Resizer {
         { code: 'RESIZE_METRICS_INVALID', retryable: false },
       );
     }
+    if (opts.cleanup !== undefined && typeof opts.cleanup !== 'boolean') {
+      throw new ResizeConfigError('resize: `cleanup` must be true or false', {
+        code: 'RESIZE_CONFIG_INVALID',
+      });
+    }
+    this.#cleanupOption = opts.cleanup;
     // Validate before registering, so a bad config never claims the name and a corrected
     // retry succeeds.
     const config = opts.config ?? defaultResizeConfig;
@@ -628,6 +642,14 @@ export class Resizer {
   }
 
   /**
+   * Whether this Resizer deletes the files its writes leave unreferenced: the option, else the
+   * config's `cleanup`, else true.
+   */
+  #cleanup(): boolean {
+    return this.#cleanupOption ?? this.config.cleanup ?? true;
+  }
+
+  /**
    * Optional startup check: load the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
    * task queue without gatesByTask that is not a router); run the media store's verify() and check
@@ -642,7 +664,8 @@ export class Resizer {
    * that rejects for a task queue that cannot be used (the read path degrades instead). The worker
    * runs the same checks for the queue names it consumes. It also logs a warning when
    * `upload.maxBytes` is above `limits.sourceBytes`: the stricter limit wins, since a task could
-   * never read a larger stored file, so the host's larger number silently does nothing.
+   * never read a larger stored file, so the host's larger number silently does nothing. Once per
+   * Resizer, it warns when `cleanup` is on and the storage has no `delete(ref)`.
    */
   async verify(): Promise<void> {
     await this.#verifyServices(undefined);
@@ -650,6 +673,12 @@ export class Resizer {
     if (upload.maxBytes > limits.sourceBytes) {
       this.logger.warn(
         `resize: upload.maxBytes (${upload.maxBytes}) is above limits.sourceBytes (${limits.sourceBytes}), so uploadOriginal() refuses a larger body with RESIZE_ORIGINAL_TOO_LARGE — raise limits.sourceBytes to accept it, or lower upload.maxBytes`,
+      );
+    }
+    if (!this.#warnedNoDelete && this.#cleanup() && !hasDelete(this.storage)) {
+      this.#warnedNoDelete = true;
+      this.logger.warn(
+        'resize: the storage has no delete(ref), so the preview files that writes replace or leave unrecorded are not deleted — add delete() to the storage driver (only if every upload() returns a new ref), or set cleanup: false',
       );
     }
     if (this.tasks) {

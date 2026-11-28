@@ -340,6 +340,8 @@ export interface ResizeConfig {
   // Variants processed in parallel per queued task or generate() call. Default 4; keep
   // concurrency × the worker's Sharp concurrency ≈ CPU cores.
   concurrency: number;
+
+  cleanup?: boolean; // default true; see README Deleting files
 }
 
 // Queue timing: a task queue's timing (MongoTaskQueue / SqsTaskQueue `timing`; in a framework host,

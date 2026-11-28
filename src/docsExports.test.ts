@@ -174,6 +174,7 @@ const TASK_PATH = [
   'helpers/raster.ts',
   'plan.ts',
   'previewRecorder.ts',
+  'cleanup.ts',
   'catalog.ts',
   'freshness.ts',
   'images.ts',

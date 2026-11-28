@@ -667,6 +667,13 @@ test('invalid storage or queues sections are config errors', async () => {
   }
 });
 
+test("a config file's cleanup reaches the Resizer config", async () => {
+  installApp({ resize: { ...makeResizeConfig(), cleanup: false } });
+  const resizer = new FrameworkResizer({ storage });
+  await resizer.ready();
+  assert.equal(resizer.config.cleanup, false);
+});
+
 test('configName selects the config file, including its media model', async () => {
   const { asked } = installApp({
     resizeListings: makeResizeConfig({
