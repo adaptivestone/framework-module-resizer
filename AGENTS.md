@@ -87,7 +87,7 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Nothing is read from the framework until first use, so this file can be imported statically
    anywhere, even before `Server.init()`. Options win over the config: `storage`, `media`, `locks`,
    `tasks` (`false` = eager only), `coordination`, `logger`, `events`, `config`, `configName`,
-   `queueName`, `name`, `decoders`, `engine`, `drivers`, `metrics`; see
+   `queueName`, `name`, `decoders`, `engine`, `drivers`, `metrics`, `cleanup`; see
    [Drivers](./README.md#drivers). `decoders` and `engine` are passed in code in every process that
    renders or calls `verify()`. With `queues` on several backends, `resizer.tasks` is a
    `RoutingTaskQueue`: ask `carrierOf(resizer.tasks, name)` for a name's backend, and do not test
@@ -327,21 +327,32 @@ import { resizeMediaPaths } from '@adaptivestone/framework-module-resize/framewo
 File.find().select(['mediaType', ...resizeMediaPaths]);
 ```
 
-Remove a media's stored previews. `invalidate` never deletes files and never queues: delete the
-returned refs yourself. New bytes under the same `original.storageRef` and at the same size are not
-detected as stale, so call it after such a replacement:
+Remove a media's stored previews. `invalidate` deletes no file and never queues: delete the
+returned refs with `await getResizer().storage.delete?.(ref)` (a storage without `delete` keeps
+them; never the non-optional call, which fails to compile in a strict host). New bytes under the
+same `original.storageRef` and at the same size are not detected as stale, so call it after such a
+replacement:
 
 ```ts
 const refs = await getResizer().invalidate({ media: fileDoc, pipeline: 'default' }); // omit pipeline: every pipeline
-// delete each ref's object with your own storage client; the next read or prewarm() queues new ones
+for (const ref of refs) await getResizer().storage.delete?.(ref); // the next read or prewarm() queues new ones
+```
+
+Delete a media's files after its document, with the copy you loaded before
+([Operations](./README.md#operations), **Deleting a media**):
+
+```ts
+await File.deleteOne({ _id: fileDoc._id }); // the document first
+const { failed } = await getResizer().deleteMedia({ media: fileDoc }); // originals: 'delete' removes the original too
 ```
 
 Hooks are typed — register at construction (`hooks:`) or later via `getResizer().hook(name, fn)`.
 Waterfalls (read path, real `ctx`): `resolveSizes`, `beforeEnqueue`, `formatPublicUrls`.
 Observers (worker side, and for the first two `generate()` too): `onPreviewGenerated`,
 `onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. Do not wait in an
-observer, and delete old files from `onPreviewReplaced` or a sweep only as
-[Freshness](./README.md#freshness) says.
+observer. With `cleanup` on (the default) the module deletes a replaced row's file itself, once a
+fresh read shows no row names it, before `onPreviewReplaced` fires; delete from that observer or a
+sweep only with `cleanup: false`, as [Deleting files](./README.md#deleting-files) says.
 
 Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant
 on that size's pixels, after the resize and before the encode; both take a `Raster` and return a
@@ -414,8 +425,11 @@ still logged. See [Metrics](./README.md#metrics).
   `import '../resizer.ts'`.
 - SVG originals stay private, and no original is ever served, so uploaded SVG markup never reaches a
   reader. The module does not sanitize SVG markup.
-- Deleting storage objects is the HOST's job: the module only appends rows, `invalidate` only removes
-  rows and returns their refs, and `onPreviewReplaced` reports each row a write replaced.
+- On its own, the module deletes only files it created: replaced and unrecorded previews, once a
+  fresh read shows no row names them (`cleanup: false` keeps them). For a live media the host
+  deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the document is gone.
+  A host that copies `previews` between documents sets `cleanup: false` and never calls
+  `deleteMedia()`.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from
   a client's input: within the two configured buckets it would publish previews of someone else's
   object.
