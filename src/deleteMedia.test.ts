@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { afterEach, mock, test } from 'node:test';
 import { ResizeMediaError, ResizeSetupError } from './errors.ts';
 import { Resizer, resetResizerForTests } from './resizer.ts';
-import { fakeMedia, memoryStorage, silentLogger } from './testHelpers/fakes.ts';
-import type { MediaLike, Preview } from './types.d.ts';
+import { fakeMedia, memoryStorage } from './testHelpers/fakes.ts';
+import type { MediaLike, Preview, ResizeLogger } from './types.d.ts';
 
 afterEach(resetResizerForTests);
 
@@ -39,8 +39,8 @@ const copy = (): MediaLike => ({
 });
 
 /**
- * A Resizer (named `name`, default 'default') over a storage holding o, p1, p2 and q1, and a media
- * store whose load is `load`.
+ * A Resizer (named `name`, default 'default') over a storage holding o, p1, p2 and q1, a media
+ * store whose load is `load`, and a logger that keeps every `warn` line in `warns`.
  */
 function world(
   opts: {
@@ -55,14 +55,20 @@ function world(
     memory.files.set(key, Buffer.from(key));
   }
   const load = mock.fn(opts.load ?? (async () => null));
+  const warns: string[] = [];
+  const logger: ResizeLogger = {
+    info() {},
+    warn: (message) => void warns.push(String(message)),
+    error() {},
+  };
   const r = new Resizer({
     ...(opts.name === undefined ? {} : { name: opts.name }),
     ...(opts.cleanup === undefined ? {} : { cleanup: opts.cleanup }),
-    logger: silentLogger,
+    logger,
     storage: memory.storage,
     media: fakeMedia({ load }),
   });
-  return { ...memory, load, r };
+  return { ...memory, load, r, warns };
 }
 
 const fileKeys = (files: Map<string, Buffer>) => [...files.keys()].sort();
@@ -180,14 +186,16 @@ const sharingOriginal = (): MediaLike => ({
   ],
 });
 
-test("'retain' never deletes the original through a preview row that names its ref", async () => {
-  const { r, deleted, files } = world();
+test("'retain' never deletes the original through a preview row that names its ref, and logs nothing", async () => {
+  const { r, deleted, files, warns } = world();
 
   const result = await r.deleteMedia({ media: sharingOriginal() });
 
   assert.deepEqual(result, { deleted: [{ key: 'p1' }], failed: [] });
   assert.deepEqual(deleted, ['p1']);
   assert.ok(files.has('o'));
+  // The retained original is not doubt.
+  assert.deepEqual(warns, []);
 });
 
 test("'delete' deletes an original that a preview row also names, once", async () => {
@@ -206,7 +214,7 @@ test("'delete' deletes an original that a preview row also names, once", async (
   assert.equal(files.has('o'), false);
 });
 
-test("'retain' keeps a preview file whose ref cannot be compared with the original's", async () => {
+test("'retain' keeps, and logs, a preview file whose ref cannot be compared with the original's", async () => {
   // A preview ref that cannot be encoded as JSON (a bigint) may name the original: kept.
   const own = world();
   const preview = await own.r.deleteMedia({
@@ -221,6 +229,8 @@ test("'retain' keeps a preview file whose ref cannot be compared with the origin
   });
   assert.deepEqual(preview, { deleted: [{ key: 'p1' }], failed: [] });
   assert.deepEqual(own.deleted, ['p1']);
+  assert.equal(own.warns.length, 1);
+  assert.match(own.warns[0], /1 preview file\(s\) of media m1 are kept/);
   resetResizerForTests();
 
   // An original ref that cannot be encoded: no preview can be told apart from it, so all are kept.
@@ -234,6 +244,9 @@ test("'retain' keeps a preview file whose ref cannot be compared with the origin
   });
   assert.deepEqual(kept, { deleted: [], failed: [] });
   assert.deepEqual(original.deleted, []);
+  assert.equal(original.warns.length, 1);
+  assert.match(original.warns[0], /1 preview file\(s\) of media m1 are kept/);
+  assert.match(original.warns[0], /"p1"/);
 });
 
 test('a null row in previews is skipped; the other rows are deleted', async () => {
@@ -251,7 +264,7 @@ test('a null row in previews is skipped; the other rows are deleted', async () =
   });
 });
 
-test("a Resizer deletes only its own rows: 'other' deletes q1, and a row stored without its resizer is the default Resizer's", async () => {
+test("a Resizer named 'other' deletes only its own row q1, and leaves a row stored without `resizer`", async () => {
   const { r, deleted } = world({ name: 'other' });
   const { resizer: _resizer, ...legacy } = row('p2', DEFAULT);
   const media = copy();
@@ -263,7 +276,7 @@ test("a Resizer deletes only its own rows: 'other' deletes q1, and a row stored 
   assert.deepEqual(deleted, ['q1']);
 });
 
-test('a row without a storageRef is skipped', async () => {
+test('a row without a storageRef is skipped, and the default Resizer deletes a row stored without `resizer`', async () => {
   const { r, deleted } = world();
   const { storageRef: _storageRef, ...noRef } = row('p2', DEFAULT);
   const { resizer: _resizer, ...legacy } = row('p1', DEFAULT);

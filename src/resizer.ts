@@ -36,7 +36,7 @@ import { HookBus } from './hooks.ts';
 import { previewScope, requireMediaId } from './images.ts';
 import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { requireReplacePreviews } from './previewRecorder.ts';
+import { describeRef, requireReplacePreviews } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
 import { prewarmFailure, Reader } from './reader.ts';
 import { Registry } from './registry.ts';
@@ -894,6 +894,7 @@ export class Resizer {
     const retainOriginal = opts.originals !== 'delete' && original != null;
     const originalKey = original != null ? refKey(original) : undefined;
     const refs: StorageRef[] = [];
+    const doubtful: StorageRef[] = [];
     for (const row of opts.media.previews ?? []) {
       const ref = row?.storageRef;
       if (ref == null || previewScope(row).resizer !== this.name) {
@@ -903,15 +904,23 @@ export class Resizer {
       // canonical JSON is kept, and so is any ref when either cannot be encoded (kept on doubt).
       if (retainOriginal) {
         const key = refKey(ref);
-        if (
-          key === undefined ||
-          originalKey === undefined ||
-          key === originalKey
-        ) {
+        if (key === undefined || originalKey === undefined) {
+          doubtful.push(ref);
+          continue;
+        }
+        if (key === originalKey) {
           continue;
         }
       }
       refs.push(ref);
+    }
+    if (doubtful.length > 0) {
+      logNeverThrow(
+        this.logger,
+        `resize deleteMedia: ${doubtful.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${doubtful.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
+        undefined,
+        'warn',
+      );
     }
     if (opts.originals === 'delete' && original != null) {
       refs.push(original);
