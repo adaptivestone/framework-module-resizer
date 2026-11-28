@@ -4,7 +4,7 @@
 // `S3Client` on first
 // I/O use — unless the host brings its own via `opts.client`. `publicUrl` is PURE (no client,
 // no I/O — the read path calls it). Credentials are NEVER options — they resolve via the
-// standard AWS provider chain.
+// standard AWS provider chain. `delete` needs `s3:DeleteObject` on the role.
 //
 // SUBPATH-ONLY ENTRY: `@aws-sdk/client-s3` stays a plain import at the top of this module. This is
 // safe precisely because this driver is NOT re-exported from the main package entry — hosts import
@@ -18,6 +18,7 @@
 // key a bucket already holds (`validateStoredKey`), since a real library's keys hold clients' file
 // names. The SDK encodes such a key itself; `publicUrl` builds a string, so it encodes it here.
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   type GetObjectCommandOutput,
   PutObjectCommand,
@@ -361,6 +362,22 @@ export class S3Storage extends ResizeStorage {
     const bytes = await stream.transformToByteArray();
     // A view: the SDK's array is this call's alone, and a copy would hold the object once more.
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  // The ref checks of `download`, then one DeleteObject. AWS answers a missing key with success;
+  // an S3-compatible store that throws NoSuchKey instead is success too. Anything else stays raw.
+  async delete(ref: StorageRef): Promise<void> {
+    const { bucket, key } = this.#ref(ref);
+    try {
+      await this.#getClient().send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: key }),
+      );
+    } catch (err) {
+      if ((err as { name?: unknown } | null)?.name === 'NoSuchKey') {
+        return;
+      }
+      throw err;
+    }
   }
 
   // PURE string building — no SDK, no I/O (called on the read path). Three forms:

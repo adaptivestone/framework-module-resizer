@@ -696,13 +696,16 @@ export function fakeDatabaseParts(
 
 /**
  * Storage in memory: files by key, refs are `{ key }`, public URLs are `/m/<key>`. `files` is open
- * for assertions.
+ * for assertions. With `withDelete`, `storage.delete` removes the key's file (a missing key is
+ * success) and pushes the key to `deleted`; without it, the storage has no `delete`.
  */
-export function memoryStorage(): {
+export function memoryStorage(opts: { withDelete?: boolean } = {}): {
   storage: ResizeStorage;
   files: Map<string, Buffer>;
+  deleted: string[];
 } {
   const files = new Map<string, Buffer>();
+  const deleted: string[] = [];
   const keyOf = (ref: StorageRef) => (ref as { key: string }).key;
   const storage: ResizeStorage = {
     download: async (ref) => {
@@ -718,7 +721,13 @@ export function memoryStorage(): {
     },
     publicUrl: (ref) => `/m/${keyOf(ref)}`,
   };
-  return { storage, files };
+  if (opts.withDelete) {
+    storage.delete = async (ref) => {
+      files.delete(keyOf(ref));
+      deleted.push(keyOf(ref));
+    };
+  }
+  return { storage, files, deleted };
 }
 
 /** A storage driver whose `fromConfig` builds a new memoryStorage(), kept in `built`. */

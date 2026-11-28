@@ -566,6 +566,49 @@ describe('S3Storage', () => {
     assert.match(url, /users\/u1\/originals\/a.jpg/);
     assert.match(url, /X-Amz-Expires=900/);
   });
+
+  test("delete sends one DeleteObject with the ref's bucket and key", async () => {
+    const { client, sent } = fakeClient();
+    const s3 = new S3Storage({
+      bucketPublic: 'pub',
+      bucketPrivate: 'priv',
+      client,
+    });
+    await s3.delete({ bucket: 'pub', key: 'previews/a.webp' });
+    assert.deepEqual(
+      sent.map((c) => [c.constructor.name, c.input]),
+      [['DeleteObjectCommand', { Bucket: 'pub', Key: 'previews/a.webp' }]],
+    );
+  });
+
+  test('delete of a missing key is success; any other failure stays raw', async () => {
+    const missing = Object.assign(new Error('x'), { name: 'NoSuchKey' });
+    await rejectingWith(missing).delete({ bucket: 'pub', key: 'k' });
+    const err = Object.assign(new Error('denied'), { name: 'AccessDenied' });
+    await assert.rejects(
+      rejectingWith(err).delete({ bucket: 'pub', key: 'k' }),
+      (thrown: unknown) => {
+        assert.equal(thrown, err);
+        return true;
+      },
+    );
+  });
+
+  test('delete refuses a ref outside the two buckets before any request', async () => {
+    const { client, sent } = fakeClient();
+    const s3 = new S3Storage({
+      bucketPublic: 'pub',
+      bucketPrivate: 'priv',
+      client,
+    });
+    await assert.rejects(
+      s3.delete({ bucket: 'other', key: 'a' }),
+      (e: unknown) =>
+        e instanceof ResizeSecurityError &&
+        e.code === 'RESIZE_S3_BUCKET_NOT_ALLOWED',
+    );
+    assert.deepEqual(sent, []);
+  });
 });
 
 describe('S3Storage.fromConfig', () => {

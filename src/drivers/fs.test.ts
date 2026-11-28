@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -357,6 +358,64 @@ describe('LocalFsStorage', () => {
       () => s.publicUrl({ path: 'previews/a#b.jpg', visibility: 'public' }),
       /invalid logical key/,
     );
+  });
+
+  test('delete removes a public and a private object; one already gone is success', async (t) => {
+    const root = await fresh();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const storage = new LocalFsStorage({
+      rootDir: join(root, 'public'),
+      publicBaseUrl: '/m',
+    });
+    const pub = await storage.upload(uploadArgs('a.jpg', 'public'));
+    const priv = await storage.upload(uploadArgs('o.jpg', 'private'));
+    await storage.delete(pub);
+    await storage.delete(priv);
+    await assert.rejects(readFile(join(root, 'public', 'a.jpg')), {
+      code: 'ENOENT',
+    });
+    await assert.rejects(readFile(join(root, 'public-private', 'o.jpg')), {
+      code: 'ENOENT',
+    });
+    await storage.delete(pub); // gone
+    await storage.delete({ path: 'never.jpg', visibility: 'public' }); // never existed
+  });
+
+  test('delete checks a ref as download does: a traversal or a symlink out of the root deletes nothing', async (t) => {
+    const root = await fresh();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const storage = new LocalFsStorage({
+      rootDir: join(root, 'public'),
+      publicBaseUrl: '/m',
+    });
+    const traversal = { path: '../x.jpg', visibility: 'public' } as const;
+    const downloadCode = await storage.download(traversal).then(
+      () => assert.fail('download accepted a traversal'),
+      (err: unknown) => {
+        assert.ok(err instanceof ResizeSecurityError);
+        return err.code;
+      },
+    );
+    await assert.rejects(
+      storage.delete(traversal),
+      (err: unknown) =>
+        err instanceof ResizeSecurityError && err.code === downloadCode,
+    );
+
+    await mkdir(join(root, 'public'));
+    await mkdir(join(root, 'outside'));
+    const secret = join(root, 'outside', 'secret.jpg');
+    await writeFile(secret, 'secret');
+    const link = join(root, 'public', 'link.jpg');
+    await symlink(secret, link);
+    await assert.rejects(
+      storage.delete({ path: 'link.jpg', visibility: 'public' }),
+      (err: unknown) =>
+        err instanceof ResizeSecurityError &&
+        err.code === 'RESIZE_FS_PATH_TRAVERSAL',
+    );
+    assert.equal(await readFile(secret, 'utf8'), 'secret');
+    await lstat(link);
   });
 });
 

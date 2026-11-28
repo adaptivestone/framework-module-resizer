@@ -1,5 +1,12 @@
 // Local filesystem driver. Each persisted ref identifies both a relative path and its root.
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { DriverContext } from '../contracts/drivers.ts';
 import {
@@ -202,6 +209,27 @@ export class LocalFsStorage extends ResizeStorage {
           `resize fs: object not found: ${parsed.path}`,
           { code: 'RESIZE_STORAGE_NOT_FOUND', cause: err },
         );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * The checks of `download`, then unlink: a refused ref deletes nothing, and a missing object is
+   * success.
+   */
+  async delete(ref: StorageRef): Promise<void> {
+    const parsed = this.#ref(ref);
+    const root =
+      parsed.visibility === 'private' ? this.#privateRootDir : this.#rootDir;
+    const abs = resolveInsideRoot(root, parsed.path);
+    try {
+      await assertRealPathInsideRoot(root, abs);
+      await unlink(abs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return;
       }
       throw err;
     }
