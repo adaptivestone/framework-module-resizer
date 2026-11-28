@@ -116,6 +116,22 @@ test('a row whose ref cannot be read keeps every candidate', async () => {
   assert.match(String(logs.warn[0][0]), /cannot be read/);
 });
 
+test('a candidate whose own ref cannot be read is kept and logged; the others still go', async () => {
+  const { args, deleted, files, logs } = world();
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'c', n: 1n }],
+    fresh: { previews: [] },
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['a']);
+  assert.ok(files.has('c'));
+  assert.equal(logs.warn.length, 1);
+  const line = String(logs.warn[0][0]);
+  assert.match(line, /media m1/);
+  assert.match(line, /kept because their storage ref cannot be read/);
+});
+
 test('a delete that rejects is logged and returned; the others still run', async () => {
   const { args, storage, deleted, logs } = world();
   const inner = storage.delete;

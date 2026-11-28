@@ -122,11 +122,23 @@ export async function deleteUnreferenced(
         `a preview row or the original of media ${mediaId} has a storage ref that cannot be read`,
       );
     }
-    // A candidate whose own ref cannot be encoded cannot be compared, so it is kept.
+    // A candidate whose own ref cannot be encoded cannot be compared, so it is kept, and logged.
+    const unreadable: StorageRef[] = [];
     toDelete = candidates.filter((ref) => {
       const key = refKey(ref);
+      if (key === undefined) {
+        unreadable.push(ref);
+      }
       return key !== undefined && !named.has(key);
     });
+    if (unreadable.length > 0) {
+      logNeverThrow(
+        logger,
+        `${who}: ${unreadable.length} preview file(s) of media ${mediaId} are kept because their storage ref cannot be read: storage refs ${describeRefs(unreadable)}`,
+        undefined,
+        'warn',
+      );
+    }
   }
   const { failed } = await deleteRefs(storage, toDelete, args.detached);
   for (const { ref, error } of failed) {
