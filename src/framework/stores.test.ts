@@ -165,9 +165,10 @@ describe('FrameworkMediaStore.appendPreviews', () => {
       // No identity: stored unconditionally.
       [{ _id: 'm1' }, { $push: { previews: legacy } }],
     ]);
-    // Only the id comes back, not the whole media document per preview.
+    // Only the id comes back, not the whole media document per preview, and the filter is kept
+    // whole whatever the schema's strictQuery says.
     for (const opts of options) {
-      assert.deepEqual(opts, { projection: { _id: 1 } });
+      assert.deepEqual(opts, { projection: { _id: 1 }, strictQuery: false });
     }
   });
 

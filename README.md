@@ -961,9 +961,9 @@ dimensions are appended with `findOneAndUpdate`, one write per preview plus one 
 so the media model's `findOneAndUpdate` middleware runs for each; the document it receives has only
 `_id`, and is `null` when the preview was already stored or the media is gone, or, for a backfill,
 when the pair is already stored. A model-shaped `MongoMediaModel` gets `$or`, `$not` and `$type` in
-the backfill's filter, and `strictQuery: false` in its options. `replacePreviews`
-(which `invalidate` uses) is one `findOneAndUpdate` with an update pipeline, an array update, and
-`{ updatePipeline: true, returnDocument: 'before', lean: true, projection: { previews: 1 }, strictQuery: false }`, so a
+the backfill's filter, and `strictQuery: false` in the options of each of these writes.
+`replacePreviews` (which `invalidate` uses) is one `findOneAndUpdate` with an update pipeline, an
+array update, and `{ updatePipeline: true, returnDocument: 'before', lean: true, projection: { previews: 1 }, strictQuery: false }`, so a
 custom model-shaped `MongoMediaModel` must accept an update pipeline, and a `findOneAndUpdate`
 middleware on the media model also sees that call and must accept an array update. With `expected`
 (every replace of the worker and `generate()`), its filter also holds `$nor`, `$elemMatch` and

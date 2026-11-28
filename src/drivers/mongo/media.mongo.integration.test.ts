@@ -1645,10 +1645,11 @@ describe('MongoMediaStore.replacePreviews: a replace over changed rows is refuse
   });
 
   // Mongoose casts what `$elemMatch` holds by the shape of `previews`, and under `strictQuery` (a
-  // framework host's global default) it drops the paths it does not know, or throws. The fence
-  // must reach MongoDB whole on each shape the store supports: declared rows (the fragment), loose
-  // rows that declare neither signature, an array of Mixed, a plain array and a Mixed path. The
-  // setting is given where it governs that cast: on loose rows, their own schema.
+  // framework host's global default) it drops the paths it does not know, or throws. The fence,
+  // and the identity filter of an append, must reach MongoDB whole on each shape the store
+  // supports: declared rows (the fragment), loose rows that declare neither signature, loose rows
+  // that declare no identity either, an array of Mixed, a plain array and a Mixed path. The setting
+  // is given where it governs that cast: on loose rows, their own schema.
   const rowFields = resizeMediaSchemaFragment.previews[0];
   for (const [shape, previews] of [
     ['the fragment', () => [rowFields]],
@@ -1661,17 +1662,45 @@ describe('MongoMediaStore.replacePreviews: a replace over changed rows is refuse
         ),
       ],
     ],
+    [
+      'loose rows without identity',
+      (strictQuery) => [
+        new mongoose.Schema(
+          { sizeKey: String },
+          { strict: false, strictQuery },
+        ),
+      ],
+    ],
     ['an array of Mixed', () => [{ type: 'Mixed' }]],
     ['a plain array', () => []],
     ['a Mixed path', () => ({ type: 'Mixed' })],
   ] as [string, (strictQuery: true | 'throw') => unknown][]) {
     for (const strictQuery of [true, 'throw'] as const) {
-      test(`${shape}, strictQuery ${strictQuery}: an unchanged row is replaced, a changed one is refused, and a legacy row matches as null`, async () => {
-        const model = mediaModelWith(
+      const shapeModel = () =>
+        mediaModelWith(
           `Fence${shape.replaceAll(/[^A-Za-z]/g, '')}${strictQuery === true ? 'Strict' : 'Throw'}`,
           previews(strictQuery),
           { strictQuery },
         );
+
+      test(`${shape}, strictQuery ${strictQuery}: an append of a stored identity stores nothing`, async () => {
+        const model = shapeModel();
+        const store = new MongoMediaStore({ model });
+        const id = await newMedia([], model);
+        const first = signed(ID_A, 'a1', 'o1', 'e1');
+
+        assert.deepEqual(await store.appendPreviews(id, [first]), [first]);
+        assert.deepEqual(
+          await store.appendPreviews(id, [signed(ID_A, 'a2', 'o1', 'e1')]),
+          [],
+        );
+        assert.deepEqual(refs(await storedPreviews(id, model)), [
+          { path: 'a1.webp' },
+        ]);
+      });
+
+      test(`${shape}, strictQuery ${strictQuery}: an unchanged row is replaced, a changed one is refused, and a legacy row matches as null`, async () => {
+        const model = shapeModel();
         const store = new MongoMediaStore({ model });
         const next = signed(ID_A, 'a3', 'o1', 'e1');
 

@@ -45,10 +45,14 @@ export interface MongoMediaStoreOptions {
   logger?: ResizeLogger; // default: console
 }
 
-// Each append asks for the matched document's id only, not the whole media document.
-const ID_ONLY = { projection: { _id: 1 as const } };
-
-const BACKFILL_OPTIONS = { ...ID_ONLY, strictQuery: false as const };
+// Each append write asks for the matched document's id only, not the whole media document.
+// `strictQuery: false` keeps its filter whole: on loose rows (`strict: false`) that do not declare
+// `identity`, `strictQuery` would drop the identity check, storing a second row of an identity, or
+// throw.
+const APPEND_OPTIONS = {
+  projection: { _id: 1 as const },
+  strictQuery: false as const,
+};
 
 // A replacement reads the rows it removes from the document as it was before the write, in the
 // same write. Mongoose refuses an update pipeline unless `updatePipeline` is set. `strictQuery:
@@ -504,7 +508,7 @@ export class MongoMediaStore extends MediaStore {
             'original.height': backfillDims.height,
           },
         },
-        BACKFILL_OPTIONS,
+        APPEND_OPTIONS,
       );
     }
     // One conditional write per preview: the filter and the push are atomic on the document, so of
@@ -520,7 +524,7 @@ export class MongoMediaStore extends MediaStore {
       const matched = await model.findOneAndUpdate(
         filter,
         { $push: { previews: preview } },
-        ID_ONLY,
+        APPEND_OPTIONS,
       );
       if (matched) {
         stored.push(preview);
