@@ -756,6 +756,7 @@ export interface DocMediaCalls {
     mediaId: string;
     identities: string[];
     rows: Preview[];
+    expected?: Preview[];
   }>;
 }
 
@@ -765,7 +766,8 @@ export interface DocMediaCalls {
  * document sees what a worker stored. appendPreviews sets `backfillDims` on the document's
  * original before it stores any row, also when it stores none, and only while storedDims() finds
  * no stored pair, as MongoMediaStore does; replacePreviews follows the media contract on the
- * document. Every call is kept in `appendCalls` and `replaceCalls`.
+ * document but applies no fence (it records `opts.expected` and ignores it, as a 0.4 store does).
+ * Every call is kept in `appendCalls` and `replaceCalls`.
  */
 export function docMedia(
   docs: Map<string, MediaLike>,
@@ -797,8 +799,13 @@ export function docMedia(
       doc.previews = [...rows, ...stored];
       return stored;
     },
-    replacePreviews: async (id, identities, rows) => {
-      replaceCalls.push({ mediaId: id, identities, rows });
+    replacePreviews: async (id, identities, rows, opts) => {
+      replaceCalls.push({
+        mediaId: id,
+        identities,
+        rows,
+        expected: opts?.expected,
+      });
       const doc = docs.get(id);
       if (!doc) {
         return { stored: [], removed: [] };

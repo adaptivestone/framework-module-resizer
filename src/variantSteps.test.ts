@@ -591,9 +591,10 @@ const overlay = (r: Raster) =>
     ]),
   );
 
-// A delivery's media writes are not fenced, and that is what heals this: the timed-out delivery goes
-// on, stores its row late, and a later delivery finds it fresh. Stopping such a variant, before its
-// encode or before a later step, turns it into a task that dies after maxAttempts with no rows.
+// A delivery's late append is not fenced (a replace is refused only over changed signatures), and
+// that is what heals this: the timed-out delivery goes on, stores its row late, and a later
+// delivery finds it fresh. Stopping such a variant, before its encode or before a later step, turns
+// it into a task that dies after maxAttempts with no rows.
 for (const steps of [1, 2]) {
   test(`a step slower than taskTimeoutMs ends completed with its row, on a pipeline of ${steps} step${steps === 1 ? '' : 's'}`, async () => {
     let slowRuns = 0;

@@ -480,10 +480,10 @@ export class Consumer {
     }
     ended = true;
     if (timedOut) {
-      // Abort at once: the handler must not wait behind a pending gate call. The detached handler
-      // runs on: its queue writes are token-fenced, but its media writes are not, so a late one can
-      // replace a newer row, even one from a newer original. The next read finds that row stale and
-      // queues it again.
+      // Abort at once: the handler must not wait behind a pending gate call. A timed-out handler
+      // runs on: its queue writes are token-fenced, and its media replace is refused over rows whose
+      // signatures changed since its task started (MongoMediaStore), so it can still replace a newer
+      // row that carries the same signatures.
       taskController.abort();
     }
     // From here on every wait of this task shares one deadline: the task's end, and with it the

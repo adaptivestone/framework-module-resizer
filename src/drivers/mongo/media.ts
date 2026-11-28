@@ -96,6 +96,32 @@ function removedRows(
   });
 }
 
+// The filter a replacement adds to `{ _id }` so that it applies only while no stored row of a
+// removed identity carries an `origin` and `encodeSig` pair absent from `expected` (`null` matches
+// an absent signature), and no row exists of a removed identity `expected` has none of. Nothing
+// when there is no `expected`, or no identity is removed: MongoDB refuses an empty `$nor`. Built
+// per call: Mongoose casts a filter in place.
+function fenceOf(remove: string[], expected: Preview[] | undefined): object {
+  if (expected === undefined || remove.length === 0) {
+    return {};
+  }
+  return {
+    $nor: remove.map((identity) => {
+      const seen = expected
+        .filter((row) => row.identity === identity)
+        .map((row) => ({
+          origin: row.origin ?? null,
+          encodeSig: row.encodeSig ?? null,
+        }));
+      return {
+        previews: {
+          $elemMatch: seen.length > 0 ? { identity, $nor: seen } : { identity },
+        },
+      };
+    }),
+  };
+}
+
 // The part of a Mongoose schema verify() reads (types only: no mongoose import).
 interface SchemaLike {
   path(path: string): unknown;
@@ -494,12 +520,16 @@ export class MongoMediaStore extends MediaStore {
    * Mongoose's ValidationError before anything is written. A row it writes stores an `_id` exactly
    * when an appended row would: the schema's automatic id or the default of a declared `_id`, on a
    * model that exposes its `schema` and `base`, as any Mongoose model does; when working that out
-   * fails, it stores none.
+   * fails, it stores none. With `opts.expected`, the same write's filter fences it: it matches only
+   * while every stored row of a removed identity carries a signature pair of `expected`, and no
+   * row exists of a removed identity `expected` has none of, so a late replace over rows that
+   * changed since the caller's task started writes nothing and resolves like a gone media.
    */
   async replacePreviews(
     mediaId: string,
     identities: string[],
     rows: Preview[],
+    opts?: { expected?: Preview[] },
   ): Promise<ReplacedPreviews> {
     const model = this.mediaModel();
     const unique = withRowIds(model, uniqueRows(rows));
@@ -544,7 +574,7 @@ export class MongoMediaStore extends MediaStore {
       },
     ];
     const before = (await model.findOneAndUpdate(
-      { _id: mediaId },
+      { _id: mediaId, ...fenceOf(remove, opts?.expected) },
       update,
       PREVIEWS_BEFORE,
     )) as { previews?: unknown } | null;

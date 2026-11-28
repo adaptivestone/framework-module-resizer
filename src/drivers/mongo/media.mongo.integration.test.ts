@@ -1,7 +1,7 @@
 // MongoMediaStore against a real MongoDB: one stored preview row per preview identity, however
-// many workers render it, rows swapped by identity in one write, the preview metadata a row
-// records, the startup check for a media model without those fields, and the `model` / `getModel`
-// options.
+// many workers render it, rows swapped by identity in one write (refused over rows whose
+// signatures changed since the task started), the preview metadata a row records, the startup
+// check for a media model without those fields, and the `model` / `getModel` options.
 import assert from 'node:assert/strict';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { types } from 'node:util';
@@ -1375,6 +1375,163 @@ describe('MongoMediaStore.replacePreviews: swap rows by identity in one write', 
       (await storedPreviews(mediaId)).map((row) => row.identity),
       [ID_A],
     );
+  });
+});
+
+describe('MongoMediaStore.replacePreviews: a replace over changed rows is refused', () => {
+  // A preview row carrying the signatures it was rendered with, when given.
+  function signed(
+    identity: string | undefined,
+    path: string,
+    origin?: string,
+    encodeSig?: string,
+  ): Preview {
+    return {
+      ...preview(identity, path),
+      ...(origin === undefined ? {} : { origin }),
+      ...(encodeSig === undefined ? {} : { encodeSig }),
+    };
+  }
+  const refs = (rows: Preview[]) => rows.map((row) => row.storageRef);
+
+  test('a late replace over rows with other signatures writes nothing', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a1', 'o1', 'e1')]);
+    // A newer worker replaced the row the late one saw at its task start.
+    await store.replacePreviews(id, [ID_A], [signed(ID_A, 'a2', 'o2', 'e2')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A],
+        [signed(ID_A, 'a3', 'o1', 'e1')],
+        { expected: [signed(ID_A, 'a1', 'o1', 'e1')] },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+  });
+
+  test('rows that still carry the seen pairs are replaced, and other identities are untouched', async () => {
+    const store = mediaStore();
+    const id = await newMedia([
+      signed(ID_A, 'a1', 'o1', 'e1'),
+      signed(ID_B, 'b1'),
+    ]);
+
+    const result = await store.replacePreviews(
+      id,
+      [ID_A],
+      [signed(ID_A, 'a3', 'o1', 'e1')],
+      { expected: [signed(ID_A, 'a1', 'o1', 'e1')] },
+    );
+
+    assert.deepEqual(refs(result.removed), [{ path: 'a1.webp' }]);
+    assert.deepEqual(refs(result.stored), [{ path: 'a3.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [
+      { path: 'b1.webp' },
+      { path: 'a3.webp' },
+    ]);
+  });
+
+  test('a legacy row without signatures matches as null', async () => {
+    const store = mediaStore();
+    const legacy = signed(ID_A, 'legacy');
+    const id = await newMedia([legacy]);
+
+    const result = await store.replacePreviews(
+      id,
+      [ID_A],
+      [signed(ID_A, 'a2', 'o1', 'e1')],
+      { expected: [legacy] },
+    );
+
+    assert.deepEqual(refs(result.removed), [{ path: 'legacy.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+
+    const other = await newMedia([legacy]);
+    assert.deepEqual(
+      await store.replacePreviews(
+        other,
+        [ID_A],
+        [signed(ID_A, 'a2', 'o1', 'e1')],
+        { expected: [signed(ID_A, 'x', 'o1', 'e1')] },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(other)), [
+      { path: 'legacy.webp' },
+    ]);
+  });
+
+  test('one changed row of two in an identity refuses the write', async () => {
+    const store = mediaStore();
+    const first = signed(ID_A, 'a1', 'o1', 'e1');
+    const second = signed(ID_A, 'a2', 'o1', 'e1');
+    const id = await newMedia([first, second]);
+    await Media().collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(id) },
+      { $set: { 'previews.1.encodeSig': 'e9' } },
+    );
+    const next = signed(ID_A, 'a3', 'o1', 'e1');
+
+    assert.deepEqual(
+      await store.replacePreviews(id, [ID_A], [next], {
+        expected: [first, second],
+      }),
+      { stored: [], removed: [] },
+    );
+    const rows = await storedPreviews(id);
+    assert.deepEqual(refs(rows), [{ path: 'a1.webp' }, { path: 'a2.webp' }]);
+    assert.equal(rows[1].encodeSig, 'e9');
+
+    const result = await store.replacePreviews(id, [ID_A], [next], {
+      expected: [first, second, signed(ID_A, 'a2', 'o1', 'e9')],
+    });
+    assert.deepEqual(refs(result.removed), [
+      { path: 'a1.webp' },
+      { path: 'a2.webp' },
+    ]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a3.webp' }]);
+  });
+
+  test('an identity with no row at task start: applied while none exists, refused once one does', async () => {
+    const store = mediaStore();
+    // Matched as a string, never read as a field path.
+    const odd = '$resizer:default:16x16:webp:';
+    const id = await newMedia([signed(ID_B, 'b1')]);
+    const replace = () =>
+      store.replacePreviews(id, [odd], [signed(odd, 'n1')], {
+        expected: [signed(ID_B, 'b1')],
+      });
+
+    assert.deepEqual(refs((await replace()).stored), [{ path: 'n1.webp' }]);
+    const rows = await storedPreviews(id);
+    assert.deepEqual(refs(rows), [{ path: 'b1.webp' }, { path: 'n1.webp' }]);
+
+    assert.deepEqual(await replace(), { stored: [], removed: [] });
+    assert.deepEqual(await storedPreviews(id), rows);
+  });
+
+  test('without expected the replace is unconditional, and a replace that targets no identity still writes', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a1', 'o1', 'e1')]);
+    await store.replacePreviews(id, [ID_A], [signed(ID_A, 'a2', 'o2', 'e2')]);
+
+    // invalidate()'s call: no expected.
+    const result = await store.replacePreviews(id, [ID_A], []);
+    assert.deepEqual(refs(result.removed), [{ path: 'a2.webp' }]);
+    assert.deepEqual(await storedPreviews(id), []);
+
+    // No targeted identity, so no fence: MongoDB refuses an empty $nor.
+    const untargeted = await store.replacePreviews(
+      id,
+      [],
+      [preview(undefined, 'x')],
+      { expected: [] },
+    );
+    assert.deepEqual(refs(untargeted.stored), [{ path: 'x.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'x.webp' }]);
   });
 });
 
