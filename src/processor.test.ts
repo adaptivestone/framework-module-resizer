@@ -7084,6 +7084,113 @@ describe('cleanup after the persist', () => {
       assert.deepEqual(w.deleted, [leftOut?.key]);
     }
   });
+
+  test('generate() whose fresh read fails deletes nothing and counts every refused variant in failed', async () => {
+    const tenRef = { bucket: 'previews', key: 'old-ten' };
+    const w = cleanupWorld({ previews: [staleRow(), staleRow(ten, tenRef)] });
+    w.store.replacePreviews = async () => ({ stored: [], removed: [] });
+    let calls = 0;
+    w.store.loadMedia = async () => {
+      calls += 1;
+      // The recorder's reload shows the media, so the replace was refused; the fresh read fails.
+      if (calls === 1) {
+        return structuredClone(w.doc);
+      }
+      throw new Error('read');
+    };
+    const result = await new Processor(w.deps).generate({
+      media: structuredClone(w.doc),
+      sizes: [
+        { width: 20, height: 20 },
+        { width: 10, height: 10 },
+        { width: 30, height: 30 },
+      ],
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(
+      result.created.map((row) => row.sizeKey),
+      ['30x30'],
+    );
+    assert.equal(result.failed, 2);
+    assert.deepEqual(w.deleted, []);
+    const kept = w.logs.warn.filter((args) =>
+      /could not reload media m1 to check/.test(String(args[0])),
+    );
+    assert.equal(kept.length, 1);
+    const refused = w.uploads.filter(
+      (upload) => upload.key !== refKey(result.created[0].storageRef),
+    );
+    assert.equal(refused.length, 2);
+    for (const upload of refused) {
+      assert.ok(String(kept[0][0]).includes(upload.key));
+    }
+  });
+
+  test('generate() whose fresh read finds the media gone deletes the refused upload and counts no failure', async () => {
+    const w = cleanupWorld({ previews: [staleRow()] });
+    w.store.replacePreviews = async () => ({ stored: [], removed: [] });
+    let calls = 0;
+    w.store.loadMedia = async () => {
+      calls += 1;
+      // The recorder's reload still shows the media; by the fresh read it is gone.
+      return calls === 1 ? structuredClone(w.doc) : null;
+    };
+    const result = await new Processor(w.deps).generate({
+      media: structuredClone(w.doc),
+      sizes: [{ width: 20, height: 20 }],
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(result, { created: [], failed: 0 });
+    assert.equal(w.uploads.length, 1);
+    assert.deepEqual(w.deleted, [w.uploads[0].key]);
+  });
+
+  test('generate() with cleanup: false still makes the fresh read for a refused variant, and deletes nothing', async () => {
+    const w = cleanupWorld({ cleanup: false, previews: [staleRow()] });
+    // Another worker replaced the stale row with a fresh one meanwhile.
+    w.store.replacePreviews = async () => {
+      w.doc.previews = [freshRow(variant(), 'x-other-worker')];
+      return { stored: [], removed: [] };
+    };
+    const result = await new Processor(w.deps).generate({
+      media: structuredClone(w.doc),
+      sizes: [{ width: 20, height: 20 }],
+    });
+    // The recorder's reload, which tells a refusal from a gone media, then the one fresh read: it
+    // shows the variant fresh, so it is not counted as failed.
+    assert.equal(w.loads(), 2);
+    assert.deepEqual(result, { created: [], failed: 0 });
+    assert.equal(w.uploads.length, 1);
+    assert.deepEqual(w.deleted, []);
+    assert.ok(
+      !w.logs.warn.some((args) => /could not reload/.test(String(args[0]))),
+    );
+  });
+
+  test('the worker deletes its own upload when the media is gone at the coverage read, and completes as a no-op', async () => {
+    const w = cleanupWorld({});
+    // The media is deleted during the render: the append stores nothing, and every later read
+    // finds it gone.
+    w.store.appendPreviews = async () => [];
+    let calls = 0;
+    w.store.loadMedia = async () => {
+      calls += 1;
+      return calls === 1 ? structuredClone(w.doc) : null;
+    };
+    const result = await new Processor(w.deps).processTask(
+      task({ previews: [variant()] }),
+    );
+    // Task start, the recorder's reload, then the coverage read.
+    assert.equal(calls, 3);
+    assert.deepEqual(result, { requested: 1, rendered: 0 });
+    assert.equal(w.uploads.length, 1);
+    assert.deepEqual(w.deleted, [w.uploads[0].key]);
+    assert.ok(
+      w.logs.info.some((args) =>
+        /was deleted while processing — no-op complete/.test(String(args[0])),
+      ),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

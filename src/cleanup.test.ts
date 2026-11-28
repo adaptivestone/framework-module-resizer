@@ -116,6 +116,35 @@ test('a row whose ref cannot be read keeps every candidate', async () => {
   assert.match(String(logs.warn[0][0]), /cannot be read/);
 });
 
+test('an original whose ref cannot be read keeps every candidate, and the line names the original too', async () => {
+  const { args, deleted, files, logs } = world();
+  const failed = await deleteUnreferenced({
+    ...args,
+    fresh: { original: { storageRef: { key: 'o', n: 1n } }, previews: [] },
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(files.size, 3);
+  assert.equal(logs.warn.length, 1);
+  assert.match(
+    String(logs.warn[0][0]),
+    /a preview row or the original of media m1 has a storage ref that cannot be read, so 2 unreferenced preview file\(s\) are kept/,
+  );
+});
+
+test('a gone media deletes a candidate whose own ref cannot be encoded, as its own file', async () => {
+  const { args, deleted, files, logs } = world();
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'c', n: 1n }],
+    fresh: null,
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['a', 'c']);
+  assert.deepEqual([...files.keys()], ['b']);
+  assert.deepEqual(logs, { info: [], warn: [], error: [] });
+});
+
 test('a candidate whose own ref cannot be read is kept and logged; the others still go', async () => {
   const { args, deleted, files, logs } = world();
   const failed = await deleteUnreferenced({
@@ -183,6 +212,31 @@ test('deleteRefs starts no delete once stop is aborted', async () => {
     failed: [],
   });
   assert.deepEqual([...free.files.keys()], ['c']);
+
+  // Aborted before the first delete: none starts.
+  const early = world();
+  assert.deepEqual(
+    await deleteRefs(
+      early.storage as DeletableStorage,
+      refs,
+      AbortSignal.abort(),
+    ),
+    { deleted: [], failed: [] },
+  );
+  assert.deepEqual(early.deleted, []);
+  assert.equal(early.files.size, 3);
+});
+
+test('deleteUnreferenced passes detached to deleteRefs: once aborted, it deletes nothing', async () => {
+  const { args, deleted, files, logs } = world();
+  const failed = await deleteUnreferenced({
+    ...args,
+    detached: AbortSignal.abort(),
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(files.size, 3);
+  assert.deepEqual(logs, { info: [], warn: [], error: [] });
 });
 
 test('off, or a storage without delete: nothing is deleted or logged', async () => {

@@ -316,9 +316,13 @@ test('a replace that stores and removes nothing while the media exists was refus
   const result = await recorder.record('m1', scope, [replacement], {
     replacing: new Set([replacement.identity as string]),
   });
-  assert.deepEqual(result.refused, [replacement.identity]);
-  assert.deepEqual(result.stored, []);
-  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result, {
+    stored: [],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
   assert.equal(logs.warn.length, 1);
   assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
   assert.match(String(logs.warn[0][0]), /new\.jpg/);
@@ -339,12 +343,44 @@ test('a refused replace whose reload fails is still refused, and logged as unche
   const result = await recorder.record('m1', scope, [replacement], {
     replacing: new Set([replacement.identity as string]),
   });
-  assert.deepEqual(result.refused, [replacement.identity]);
-  assert.deepEqual(result.stored, []);
+  assert.deepEqual(result, {
+    stored: [],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
   assert.equal(logs.warn.length, 1);
   assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
   assert.match(String(logs.warn[0][0]), /could not be reloaded to check/);
   assert.match(String(logs.warn[0][0]), /new\.jpg/);
+});
+
+test('one record() whose append is stored and whose replace is refused reports each in its own list', async () => {
+  const rows = new Map<string, Preview[]>([['m1', []]]);
+  const media = fakeMedia({
+    previews: rows,
+    load: async () => ({ id: 'm1', original, previews: rows.get('m1') ?? [] }),
+    replacePreviews: async () => ({ stored: [], removed: [] }),
+  });
+  const { recorder, logs } = recorderOver(media);
+  const appended = preview('40x40', 'mine.jpg');
+  const replacement = preview('20x20', 'new.jpg');
+  const result = await recorder.record('m1', scope, [appended, replacement], {
+    replacing: new Set([replacement.identity as string]),
+  });
+  assert.deepEqual(result, {
+    stored: [appended],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
+  assert.deepEqual(rows.get('m1'), [appended]);
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
+  assert.doesNotMatch(String(logs.warn[0][0]), /mine\.jpg/);
+  assert.deepEqual(logs.error, []);
 });
 
 test('record() passes opts.expected to replacePreviews', async () => {

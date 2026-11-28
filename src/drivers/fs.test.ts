@@ -369,6 +369,9 @@ describe('LocalFsStorage', () => {
     });
     const pub = await storage.upload(uploadArgs('a.jpg', 'public'));
     const priv = await storage.upload(uploadArgs('o.jpg', 'private'));
+    // Both files exist before the delete, so the ENOENT below proves it removed them.
+    await readFile(join(root, 'public', 'a.jpg'));
+    await readFile(join(root, 'public-private', 'o.jpg'));
     await storage.delete(pub);
     await storage.delete(priv);
     await assert.rejects(readFile(join(root, 'public', 'a.jpg')), {
@@ -416,6 +419,16 @@ describe('LocalFsStorage', () => {
     );
     assert.equal(await readFile(secret, 'utf8'), 'secret');
     await lstat(link);
+
+    // A symlinked directory: the ref's own name is plain, but its real path is outside.
+    await symlink(join(root, 'outside'), join(root, 'public', 'dir'));
+    await assert.rejects(
+      storage.delete({ path: 'dir/secret.jpg', visibility: 'public' }),
+      (err: unknown) =>
+        err instanceof ResizeSecurityError &&
+        err.code === 'RESIZE_FS_PATH_TRAVERSAL',
+    );
+    assert.equal(await readFile(secret, 'utf8'), 'secret');
   });
 });
 
