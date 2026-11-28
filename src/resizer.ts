@@ -861,11 +861,12 @@ export class Resizer {
    * Only for a media whose document the host already deleted: delete the files `media` (the copy
    * the host loaded before) names, this Resizer's previews of every pipeline, each distinct ref
    * once, and the original only with `originals: 'delete'` (otherwise a preview row that names the
-   * original's ref, or one that cannot be compared with it, is kept). It ignores `cleanup`. One
-   * loadMedia must find the document gone: a document still there is RESIZE_MEDIA_STILL_EXISTS, a
-   * load that rejects rejects, and either way nothing is deleted. A storage without `delete(ref)` is
-   * RESIZE_STORAGE_DELETE_MISSING, before any load. A delete that rejects is returned in `failed`,
-   * never thrown. A task still running for the media finds it gone and deletes its own uploads.
+   * original's ref is kept, and so is one that cannot be compared with it, named in one warning).
+   * It ignores `cleanup`. One loadMedia must find the document gone: a document still there is
+   * RESIZE_MEDIA_STILL_EXISTS, a load that rejects rejects, and either way nothing is deleted. A
+   * storage without `delete(ref)` is RESIZE_STORAGE_DELETE_MISSING, before any load. A delete that
+   * rejects is returned in `failed`, never thrown. With `cleanup` on, a task still running for the
+   * media finds it gone and deletes its own uploads.
    */
   async deleteMedia(opts: {
     media: MediaLike;

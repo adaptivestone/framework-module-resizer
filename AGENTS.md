@@ -426,11 +426,11 @@ still logged. See [Metrics](./README.md#metrics).
   `import '../resizer.ts'`.
 - SVG originals stay private, and no original is ever served, so uploaded SVG markup never reaches a
   reader. The module does not sanitize SVG markup.
-- On its own, the module deletes only files it created: replaced and unrecorded previews, once a
-  fresh read shows no row names them (`cleanup: false` keeps them). For a live media the host
-  deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the document is gone.
-  A host that copies `previews` between documents sets `cleanup: false` and never calls
-  `deleteMedia()`.
+- On its own, the module deletes only preview files: those of the rows its writes remove, and its
+  own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
+  media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
+  document is gone. A host that copies `previews` between documents sets `cleanup: false` and never
+  calls `deleteMedia()`.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from
   a client's input: within the two configured buckets it would publish previews of someone else's
   object.

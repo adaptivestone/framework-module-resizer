@@ -56,8 +56,10 @@ export abstract class ResizeStorage {
    */
   signedUrl?(ref: StorageRef, ttlSeconds: number): Promise<string>;
 
-  /** Delete the object at `ref`; an object already gone is success. Implement it only if every
-   *  upload() stores a new object under a ref no other upload returns. The module calls it only
-   *  through the Resizer's `cleanup` and `deleteMedia()`. */
+  /**
+   * Delete the object at `ref`; an object already gone is success. Implement it only if every
+   * upload() stores a new object under a ref no other upload returns. The module calls it only
+   * through the Resizer's `cleanup` and `deleteMedia()`.
+   */
   delete?(ref: StorageRef): Promise<void>;
 }

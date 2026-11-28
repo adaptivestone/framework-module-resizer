@@ -1,9 +1,8 @@
 // The one rule for every automatic delete. A file is deleted only after the store acknowledged the
-// write that dropped it or never stored it, and a successful fresh `loadMedia`
-// (`contracts/media.ts:26-27`) shows the media gone, or no preview row and not the original naming
-// that ref (compared as canonical JSON, `signatures.ts:38-42`). A failed read, or a write that
-// threw, keeps the file and logs its ref, as today (`previewRecorder.ts:462-498, 574-585`). A
-// lagging read can only keep more files.
+// write that dropped it or never stored it, and a successful fresh `loadMedia` shows the media
+// gone, or no preview row and not the original naming that ref (compared as canonical JSON). A
+// failed read, or a write that threw, keeps the file and logs its ref. A lagging read can only keep
+// more files.
 // Callers pass only the candidates of a write that resolved: a write that threw yields none.
 // Internal: not exported from any entry.
 import type { ResizeStorage } from './contracts/storage.ts';

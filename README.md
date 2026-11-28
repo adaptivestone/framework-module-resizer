@@ -898,9 +898,9 @@ because `privateRootDir` sits beside it by default and the module cannot detect 
 case-insensitive volume, can defeat it. An override that moves `rootDir` must move an explicit
 `privateRootDir` too: it no longer follows.
 
-The ref is `{ path, visibility, namespace? }`. Reads and writes check real paths. `delete(ref)`
-checks the ref as `download` does, then removes the file; a missing file is success. Its paths stay
-in the strict alphabet, because they are filesystem paths. Do not put symlinks into the public tree.
+The ref is `{ path, visibility, namespace? }`. Reads and writes check real paths. Its paths stay in
+the strict alphabet, because they are filesystem paths. `delete(ref)` checks the ref as `download`
+does, then removes the file; a missing file is success. Do not put symlinks into the public tree.
 Serve `rootDir` with a long-lived cache too, for example
 `express.static(rootDir, { immutable: true, maxAge: '1y' })`: every file name the module writes
 there is new (previews and public raster originals), so a file never changes under its URL; if you
@@ -1800,8 +1800,8 @@ a lean read removes every row without a stored `_id`. Keying rows by `identity` 
 
 With `cleanup` on (the default, see [Config reference](#config-reference)) and a storage that has
 `delete(ref)` (both shipped drivers), the worker and `generate()` delete the preview files their own
-writes leave unreferenced. It deletes only preview files: those of the rows its writes remove, and
-its own uploads. An original stays yours unless you ask: see **Deleting a media** under
+writes leave unreferenced. The module deletes only preview files: those of the rows its writes
+remove, and its own uploads. An original stays yours unless you ask: see **Deleting a media** under
 [Operations](#operations).
 
 **What can be deleted.** Only after a write the media store acknowledged; a write that threw gives
@@ -2157,8 +2157,9 @@ Measured with `SIGSTOP` on one machine, not on Lambda's freeze: a delivery that 
     delivery of the same input can succeed, where a later delivery includes one after a rolling
     deploy reaches this worker, so `RESIZE_PIPELINE_UNKNOWN` and `RESIZE_DECODER_MISSING` stay
     `true`, and so does every unclear case. `RESIZE_MEDIA_ROW_NOT_KEPT` is the one exception: a
-    deployed store fix would help, but every retry until then costs a render, an upload and an
-    orphaned file. `ResizeOriginalError` and `ResizeConfigError` default
+    deployed store fix would help, but every retry until then costs a render and an upload, and an
+    orphaned file with `cleanup: false`, a storage without `delete`, or a store that loses
+    `storageRef`. `ResizeOriginalError` and `ResizeConfigError` default
     to `false`, like `ResizeSecurityError`, and any other `ResizeError` to `true`;
     `RESIZE_WORKER_INCOMPLETE` is `false` only when every missing variant failed with `false` and
     the media still holds the original they were rendered from, `generate()`'s
@@ -2754,7 +2755,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | the warning `resize resolve: media … was loaded without its stored …` (once per Resizer) | the query's projection dropped `original` or `previews`, so nothing is served or queued, or previews are served as stale, or previews are made again (the line says which) — add `...resizeMediaPaths` to the query. A lean row the module never wrote has neither field: one harmless line |
 | reads count `no-original` though `uploadOriginal()` succeeded, and no preview is ever queued | the media schema has no `original` path, so `save()` dropped the `Original` the upload returned, and `verify()` passes: nothing fails at boot. A read serves nothing and queues nothing, the `resize.read` metric counts it as `no-original` ([Metrics](#metrics)), a lean row also logs the `loaded without its stored original` warning once, and `generate()` throws `RESIZE_NO_ORIGINAL` — spread `resizeMediaSchemaFragment` into the media schema (the [Quick start](#quick-start-framework-eager)), then upload the original again: the first upload's object is stored with no row holding its ref |
 | one task per read that renders nothing, and the warning "found every requested preview … already fresh" | the API and the worker run different image settings or pipeline versions (deploy them together), or `resolve()` got the media without its stored original (a projection that drops `original.width` / `height`, or a reshaped `storageRef`) — pass `original` as stored |
-| previews re-rendered over and over during a deploy | two worker versions with different settings run side by side (a rolling deploy, a canary), and each re-makes the other's rows: every read after a task ends queues them again, and each replaced preview costs one render and one upload, and one orphaned file with `cleanup: false` or a storage without `delete` — deploy every worker at once, or change settings only after the old workers have stopped |
+| previews re-rendered over and over during a deploy | two worker versions with different settings run side by side (a rolling deploy, a canary), and each re-makes the other's rows: every read after a task ends queues them again, and each replaced preview costs one render and one upload, and one orphaned file with `cleanup: false` or a storage without `delete`, or when the fresh read or the delete fails — deploy every worker at once, or change settings only after the old workers have stopped |
 | the warning "the media store did not record the original's dimensions", or tasks that fail with a Mongoose `StrictModeError` or `CastError`, are retried and dead-lettered with no previews | a custom `MediaStore` drops `backfillDims` in `appendPreviews` (also with `previews: []`), so every read of such a media queues a task that downloads the original — make it save the dimensions on the original. The shipped `MongoMediaStore` drops them too when the media schema declares `original` strictly (nested paths, or a sub-schema without `strict: false`) without `width` and `height`, or stores them with the wrong type when they are declared as a type that does not read back as a number (not Number, Int32 or Mixed). Under `strict: 'throw'`, or with a type Mongoose cannot cast them to (`Boolean`, `ObjectId`), the backfill is rejected instead: the task fails, is retried and is dead-lettered after `maxAttempts`. In each case its `verify()` warns once, naming the cause — spread `resizeMediaSchemaFragment`, or declare `width` and `height` as `{ type: Number }` in `original` |
 | worker warning `resize worker: media … is stored as '…' but its bytes are '…' (…); rendering it as '…'` (`resize generate:` from `generate()`) | `original.format` holds an alias (`jpg`), a MIME type (`image/jpeg`) or a wrong format, or its decoder refused the bytes or read them as another of its formats (JPEG bytes stored as `png`); the preview renders — fix the record to the decoder's id (`jpeg`) |
 | the warning `resize: upload.maxBytes (…) is above limits.sourceBytes (…)` from `verify()` | the stricter limit wins, since a task could never read a larger stored file, so uploads over `limits.sourceBytes` are refused whatever `upload.maxBytes` says — raise `limits.sourceBytes` to accept them, or lower `upload.maxBytes` |

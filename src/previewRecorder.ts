@@ -429,8 +429,9 @@ export class PreviewRecorder {
   }
 
   /**
-   * What the media store holds now, read once after a failed or partial write: the media, null
-   * when it is gone, undefined when the reload failed too.
+   * What the media store holds now, read once after a write that failed, left rows out, or (a
+   * replace) stored and removed nothing: the media, null when it is gone, undefined when the
+   * reload fails.
    */
   async #reload(mediaId: string): Promise<MediaLike | null | undefined> {
     try {
