@@ -85,6 +85,50 @@ test('a ref any preview row or the original names is kept, whatever its key orde
   assert.deepEqual(logs, { info: [], warn: [], error: [] });
 });
 
+test('a ref compares without its top-level namespace: one named with or without it is kept', async () => {
+  const { args, deleted, files, logs } = world();
+  const fresh = {
+    original: { storageRef: { key: 'a' } },
+    previews: [
+      {
+        resizer: 'other',
+        pipeline: 'x',
+        storageRef: { key: 'b', namespace: 'n' },
+        sizeKey: '10x10',
+        format: 'jpeg',
+        contentType: 'image/jpeg',
+      },
+    ],
+  } as MediaLike;
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a', namespace: 'n' }, { key: 'b' }],
+    fresh,
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(files.size, 3);
+  // Kept as named, not on doubt.
+  assert.deepEqual(logs, { info: [], warn: [], error: [] });
+});
+
+test('a fresh ref compares in its stored form: a toJSON that reads its key is called with storageRef', async () => {
+  const { args, deleted, logs } = world();
+  const keyed = {
+    key: 'a',
+    toJSON: (k: string) =>
+      k === 'storageRef' ? { key: 'a' } : { key: 'a', root: true },
+  };
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'c' }],
+    fresh: { original: { storageRef: keyed }, previews: [] },
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['c']);
+  assert.deepEqual(logs, { info: [], warn: [], error: [] });
+});
+
 test('a failed or skipped read keeps every candidate and logs their refs', async () => {
   const { args, deleted, logs } = world();
   const failed = await deleteUnreferenced({ ...args, fresh: undefined });

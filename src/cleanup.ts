@@ -1,6 +1,6 @@
 // The one rule for every automatic delete. A file is deleted only after the store acknowledged the
 // write that dropped it or never stored it, and a successful fresh `loadMedia` shows the media
-// gone, or no preview row and not the original naming that ref (compared as canonical JSON). A
+// gone, or no preview row and not the original naming that ref (compared by `refKey`). A
 // failed read keeps the file and logs its ref; a write that threw keeps it too, and the recorder
 // logs its ref. A lagging read can only keep more files.
 // Callers pass only the candidates of a write that resolved: a write that threw yields none.
@@ -8,7 +8,7 @@
 import type { ResizeStorage } from './contracts/storage.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { describeRef } from './previewRecorder.ts';
-import { canonicalJson } from './signatures.ts';
+import { canonicalJson, locatorJson } from './signatures.ts';
 import type { MediaLike, ResizeLogger, StorageRef } from './types.d.ts';
 
 export type DeletableStorage = ResizeStorage & {
@@ -20,10 +20,27 @@ export function hasDelete(storage: ResizeStorage): storage is DeletableStorage {
   return typeof storage.delete === 'function';
 }
 
-/** A ref's canonical JSON, or `undefined` when it cannot be encoded. */
+/**
+ * The text two refs compare by: the ref's stored form (`locatorJson`), without a top-level
+ * `namespace` (a placement hint, not part of which object it names), as canonical JSON. Throws
+ * when the ref has no JSON form or cannot be encoded.
+ */
+function refText(ref: StorageRef): string {
+  const json = locatorJson(ref);
+  if (json === undefined) {
+    throw new TypeError('the storage ref has no JSON form');
+  }
+  const plain =
+    json !== null && typeof json === 'object' && !Array.isArray(json);
+  return canonicalJson({
+    ref: plain ? { ...json, namespace: undefined } : json,
+  });
+}
+
+/** The text two refs compare by, or `undefined` when it cannot be made (kept on doubt). */
 export function refKey(ref: StorageRef): string | undefined {
   try {
-    return canonicalJson({ ref });
+    return refText(ref);
   } catch {
     return undefined;
   }
@@ -35,7 +52,7 @@ function describeRefs(refs: readonly StorageRef[]): string {
 }
 
 /**
- * Each distinct ref (canonical JSON; one that cannot be encoded counts as its own) deleted in
+ * Each distinct ref (by `refKey`; one that cannot be encoded counts as its own) deleted in
  * turn, awaited; a rejection is collected, never thrown. `stop` is checked before each
  * `storage.delete`: once aborted, no further delete starts, and the refs not tried are in
  * neither list.
@@ -113,7 +130,7 @@ export async function deleteUnreferenced(
         ...(fresh.previews ?? []).map((row) => row?.storageRef),
       ]) {
         if (ref !== null && ref !== undefined) {
-          named.add(canonicalJson({ ref }));
+          named.add(refText(ref));
         }
       }
     } catch (error) {

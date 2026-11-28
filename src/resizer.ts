@@ -896,17 +896,24 @@ export class Resizer {
     const originalKey = original != null ? refKey(original) : undefined;
     const refs: StorageRef[] = [];
     const doubtful: StorageRef[] = [];
+    const doubtfulKeys = new Set<string>();
     for (const row of opts.media.previews ?? []) {
       const ref = row?.storageRef;
       if (ref == null || previewScope(row).resizer !== this.name) {
         continue;
       }
-      // A retained original is never deleted through a row that names it: a ref equal to it as
-      // canonical JSON is kept, and so is any ref when either cannot be encoded (kept on doubt).
+      // A retained original is never deleted through a row that names it: a ref equal to it by
+      // `refKey` is kept, and so is any ref when either cannot be encoded (kept on doubt).
       if (retainOriginal) {
         const key = refKey(ref);
         if (key === undefined || originalKey === undefined) {
-          doubtful.push(ref);
+          // Each file once: rows can share a ref (one that cannot be encoded counts as its own).
+          if (key === undefined) {
+            doubtful.push(ref);
+          } else if (!doubtfulKeys.has(key)) {
+            doubtfulKeys.add(key);
+            doubtful.push(ref);
+          }
           continue;
         }
         if (key === originalKey) {
@@ -916,22 +923,9 @@ export class Resizer {
       refs.push(ref);
     }
     if (doubtful.length > 0) {
-      // Each file once: rows can share a ref (one that cannot be encoded counts as its own).
-      const seen = new Set<string>();
-      const files = doubtful.filter((ref) => {
-        const key = refKey(ref);
-        if (key === undefined) {
-          return true;
-        }
-        if (seen.has(key)) {
-          return false;
-        }
-        seen.add(key);
-        return true;
-      });
       logNeverThrow(
         this.logger,
-        `resize deleteMedia: ${files.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${files.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
+        `resize deleteMedia: ${doubtful.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${doubtful.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
         undefined,
         'warn',
       );

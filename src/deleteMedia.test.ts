@@ -198,6 +198,26 @@ test("'retain' never deletes the original through a preview row that names its r
   assert.deepEqual(warns, []);
 });
 
+test("'retain' keeps the original's file when a preview row names it with a namespace added", async () => {
+  const { r, deleted, files, warns } = world();
+
+  const result = await r.deleteMedia({
+    media: {
+      id: 'm1',
+      original: { storageRef: { key: 'o' }, format: 'png' },
+      previews: [
+        { ...row('o', DEFAULT), storageRef: { key: 'o', namespace: 'n' } },
+        row('p1', DEFAULT, '32x32'),
+      ],
+    },
+  });
+
+  assert.deepEqual(result, { deleted: [{ key: 'p1' }], failed: [] });
+  assert.deepEqual(deleted, ['p1']);
+  assert.ok(files.has('o'));
+  assert.deepEqual(warns, []);
+});
+
 test("'delete' deletes an original that a preview row also names, once", async () => {
   const { r, deleted, files } = world();
 
