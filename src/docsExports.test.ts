@@ -333,7 +333,7 @@ const PUSH_LEAD = [
   '4. **Redrive `maxReceiveCount` = `maxAttempts` + 2** (7 for the default 5). Too low, and SQS moves the message itself, with no module line, hook or cooldown.',
   "5. **A visibility timeout at least 6 × the function timeout**, which is AWS's rule. Set `coordination.gateTtlMs` at or above it.",
   "6. **A `deadLetterQueueUrl` in the queue's entry.** Without one a dead task is deleted at its last delivery.",
-  '7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, and S3 get and put.',
+  '7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, S3 get and put, and `s3:DeleteObject` on `bucketPublic` unless `cleanup: false` (see `S3Storage` under [Drivers](#drivers)).',
   '8. **`MaximumConcurrency` on the trigger, rather than low reserved concurrency.** Reserved concurrency throttles, and a throttled receive may count as an attempt.',
 ];
 

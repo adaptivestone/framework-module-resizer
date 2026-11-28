@@ -898,14 +898,14 @@ because `privateRootDir` sits beside it by default and the module cannot detect 
 case-insensitive volume, can defeat it. An override that moves `rootDir` must move an explicit
 `privateRootDir` too: it no longer follows.
 
-The ref is `{ path, visibility, namespace? }`. Reads and writes check real paths. Its paths stay in
-the strict alphabet, because they are filesystem paths. Do not put symlinks into the public tree.
+The ref is `{ path, visibility, namespace? }`. Reads and writes check real paths. `delete(ref)`
+checks the ref as `download` does, then removes the file; a missing file is success. Its paths stay
+in the strict alphabet, because they are filesystem paths. Do not put symlinks into the public tree.
 Serve `rootDir` with a long-lived cache too, for example
 `express.static(rootDir, { immutable: true, maxAge: '1y' })`: every file name the module writes
 there is new (previews and public raster originals), so a file never changes under its URL; if you
 write your own files under `rootDir`, give each a new name.
 
-`delete(ref)` checks the ref as `download` does, then removes the file; a missing file is success.
 It has no `signedUrl` (`storage.signedUrl` is `undefined`). To hand a private original to its owner
 in development, read it with `storage.download(original.storageRef)` in your own route, after your
 access check, and send it with `Content-Disposition: attachment`: an SVG original is untrusted
@@ -1147,12 +1147,13 @@ is queued, and that owner travels with the task. `MongoLockStore` keeps the owne
     `ValidationError`, which is not a `ResizeError`. The core reads no row `_id`, so a custom store
     needs none: key rows by `identity` (see [Freshness](#freshness)).
   - `replacePreviews`' `opts.expected` (the worker and `generate()` pass it, `invalidate()` does
-    not) holds the media's rows when the render started. With it, write only while every stored row
-    of a removed identity carries the `origin` and `encodeSig` of a row of `expected` with that
-    identity (an absent one reads as `null`), and no row exists of a removed identity that
-    `expected` has none of. Otherwise write nothing and resolve `{ stored: [], removed: [] }`, as
-    for a gone media: the core reloads the media to tell them apart. A store that ignores `opts`
-    keeps 0.4 behaviour (see **Late writes** under [Deleting files](#deleting-files)).
+    not) holds the media's rows when the render started (for `generate()`, the rows of the `media`
+    the caller passed). With it, write only while every stored row of a removed identity carries
+    the `origin` and `encodeSig` of a row of `expected` with that identity (an absent one reads as
+    `null`), and no row exists of a removed identity that `expected` has none of. Otherwise write
+    nothing and resolve `{ stored: [], removed: [] }`, as for a gone media: the core reloads the
+    media to tell them apart. A store that ignores `opts` keeps 0.4 behaviour (see **Late writes**
+    under [Deleting files](#deleting-files)).
 - `LockStore`: `acquire(key, owner, ttlMs)` (`true` when the key was free or its lock had expired;
   `false` while a live lock holds it, even one with the same owner), `extend(key, owner, ttlMs)`
   (only the owner's live lock), `release(key, owner)` (only while `owner` holds it, expired or
@@ -1775,8 +1776,9 @@ pipeline versions. Change them with every worker at once: deploy all workers tog
 settings run side by side (a rolling deploy, a canary), each sees the other's rows as stale and
 makes them again: every read after a task ends queues the previews it finds stale again, and each
 replaced preview costs one render and one upload (a task replacing several previews costs that
-several times). Its old file is deleted; it stays as an orphan only with `cleanup: false` or a
-storage without `delete` (see [Deleting files](#deleting-files)).
+several times). Its old file is deleted; it stays as an orphan with `cleanup: false` or a storage
+without `delete`, or when the fresh read or the delete fails (see
+[Deleting files](#deleting-files)).
 An API ahead of its workers queues tasks that render nothing (the warning above). After a change,
 every stored preview that the change touches regenerates as it is read; that wave shares the queue
 with the previews of new uploads, which wait behind it, so plan worker capacity and storage.
@@ -1798,8 +1800,9 @@ a lean read removes every row without a stored `_id`. Keying rows by `identity` 
 
 With `cleanup` on (the default, see [Config reference](#config-reference)) and a storage that has
 `delete(ref)` (both shipped drivers), the worker and `generate()` delete the preview files their own
-writes leave unreferenced. The module deletes only files it created. An original stays yours unless
-you ask: see **Deleting a media** under [Operations](#operations).
+writes leave unreferenced. It deletes only preview files: those of the rows its writes remove, and
+its own uploads. An original stays yours unless you ask: see **Deleting a media** under
+[Operations](#operations).
 
 **What can be deleted.** Only after a write the media store acknowledged; a write that threw gives
 nothing to delete:
@@ -1857,31 +1860,34 @@ module would delete a file another document still names.
 **Late writes.** A delivery past `taskTimeoutMs` keeps its variants running, and their write can
 come after a newer task's; `generate()` has no timer at all. An append never replaces a row: the
 store keeps one row per identity. The replace of the worker and `generate()` is fenced on the
-media's rows when its render started: `MongoMediaStore` applies it only while every stored row of
-each replaced identity still carries an `origin` and `encodeSig` pair seen then (`null` matches the
-absent signatures of a legacy row), and no row exists of an identity that had none. Otherwise it
-writes nothing, and the module reloads the media to tell that from a gone media. A refused replace
-logs a `warn` ("the media store refused to replace …") naming its uploads, which the cleanup then
-deletes as above; an appended row the store left out while that reload failed counts as refused too.
-After a refusal the worker counts coverage from its fresh read alone, so the task fails, and its
-retry renders again, unless that read shows the variant fresh. In `generate()`, each refused variant
-counts in `failed` unless the fresh read shows it fresh; a gone media counts none, and a failed read
-counts all. A newer row with the same signatures can still be replaced, by an equal render.
+media's rows when its render started (for `generate()`, the rows of the `media` the caller passed,
+so a stale copy gets its replace refused): `MongoMediaStore` applies it only while every stored
+row of each replaced identity still carries an `origin` and `encodeSig` pair seen then (`null`
+matches the absent signatures of a legacy row), and no row exists of an identity that had none.
+Otherwise it writes nothing, and the module reloads the media to tell that from a gone media; a
+replace whose reload fails counts as refused. A refused replace logs a `warn` ("the media store
+refused to replace …") naming its uploads, which the cleanup then deletes as above. An appended
+row the store left out counts as refused too when the reload after the append fails. After a
+refusal the worker counts coverage from its fresh read alone, so the task fails, and its retry
+renders again, unless that read shows the variant fresh. In `generate()`, each refused variant
+counts in `failed` unless the fresh read shows it fresh; a gone media counts none, and a failed
+read counts all. A newer row with the same signatures can still be replaced, by an equal render.
 `invalidate()` is not fenced, rows without a stored `identity` are outside the fence, and a custom
-`MediaStore` that ignores `opts.expected` keeps 0.4 behaviour: a late write can replace a newer row,
-even one from a newer original, and the next read finds that row stale and queues it again.
+`MediaStore` that ignores `opts.expected` keeps 0.4 behaviour: a late write can replace a newer
+row, even one from a newer original, and the next read finds that row stale and queues it again.
 
-**A sweep** is for what no write reports: a crash or a kill between an upload and its write, and
-every file that `cleanup: false` or a storage without `delete` leaves. It deletes objects under the
-`previews/` prefix (below a ref's `namespace`) that no row references, leaving out every
-`original.storageRef`: an adopted public original sits in the same bucket, and no preview row
-references it. A preview is uploaded before its row is written, so list the objects first and read
-the rows after, and delete only objects older than a day and more than twice `taskTimeoutMs`, by S3
-`LastModified` or file mtime: a delivery that timed out can still write its row later, and
-`generate()` has no timer. Without that rule a sweep deletes the files of rows about to be written.
-A read then still reports such a row as ready, neither stale nor missing, so nothing renders it
-again and its URL fails. `invalidate()` on that media removes its rows, and the next read or
-`prewarm()` queues them again.
+**A sweep** finds what the cleanup leaves: the uploads of a crash or a kill between an upload and
+its write, the files kept after a write that threw, a failed fresh read or a failed delete (each
+logged), and every file that `cleanup: false` or a storage without `delete` leaves. It deletes
+objects under the `previews/` prefix (below a ref's `namespace`) that no row references, leaving
+out every `original.storageRef`: an adopted public original sits in the same bucket, and no
+preview row references it. A preview is uploaded before its row is written, so list the objects
+first and read the rows after, and delete only objects older than a day and more than twice
+`taskTimeoutMs`, by S3 `LastModified` or file mtime: a delivery that timed out can still write its
+row later, and `generate()` has no timer. Without that rule a sweep deletes the files of rows
+about to be written. A read then still reports such a row as ready, neither stale nor missing, so
+nothing renders it again and its URL fails. `invalidate()` on that media removes its rows, and the
+next read or `prewarm()` queues them again.
 
 **A driver that names files by their bytes** must not implement `delete`: equal bytes share one ref
 across two size keys, pipelines, Resizers or media, and the fresh read sees one media only. The
@@ -1972,7 +1978,7 @@ In the order that saves tasks:
 4. **Redrive `maxReceiveCount` = `maxAttempts` + 2** (7 for the default 5). Too low, and SQS moves the message itself, with no module line, hook or cooldown.
 5. **A visibility timeout at least 6 × the function timeout**, which is AWS's rule. Set `coordination.gateTtlMs` at or above it.
 6. **A `deadLetterQueueUrl` in the queue's entry.** Without one a dead task is deleted at its last delivery.
-7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, and S3 get and put.
+7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, S3 get and put, and `s3:DeleteObject` on `bucketPublic` unless `cleanup: false` (see `S3Storage` under [Drivers](#drivers)).
 8. **`MaximumConcurrency` on the trigger, rather than low reserved concurrency.** Reserved concurrency throttles, and a throttled receive may count as an attempt.
 
 What a wrong one costs:
@@ -2405,12 +2411,12 @@ for (const ref of refs) await getResizer().storage.delete?.(ref);
   Resizer's previews of every pipeline (call it on each Resizer that made previews of the media),
   each distinct ref once, and the original only with `originals: 'delete'`. With the default
   `'retain'`, a preview row that names the original's ref is kept too. It ignores `cleanup`. It
-  resolves with `{ deleted, failed }`: a failed delete is returned with its error, never thrown. A
-  task still running for the media finds it gone and deletes its own uploads; the rows a task stored
-  after your copy was loaded are not in the copy, so their files stay for a sweep (see
-  [Deleting files](#deleting-files)). The copy must come from your own records, since its refs go
-  straight to `storage.delete`. Use `originals: 'delete'` only when no other media names that
-  original (an adopted or a copied one).
+  resolves with `{ deleted, failed }`: a failed delete is returned with its error, never thrown.
+  With `cleanup` on, a task still running for the media finds it gone and deletes its own uploads;
+  with `cleanup: false` they stay for a sweep (see [Deleting files](#deleting-files)), as do the
+  files of the rows a task stored after your copy was loaded, which the copy does not name. The
+  copy must come from your own records, since its refs go straight to `storage.delete`. Use
+  `originals: 'delete'` only when no other media names that original (an adopted or a copied one).
 - **Your app's responsibilities:** deleting media documents and calling `deleteMedia()` (above),
   deleting the refs that `invalidate` returns, access checks, the response shape, moving legacy data
   onto the module (the module's part is [`adoptOriginal()`](#adoptoriginal)), and domain image
@@ -2744,7 +2750,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | the warning `resize worker: the media store did not keep the identity of …` (once per Resizer) | a custom `MediaStore` holds a row with `identity` absent or in another form. A read does not use it, so the row is served and the task completes, but `invalidate()` finds such rows only by identity, so it leaves them, and a `replacePreviews` that removes by stored identity leaves them too (a store keyed by the identity it computes replaces fine) — store and return `identity` as given |
 | `npx --no -- resize-scaffold --check` reports drift in `src/config/resize.ts` or a `resize.<NODE_ENV>.ts` override ("uses the old config shape") right after the upgrade | intended, for every config scaffolded before 0.3.0: a top-level `queue: { … }` object (a `queue` entry inside `queues` is fine), or `defaultFrameworkResizeConfig` imported from `…/config/resize.js` (only full-line `//` comments are skipped) — rewrite it to the new shape (see [Config reference](#config-reference)), or move it aside, re-run `npx --no -- resize-scaffold` and copy your settings back. The config file is never diffed, and a second Resizer's `configName` file is not checked: review it yourself |
 | previews without `origin` / `encodeSig` (written by 0.2.x or earlier), or rows that `invalidate` leaves behind | old rows: rows without `origin` and `encodeSig` are stale — served until replaced and regenerated on their next read. Rows without an `identity` (written before 0.3.0) are never removed by `invalidate` or `replacePreviews`, so their replacement is stored beside them and neither the cleanup nor a sweep finds their files — delete those rows and files yourself. Any other replaced row's file is deleted, unless `cleanup: false` or a storage without `delete` keeps it (then clean up as [Deleting files](#deleting-files) says) |
-| previews are re-rendered after a config change or an upgrade | freshness working as designed: a stored preview made with other image settings, another pipeline `version`, another original, or without `origin` and `encodeSig` (written by 0.2.x or earlier) is stale, served until replaced, and regenerated on its next read, `prewarm()` or `generate()`. It costs a render and an upload per preview. With `cleanup` on (the default) the module deletes the old files; an `onPreviewReplaced` observer, the "resize: replaced … outdated preview(s) … storage refs" log line and a sweep are for `cleanup: false` or a storage without `delete`, as [Deleting files](#deleting-files) says. The wave shares the queue with new uploads' previews: plan worker capacity |
+| previews are re-rendered after a config change or an upgrade | freshness working as designed: a stored preview made with other image settings, another pipeline `version`, another original, or without `origin` and `encodeSig` (written by 0.2.x or earlier) is stale, served until replaced, and regenerated on its next read, `prewarm()` or `generate()`. It costs a render and an upload per preview. With `cleanup` on (the default) the module deletes the old files, except those of rows without an `identity` (the row above); an `onPreviewReplaced` observer, the "resize: replaced … outdated preview(s) … storage refs" log line and a sweep are for `cleanup: false` or a storage without `delete`, as [Deleting files](#deleting-files) says. The wave shares the queue with new uploads' previews: plan worker capacity |
 | the warning `resize resolve: media … was loaded without its stored …` (once per Resizer) | the query's projection dropped `original` or `previews`, so nothing is served or queued, or previews are served as stale, or previews are made again (the line says which) — add `...resizeMediaPaths` to the query. A lean row the module never wrote has neither field: one harmless line |
 | reads count `no-original` though `uploadOriginal()` succeeded, and no preview is ever queued | the media schema has no `original` path, so `save()` dropped the `Original` the upload returned, and `verify()` passes: nothing fails at boot. A read serves nothing and queues nothing, the `resize.read` metric counts it as `no-original` ([Metrics](#metrics)), a lean row also logs the `loaded without its stored original` warning once, and `generate()` throws `RESIZE_NO_ORIGINAL` — spread `resizeMediaSchemaFragment` into the media schema (the [Quick start](#quick-start-framework-eager)), then upload the original again: the first upload's object is stored with no row holding its ref |
 | one task per read that renders nothing, and the warning "found every requested preview … already fresh" | the API and the worker run different image settings or pipeline versions (deploy them together), or `resolve()` got the media without its stored original (a projection that drops `original.width` / `height`, or a reshaped `storageRef`) — pass `original` as stored |
