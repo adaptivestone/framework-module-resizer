@@ -97,27 +97,44 @@ function removedRows(
 }
 
 // The filter a replacement adds to `{ _id }` so that it applies only while no stored row of a
-// removed identity carries an `origin` and `encodeSig` pair absent from `expected` (`null` matches
-// an absent signature), and no row exists of a removed identity `expected` has none of. Nothing
-// when there is no `expected`, or no identity is removed: MongoDB refuses an empty `$nor`. Built
-// per call: Mongoose casts a filter in place.
+// removed identity carries an `origin` and `encodeSig` pair absent from `expected` (its origin was
+// not seen, or was seen but not with its encodeSig; `null` matches an absent signature), and no
+// row exists of a removed identity `expected` has none of. Field operators only inside
+// `$elemMatch`: Mongoose casts a logical operator there against the root schema, so on an array of
+// Mixed or a plain array `strictQuery` would drop its paths (or throw). Nothing when there is no
+// `expected`, or no identity is removed: MongoDB refuses an empty `$nor`. Built per call: Mongoose
+// casts a filter in place.
 function fenceOf(remove: string[], expected: Preview[] | undefined): object {
   if (expected === undefined || remove.length === 0) {
     return {};
   }
   return {
-    $nor: remove.map((identity) => {
-      const seen = expected
-        .filter((row) => row.identity === identity)
-        .map((row) => ({
-          origin: row.origin ?? null,
-          encodeSig: row.encodeSig ?? null,
-        }));
-      return {
-        previews: {
-          $elemMatch: seen.length > 0 ? { identity, $nor: seen } : { identity },
+    $nor: remove.flatMap((identity) => {
+      // Each origin seen on a row of this identity, with the encodeSigs seen with it.
+      const seen = new Map<string | null, Array<string | null>>();
+      for (const row of expected) {
+        if (row?.identity === identity) {
+          const origin = row.origin ?? null;
+          const sigs = seen.get(origin) ?? [];
+          sigs.push(row.encodeSig ?? null);
+          seen.set(origin, sigs);
+        }
+      }
+      if (seen.size === 0) {
+        return [{ previews: { $elemMatch: { identity } } }];
+      }
+      return [
+        {
+          previews: {
+            $elemMatch: { identity, origin: { $nin: [...seen.keys()] } },
+          },
         },
-      };
+        ...[...seen].map(([origin, sigs]) => ({
+          previews: {
+            $elemMatch: { identity, origin, encodeSig: { $nin: sigs } },
+          },
+        })),
+      ];
     }),
   };
 }
