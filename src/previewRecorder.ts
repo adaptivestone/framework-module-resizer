@@ -311,6 +311,9 @@ export interface RecordOptions {
   // The size the previews were signed with (default: the stored dimensions), so a row another
   // worker stored can be told fresh or stale.
   originDims?: { width: number; height: number };
+  // The media's rows at the start of the render, passed to the replace as `{ expected }`: a store
+  // refuses the replace when the stored rows of a replaced identity changed since.
+  expected?: Preview[];
 }
 
 export interface RecordResult {
@@ -323,7 +326,11 @@ export interface RecordResult {
   // Identities left out because the media store holds them in a row with other signatures: not
   // covered, so the task fails and its retry replaces that row.
   blocked: string[];
-  // The stored rows the replacement removed (their files are not deleted).
+  // Identities of the replacement rows the media store refused to write: its replace stored and
+  // removed nothing while the reload shows the media (or the reload failed), so the stored rows of
+  // those identities changed since the render started. Not covered.
+  refused: string[];
+  // The stored rows the replacement removed.
   removed: Preview[];
   // Set when the persist failed: the caller rethrows `error`. A write the store rejected is
   // already logged here; an append result that is not an array (RESIZE_MEDIA_APPEND_RESULT_INVALID)
@@ -354,7 +361,7 @@ export class PreviewRecorder {
     previews: Preview[],
     opts: RecordOptions = {},
   ): Promise<RecordResult> {
-    const { backfillDims, replacing, originDims } = opts;
+    const { backfillDims, replacing, originDims, expected } = opts;
     const isReplacement = (p: Preview): boolean =>
       replacing?.has(this.#identity(scope, p)) === true;
     const replacements = replacing?.size ? previews.filter(isReplacement) : [];
@@ -366,6 +373,7 @@ export class PreviewRecorder {
       stored: [],
       alreadyStored: [],
       blocked: [],
+      refused: [],
       removed: [],
     };
     const kept = new Set<Preview>();
@@ -393,10 +401,16 @@ export class PreviewRecorder {
         result.blocked = appended.blocked;
       }
       if (replacements.length > 0) {
-        const replaced = await this.#replace(mediaId, scope, replacements);
+        const replaced = await this.#replace(
+          mediaId,
+          scope,
+          replacements,
+          expected,
+        );
         for (const p of replaced.stored) {
           kept.add(p);
         }
+        result.refused = replaced.refused;
         result.removed = replaced.removed;
       }
     } catch (error) {
@@ -515,20 +529,19 @@ export class PreviewRecorder {
       const reloaded = await this.#reload(mediaId);
       if (reloaded === null) {
         this.#warnGone(mediaId, leftOut);
+      } else if (reloaded === undefined) {
+        // A failed reload cannot say why: the rows are neither covered nor blocked.
+        logger.warn(
+          `resize: the media store left out ${leftOut.length} preview(s) for media ${mediaId}, and the media could not be reloaded to tell why; uploaded but not recorded storage refs: ${describeRefs(leftOut)}`,
+        );
       } else {
-        // A failed reload trusts the store's answer: the rows are another worker's.
-        const recorded = reloaded && catalog.storedIdentities(reloaded, scope);
-        const fresh =
-          reloaded && catalog.freshIdentities(reloaded, scope, originDims);
-        const duplicates = leftOut.filter(
-          (p) => !fresh || fresh.has(identity(p)),
-        );
+        const recorded = catalog.storedIdentities(reloaded, scope);
+        const fresh = catalog.freshIdentities(reloaded, scope, originDims);
+        const duplicates = leftOut.filter((p) => fresh.has(identity(p)));
         const others = leftOut.filter(
-          (p) => fresh && !fresh.has(identity(p)) && recorded?.has(identity(p)),
+          (p) => !fresh.has(identity(p)) && recorded.has(identity(p)),
         );
-        const lost = leftOut.filter(
-          (p) => recorded && !recorded.has(identity(p)),
-        );
+        const lost = leftOut.filter((p) => !recorded.has(identity(p)));
         if (duplicates.length > 0) {
           logger.warn(
             `resize: ${duplicates.length} preview(s) for media ${mediaId} were already stored by another worker; uploaded but not recorded storage refs: ${describeRefs(duplicates)}`,
@@ -553,23 +566,26 @@ export class PreviewRecorder {
     };
   }
 
-  /** The one replace write of `rows` and its reconciliation. */
+  /**
+   * The one replace write of `rows` (fenced on `expected` when it is given) and its
+   * reconciliation.
+   */
   async #replace(
     mediaId: string,
     scope: PreviewScope,
     rows: Preview[],
-  ): Promise<{ stored: Preview[]; removed: Preview[] }> {
+    expected: Preview[] | undefined,
+  ): Promise<{ stored: Preview[]; refused: string[]; removed: Preview[] }> {
     const { catalog, logger, media: mediaStore } = this.#deps;
+    // The replaced identities are named as well as carried by the rows: a store that removes
+    // only the rows of `identities` (all invalidate() ever needed) still removes the old rows.
+    const identities = rows.map((row) => this.#identity(scope, row));
     let result: ReplacedPreviews;
     try {
-      // The replaced identities are named as well as carried by the rows: a store that removes
-      // only the rows of `identities` (all invalidate() ever needed) still removes the old rows.
       result = checkReplaced(
-        await mediaStore.replacePreviews(
-          mediaId,
-          rows.map((row) => this.#identity(scope, row)),
-          rows,
-        ),
+        await (expected
+          ? mediaStore.replacePreviews(mediaId, identities, rows, { expected })
+          : mediaStore.replacePreviews(mediaId, identities, rows)),
       );
     } catch (err) {
       // The old row of each identity may still be there, so a reload by identity cannot tell:
@@ -586,8 +602,17 @@ export class PreviewRecorder {
     }
     const { removed } = result;
     if (result.stored.length === 0 && removed.length === 0) {
-      this.#warnGone(mediaId, rows);
-      return { stored: [], removed: [] };
+      // A store answers a gone media and a refused write alike; the reload tells them apart. A
+      // failed reload counts as refused: the media may still be there.
+      const reloaded = await this.#reload(mediaId);
+      if (reloaded === null) {
+        this.#warnGone(mediaId, rows);
+        return { stored: [], refused: [], removed: [] };
+      }
+      logger.warn(
+        `resize: the media store refused to replace ${rows.length} preview row(s) of media ${mediaId}: the stored rows of their identities changed since the render started${reloaded === undefined ? ' (the media could not be reloaded to check)' : ''}; uploaded but not recorded storage refs: ${describeRefs(rows)}`,
+      );
+      return { stored: [], refused: identities, removed: [] };
     }
     const kept = catalog.storedIdentities({ previews: result.stored }, scope);
     const lost = rows.filter((p) => !kept.has(this.#identity(scope, p)));
@@ -598,11 +623,12 @@ export class PreviewRecorder {
       // The rows this write removed: the outdated ones, or a row of the same identity another
       // worker stored meanwhile.
       logger.info(
-        `resize: replaced ${removed.length} outdated preview(s) of media ${mediaId}; their files are not deleted: storage refs ${describeRefs(removed)}`,
+        `resize: replaced ${removed.length} outdated preview(s) of media ${mediaId}: storage refs ${describeRefs(removed)}`,
       );
     }
     return {
       stored: rows.filter((p) => kept.has(this.#identity(scope, p))),
+      refused: [],
       removed,
     };
   }

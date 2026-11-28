@@ -171,10 +171,8 @@ test('changing webp.quality regenerates on the next read', async () => {
   // The outdated file is not deleted: that is the host's job.
   assert.ok(w.files.has(keyOf(r1)));
   assert.equal(
-    lines(
-      'info',
-      /replaced 1 outdated preview\(s\) of media m1; their files are not deleted/,
-    ).length,
+    lines('info', /replaced 1 outdated preview\(s\) of media m1: storage refs/)
+      .length,
     1,
   );
 
