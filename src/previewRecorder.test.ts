@@ -407,6 +407,12 @@ test('record() passes opts.expected to replacePreviews', async () => {
     replacing: new Set([replacement.identity as string]),
   });
   assert.equal(calls[1].length, 3);
+  // An empty `expected` (no row at the start of the render) still fences.
+  await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+    expected: [],
+  });
+  assert.deepEqual(calls[2][3], { expected: [] });
 });
 
 test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {

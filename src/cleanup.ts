@@ -92,11 +92,11 @@ export async function deleteUnreferenced(
   if (!args.enabled || !hasDelete(storage) || candidates.length === 0) {
     return [];
   }
-  const keep = (why: string): StorageRef[] => {
+  const keep = (why: string, error?: unknown): StorageRef[] => {
     logNeverThrow(
       logger,
       `${who}: ${why}, so ${candidates.length} unreferenced preview file(s) are kept: storage refs ${describeRefs(candidates)}`,
-      undefined,
+      error,
       'warn',
     );
     return [];
@@ -117,9 +117,10 @@ export async function deleteUnreferenced(
           named.add(canonicalJson({ ref }));
         }
       }
-    } catch {
+    } catch (error) {
       return keep(
         `a preview row or the original of media ${mediaId} has a storage ref that cannot be read`,
+        error,
       );
     }
     // A candidate whose own ref cannot be encoded cannot be compared, so it is kept, and logged.

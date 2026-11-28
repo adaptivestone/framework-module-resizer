@@ -593,7 +593,7 @@ export class PreviewRecorder {
     let result: ReplacedPreviews;
     try {
       result = checkReplaced(
-        await (expected
+        await (expected !== undefined
           ? mediaStore.replacePreviews(mediaId, identities, rows, { expected })
           : mediaStore.replacePreviews(mediaId, identities, rows)),
       );

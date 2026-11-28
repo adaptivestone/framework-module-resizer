@@ -710,6 +710,8 @@ export class Processor {
   readonly #deps: ProcessorDeps;
   readonly #recorder: PreviewRecorder;
   readonly #metrics: ResizeMetrics;
+  // The resolved `cleanup`: whether the files a write leaves unreferenced are deleted.
+  readonly #cleanup: boolean;
   // Pipelines whose task found every requested preview already fresh: warned once each.
   readonly #warnedAllFresh = new Set<string>();
   // Whether a media store that dropped the dimension backfill was warned about.
@@ -722,6 +724,7 @@ export class Processor {
   constructor(deps: ProcessorDeps) {
     this.#deps = deps;
     this.#metrics = deps.metrics ?? noMetrics;
+    this.#cleanup = deps.cleanup ?? true;
     this.#recorder = new PreviewRecorder({
       catalog: deps.catalog,
       media: deps.media,
@@ -803,13 +806,19 @@ export class Processor {
     // too). A read that fails deletes nothing and counts every refused variant.
     const read =
       persist &&
-      (((this.#deps.cleanup ?? true) &&
-        hasDelete(storage) &&
-        candidates.length > 0) ||
+      ((this.#cleanup && hasDelete(storage) && candidates.length > 0) ||
         refused.size > 0);
     const fresh = read
       ? await Promise.try(() => mediaStore.loadMedia(mediaId)).catch(
-          () => undefined,
+          (err: unknown) => {
+            logNeverThrow(
+              this.#deps.logger,
+              `resize generate: could not reload media ${mediaId} after its write`,
+              err,
+              'warn',
+            );
+            return undefined;
+          },
         )
       : undefined;
     const undeleted = await this.#afterPersist(
@@ -1254,11 +1263,11 @@ export class Processor {
     pending: Pick<RenderPendingResult, 'candidates' | 'removed'>,
     fresh: MediaLike | null | undefined,
   ): Promise<StorageRef[]> {
-    const { cleanup, hooks, logger, storage } = this.#deps;
+    const { hooks, logger, storage } = this.#deps;
     const undeleted = await deleteUnreferenced({
       storage,
       logger,
-      enabled: cleanup ?? true,
+      enabled: this.#cleanup,
       who,
       mediaId,
       candidates: pending.candidates,

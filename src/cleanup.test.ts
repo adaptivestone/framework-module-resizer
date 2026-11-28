@@ -97,7 +97,7 @@ test('a failed or skipped read keeps every candidate and logs their refs', async
   assert.ok(line.includes('"b"'), line);
 });
 
-test('a row whose ref cannot be read keeps every candidate', async () => {
+test('a row whose ref cannot be read keeps every candidate, and the line carries the error', async () => {
   const { args, deleted, logs } = world();
   const fresh = {
     previews: [
@@ -114,6 +114,8 @@ test('a row whose ref cannot be read keeps every candidate', async () => {
   assert.deepEqual(deleted, []);
   assert.equal(logs.warn.length, 1);
   assert.match(String(logs.warn[0][0]), /cannot be read/);
+  // What JSON.stringify threw on the bigint.
+  assert.ok(logs.warn[0][1] instanceof TypeError);
 });
 
 test('an original whose ref cannot be read keeps every candidate, and the line names the original too', async () => {

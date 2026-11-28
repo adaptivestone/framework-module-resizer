@@ -7124,6 +7124,15 @@ describe('cleanup after the persist', () => {
     for (const upload of refused) {
       assert.ok(String(kept[0][0]).includes(upload.key));
     }
+    // The read's own error is logged once, beside the files it kept.
+    const readErrors = w.logs.warn.filter(
+      (args) => args[1] instanceof Error && args[1].message === 'read',
+    );
+    assert.equal(readErrors.length, 1);
+    assert.match(
+      String(readErrors[0][0]),
+      /^resize generate: could not reload media m1 after its write/,
+    );
   });
 
   test('generate() whose fresh read finds the media gone deletes the refused upload and counts no failure', async () => {

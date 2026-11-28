@@ -915,9 +915,22 @@ export class Resizer {
       refs.push(ref);
     }
     if (doubtful.length > 0) {
+      // Each file once: rows can share a ref (one that cannot be encoded counts as its own).
+      const seen = new Set<string>();
+      const files = doubtful.filter((ref) => {
+        const key = refKey(ref);
+        if (key === undefined) {
+          return true;
+        }
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
       logNeverThrow(
         this.logger,
-        `resize deleteMedia: ${doubtful.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${doubtful.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
+        `resize deleteMedia: ${files.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${files.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
         undefined,
         'warn',
       );

@@ -234,19 +234,20 @@ test("'retain' keeps, and logs, a preview file whose ref cannot be compared with
   resetResizerForTests();
 
   // An original ref that cannot be encoded: no preview can be told apart from it, so all are kept.
+  // Two rows that name one file count as one file.
   const original = world();
   const kept = await original.r.deleteMedia({
     media: {
       id: 'm1',
       original: { storageRef: { key: 'o', n: 1n } },
-      previews: [row('p1', DEFAULT)],
+      previews: [row('p1', DEFAULT), row('p1', DEFAULT, '32x32')],
     },
   });
   assert.deepEqual(kept, { deleted: [], failed: [] });
   assert.deepEqual(original.deleted, []);
   assert.equal(original.warns.length, 1);
   assert.match(original.warns[0], /1 preview file\(s\) of media m1 are kept/);
-  assert.match(original.warns[0], /"p1"/);
+  assert.equal(original.warns[0].match(/"p1"/g)?.length, 1);
 });
 
 test('a null row in previews is skipped; the other rows are deleted', async () => {
