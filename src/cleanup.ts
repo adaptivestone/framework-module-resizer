@@ -22,7 +22,7 @@ export function hasDelete(storage: ResizeStorage): storage is DeletableStorage {
 }
 
 /** A ref's canonical JSON, or `undefined` when it cannot be encoded. */
-function refKey(ref: StorageRef): string | undefined {
+export function refKey(ref: StorageRef): string | undefined {
   try {
     return canonicalJson({ ref });
   } catch {

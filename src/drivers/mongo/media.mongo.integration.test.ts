@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { types } from 'node:util';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -2875,10 +2875,13 @@ describe('deleteMedia() while a worker uploads', () => {
       }
       return upload(args);
     };
-    const webps = async () =>
-      (await readdir(publicRoot, { recursive: true })).filter((file) =>
-        file.endsWith('.webp'),
-      );
+    // Every file under the temp root (the public root and the private one beside it), as paths
+    // relative to it.
+    const filesOnDisk = async () =>
+      (await readdir(root, { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(root, join(entry.parentPath, entry.name)))
+        .sort();
     const logger: ResizeLogger = {
       info: () => {},
       warn: () => {},
@@ -2914,7 +2917,13 @@ describe('deleteMedia() while a worker uploads', () => {
       media: (await store.loadMedia(id)) as MediaLike,
       sizes: [{ width: 16, height: 16 }],
     });
-    assert.equal((await webps()).length, 1, 'sanity check: one preview file');
+    const originalFile = join(
+      'public-private',
+      (original.storageRef as { path: string }).path,
+    );
+    const onDisk = await filesOnDisk();
+    assert.equal(onDisk.length, 2, 'sanity check: the original and a preview');
+    assert.ok(onDisk.includes(originalFile), 'sanity check: the original');
     const copy = (await Media().findById(id).lean()) as unknown as MediaLike;
     let removed: Awaited<ReturnType<Resizer['deleteMedia']>> | undefined;
     hook = async () => {
@@ -2933,7 +2942,7 @@ describe('deleteMedia() while a worker uploads', () => {
       deleted: [copy.previews?.[0]?.storageRef],
       failed: [],
     });
-    assert.deepEqual(await webps(), []);
+    assert.deepEqual(await filesOnDisk(), [originalFile]);
     await storage.download(original.storageRef);
     // One delivery: the upload after the hook succeeded, and the task deleted it itself.
     assert.deepEqual(

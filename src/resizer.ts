@@ -7,7 +7,7 @@
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
-import { deleteRefs, hasDelete } from './cleanup.ts';
+import { deleteRefs, hasDelete, refKey } from './cleanup.ts';
 import defaultResizeConfig, { defaultCoordination } from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
@@ -860,9 +860,10 @@ export class Resizer {
   /**
    * Only for a media whose document the host already deleted: delete the files `media` (the copy
    * the host loaded before) names, this Resizer's previews of every pipeline, each distinct ref
-   * once, and the original only with `originals: 'delete'`. It ignores `cleanup`. One loadMedia
-   * must find the document gone: a document still there is RESIZE_MEDIA_STILL_EXISTS, a load that
-   * rejects rejects, and either way nothing is deleted. A storage without `delete(ref)` is
+   * once, and the original only with `originals: 'delete'` (otherwise a preview row that names the
+   * original's ref, or one that cannot be compared with it, is kept). It ignores `cleanup`. One
+   * loadMedia must find the document gone: a document still there is RESIZE_MEDIA_STILL_EXISTS, a
+   * load that rejects rejects, and either way nothing is deleted. A storage without `delete(ref)` is
    * RESIZE_STORAGE_DELETE_MISSING, before any load. A delete that rejects is returned in `failed`,
    * never thrown. A task still running for the media finds it gone and deletes its own uploads.
    */
@@ -888,14 +889,30 @@ export class Resizer {
         { code: 'RESIZE_MEDIA_STILL_EXISTS', mediaId },
       );
     }
-    // A lean copy can hold `previews: null` or `original: null`.
+    // A lean copy can hold `previews: null`, a `null` row or `original: null`.
+    const original = opts.media.original?.storageRef;
+    const retainOriginal = opts.originals !== 'delete' && original != null;
+    const originalKey = original != null ? refKey(original) : undefined;
     const refs: StorageRef[] = [];
     for (const row of opts.media.previews ?? []) {
-      if (row.storageRef != null && previewScope(row).resizer === this.name) {
-        refs.push(row.storageRef);
+      const ref = row?.storageRef;
+      if (ref == null || previewScope(row).resizer !== this.name) {
+        continue;
       }
+      // A retained original is never deleted through a row that names it: a ref equal to it as
+      // canonical JSON is kept, and so is any ref when either cannot be encoded (kept on doubt).
+      if (retainOriginal) {
+        const key = refKey(ref);
+        if (
+          key === undefined ||
+          originalKey === undefined ||
+          key === originalKey
+        ) {
+          continue;
+        }
+      }
+      refs.push(ref);
     }
-    const original = opts.media.original?.storageRef;
     if (opts.originals === 'delete' && original != null) {
       refs.push(original);
     }

@@ -38,11 +38,16 @@ const copy = (): MediaLike => ({
   ],
 });
 
-/** A Resizer over a storage holding o, p1, p2 and q1, and a media store whose load is `load`. */
+/**
+ * A Resizer (named `name`, default 'default') over a storage holding o, p1, p2 and q1, and a media
+ * store whose load is `load`.
+ */
 function world(
   opts: {
     load?: (mediaId: string) => Promise<MediaLike | null>;
     withDelete?: boolean;
+    name?: string;
+    cleanup?: boolean;
   } = {},
 ) {
   const memory = memoryStorage({ withDelete: opts.withDelete ?? true });
@@ -51,6 +56,8 @@ function world(
   }
   const load = mock.fn(opts.load ?? (async () => null));
   const r = new Resizer({
+    ...(opts.name === undefined ? {} : { name: opts.name }),
+    ...(opts.cleanup === undefined ? {} : { cleanup: opts.cleanup }),
     logger: silentLogger,
     storage: memory.storage,
     media: fakeMedia({ load }),
@@ -159,4 +166,124 @@ test('a storage without delete throws RESIZE_STORAGE_DELETE_MISSING before any l
   });
   assert.equal(load.mock.callCount(), 0);
   assert.deepEqual(fileKeys(files), ['o', 'p1', 'p2', 'q1']);
+});
+
+const DEFAULT = { resizer: 'default', pipeline: 'default' };
+
+// A preview row of this Resizer that names the original's own file (keys in another order), and p1.
+const sharingOriginal = (): MediaLike => ({
+  id: 'm1',
+  original: { storageRef: { bucket: 'b', key: 'o' }, format: 'png' },
+  previews: [
+    { ...row('o', DEFAULT), storageRef: { key: 'o', bucket: 'b' } },
+    row('p1', DEFAULT, '32x32'),
+  ],
+});
+
+test("'retain' never deletes the original through a preview row that names its ref", async () => {
+  const { r, deleted, files } = world();
+
+  const result = await r.deleteMedia({ media: sharingOriginal() });
+
+  assert.deepEqual(result, { deleted: [{ key: 'p1' }], failed: [] });
+  assert.deepEqual(deleted, ['p1']);
+  assert.ok(files.has('o'));
+});
+
+test("'delete' deletes an original that a preview row also names, once", async () => {
+  const { r, deleted, files } = world();
+
+  const result = await r.deleteMedia({
+    media: sharingOriginal(),
+    originals: 'delete',
+  });
+
+  assert.deepEqual(result, {
+    deleted: [{ key: 'o', bucket: 'b' }, { key: 'p1' }],
+    failed: [],
+  });
+  assert.deepEqual(deleted, ['o', 'p1']);
+  assert.equal(files.has('o'), false);
+});
+
+test("'retain' keeps a preview file whose ref cannot be compared with the original's", async () => {
+  // A preview ref that cannot be encoded as JSON (a bigint) may name the original: kept.
+  const own = world();
+  const preview = await own.r.deleteMedia({
+    media: {
+      id: 'm1',
+      original: { storageRef: { key: 'o' } },
+      previews: [
+        { ...row('o', DEFAULT), storageRef: { key: 'o', n: 1n } },
+        row('p1', DEFAULT),
+      ],
+    },
+  });
+  assert.deepEqual(preview, { deleted: [{ key: 'p1' }], failed: [] });
+  assert.deepEqual(own.deleted, ['p1']);
+  resetResizerForTests();
+
+  // An original ref that cannot be encoded: no preview can be told apart from it, so all are kept.
+  const original = world();
+  const kept = await original.r.deleteMedia({
+    media: {
+      id: 'm1',
+      original: { storageRef: { key: 'o', n: 1n } },
+      previews: [row('p1', DEFAULT)],
+    },
+  });
+  assert.deepEqual(kept, { deleted: [], failed: [] });
+  assert.deepEqual(original.deleted, []);
+});
+
+test('a null row in previews is skipped; the other rows are deleted', async () => {
+  const { r } = world();
+  const media = {
+    ...copy(),
+    previews: [null, ...(copy().previews ?? [])],
+  } as unknown as MediaLike;
+
+  const result = await r.deleteMedia({ media });
+
+  assert.deepEqual(result, {
+    deleted: [{ key: 'p1' }, { key: 'p2' }],
+    failed: [],
+  });
+});
+
+test("a Resizer deletes only its own rows: 'other' deletes q1, and a row stored without its resizer is the default Resizer's", async () => {
+  const { r, deleted } = world({ name: 'other' });
+  const { resizer: _resizer, ...legacy } = row('p2', DEFAULT);
+  const media = copy();
+  media.previews?.push(legacy as Preview);
+
+  const result = await r.deleteMedia({ media });
+
+  assert.deepEqual(result, { deleted: [{ key: 'q1' }], failed: [] });
+  assert.deepEqual(deleted, ['q1']);
+});
+
+test('a row without a storageRef is skipped', async () => {
+  const { r, deleted } = world();
+  const { storageRef: _storageRef, ...noRef } = row('p2', DEFAULT);
+  const { resizer: _resizer, ...legacy } = row('p1', DEFAULT);
+
+  const result = await r.deleteMedia({
+    media: { id: 'm1', previews: [noRef, legacy] as unknown as Preview[] },
+  });
+
+  assert.deepEqual(result, { deleted: [{ key: 'p1' }], failed: [] });
+  assert.deepEqual(deleted, ['p1']);
+});
+
+test('cleanup: false does not stop deleteMedia(), an explicit call', async () => {
+  const { r, deleted } = world({ cleanup: false });
+
+  const result = await r.deleteMedia({ media: copy() });
+
+  assert.deepEqual(result, {
+    deleted: [{ key: 'p1' }, { key: 'p2' }],
+    failed: [],
+  });
+  assert.deepEqual(deleted, ['p1', 'p2']);
 });
