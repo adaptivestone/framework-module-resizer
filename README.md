@@ -2158,9 +2158,9 @@ Measured with `SIGSTOP` on one machine, not on Lambda's freeze: a delivery that 
     deploy reaches this worker, so `RESIZE_PIPELINE_UNKNOWN` and `RESIZE_DECODER_MISSING` stay
     `true`, and so does every unclear case. `RESIZE_MEDIA_ROW_NOT_KEPT` is the one exception: a
     deployed store fix would help, but every retry until then costs a render and an upload, and an
-    orphaned file with `cleanup: false`, a storage without `delete`, or a store that loses
-    `storageRef`. `ResizeOriginalError` and `ResizeConfigError` default
-    to `false`, like `ResizeSecurityError`, and any other `ResizeError` to `true`;
+    orphaned file with `cleanup: false` or a storage without `delete`. `ResizeOriginalError` and
+    `ResizeConfigError` default to `false`, like `ResizeSecurityError`, and any other `ResizeError`
+    to `true`;
     `RESIZE_WORKER_INCOMPLETE` is `false` only when every missing variant failed with `false` and
     the media still holds the original they were rendered from, `generate()`'s
     `RESIZE_GENERATE_FAILED` only when every variant did, and `uploadOriginal()`'s
