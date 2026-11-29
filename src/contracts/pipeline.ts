@@ -56,4 +56,11 @@ export interface Pipeline {
    * this pipeline are regenerated on their next read.
    */
   version?: string;
+  /**
+   * `false`: a stale stored preview of this pipeline is never served. Its cell is missing until the
+   * replacement is stored: queued through `beforeEnqueue` and listed in `decision.missing`. Any
+   * reason makes a row stale (another original, other image settings, another `version`). Default
+   * `true`; only `false` hides.
+   */
+  serveStale?: boolean;
 }

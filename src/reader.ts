@@ -2,7 +2,8 @@
 // stored preview) vs missing (handed to the Dispatcher), threading three host waterfalls
 // (resolveSizes / beforeEnqueue / formatPublicUrls) and never throwing into the caller's read. A
 // stale stored preview (made from another original or with other settings) is still served,
-// marked stale, and its replacement is queued with the missing ones.
+// marked stale, and its replacement is queued with the missing ones; a pipeline with
+// `serveStale: false` serves none, and each such cell is missing until its replacement is stored.
 // `prewarm` is the request half of pre-warming at upload: it expands the catalog through the same
 // waterfalls and hands what is missing or stale to the Dispatcher, which confirms what was
 // queued. The original itself is never served: an original smaller than the box still gets a
@@ -170,6 +171,9 @@ export class Reader {
             fresh: catalog.storedPreviews(media, scope),
             stale: new Map<string, Preview>(),
           };
+      // Read from the live pipeline object, as its version is. An unregistered name gets the
+      // frozen empty pipeline, and its stale map is empty anyway.
+      const serveStale = pipelines.get(pipeline).serveStale !== false;
 
       // Missing and stale variants, in cell order: one list for the hook and one task.
       const toQueue: MissingPreview[] = [];
@@ -192,9 +196,12 @@ export class Reader {
             filters: size.filters,
           });
           const fresh = previewMap.get(identity);
-          const existing = fresh ?? staleMap.get(identity);
-          // A stale row joins the queue before its URL is built: when the driver rejects its ref,
-          // the replacement still gets a new one.
+          // A pipeline with `serveStale: false` ignores its stale row here, before any URL is
+          // built: the cell takes the missing branch below, so it is queued and counted as missing.
+          const existing =
+            fresh ?? (serveStale ? staleMap.get(identity) : undefined);
+          // A served stale row joins the queue before its URL is built: when the driver rejects
+          // its ref, the replacement still gets a new one.
           if (!fresh && existing && !queuedIdentities.has(identity)) {
             queuedIdentities.add(identity);
             staleIdentities.add(identity);

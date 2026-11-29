@@ -695,6 +695,89 @@ test('a stale row whose regeneration keeps failing stays served', async () => {
   assert.equal(w.tasks.rows.length, 1);
 });
 
+test('serveStale: false hides a stale row while its task is pending and while it waits for a retry', async () => {
+  const w = world({
+    timing: { maxAttempts: 2, retryBackoffMs: { base: 60_000, max: 60_000 } },
+  });
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  pipeline.version = 'v2';
+  // The original is gone, so the attempt fails, and its task waits for a retry.
+  w.files.delete(
+    (doc.original as { storageRef: { key: string } }).storageRef.key,
+  );
+
+  const pending = await w.read(r, doc);
+  assert.deepEqual(pending.decision.ready, []);
+  assert.deepEqual(
+    pending.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  assert.equal(w.tasks.rows.length, 1);
+  await workUntil(
+    { logger: r.logger, resizers: [r] },
+    () =>
+      w.tasks.rows[0].attempts === 1 && w.tasks.rows[0].status === 'pending',
+  );
+
+  const failing = await w.read(r, doc);
+  assert.deepEqual(failing.decision.ready, []);
+  assert.deepEqual(
+    failing.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  assert.equal(w.tasks.rows.length, 1); // the gate holds: nothing more is queued
+});
+
+test('serveStale: false hides a stale row whose task is dead', async () => {
+  const w = world({ timing: { maxAttempts: 1 } });
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  pipeline.version = 'v2';
+  w.files.delete(
+    (doc.original as { storageRef: { key: string } }).storageRef.key,
+  );
+
+  const first = await w.read(r, doc);
+  assert.deepEqual(first.decision.ready, []);
+  assert.deepEqual(
+    first.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  await w.work(r);
+  assert.equal(w.tasks.rows[0].status, 'dead');
+
+  const dead = await w.read(r, doc);
+  assert.deepEqual(dead.decision.ready, []);
+  assert.deepEqual(
+    dead.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  // The dead task holds the gate for its cooldown: nothing more is queued.
+  assert.equal(w.tasks.rows.length, 1);
+});
+
+test('serveStale: false serves the new row once its task has stored it', async () => {
+  const w = world();
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  pipeline.version = 'v2';
+
+  const first = await w.read(r, doc);
+  assert.deepEqual(first.decision.ready, []);
+  await w.work(r);
+  assert.equal(w.tasks.rows[0].status, 'completed');
+
+  const served = await w.read(r, doc);
+  assert.equal(served.decision.ready.length, 1);
+  assert.equal(served.decision.ready[0].stale, undefined);
+  assert.equal(served.decision.ready[0].url, `/m/${keyOf(rowsOf(doc)[0])}`);
+  assert.equal('stale' in served.decision, false);
+});
+
 test("a beforeEnqueue tap's `fit: 1` is a cover variant: queued, rendered, stored and signed as one", async () => {
   const w = world();
   const config = webpConfig(80);

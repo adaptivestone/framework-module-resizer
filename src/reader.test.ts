@@ -2320,19 +2320,23 @@ describe('freshness on the read path', () => {
       storage?: ResizeStorage;
       hooks?: HookBus;
       logger?: ResizeLogger;
+      pipelines?: PipelineRegistry;
+      eagerOnly?: boolean; // no task queue, so no Dispatcher
     } = {},
   ) {
     const tasks = new MemoryTaskQueue();
     const sink = recordingMetrics();
     const deps = readerDeps(
-      new Dispatcher({
-        tasks,
-        locks: undefined, // a task queue that gates by task needs none
-        coordination: defaultCoordination,
-        timingOf: (queue) => timingOf(tasks, queue),
-        name: 'default',
-        logger: silent,
-      }),
+      opts.eagerOnly
+        ? undefined
+        : new Dispatcher({
+            tasks,
+            locks: undefined, // a task queue that gates by task needs none
+            coordination: defaultCoordination,
+            timingOf: (queue) => timingOf(tasks, queue),
+            name: 'default',
+            logger: silent,
+          }),
     );
     const reader = new Reader({
       ...deps,
@@ -2340,6 +2344,7 @@ describe('freshness on the read path', () => {
       storage: opts.storage ?? deps.storage,
       hooks: opts.hooks ?? deps.hooks,
       logger: opts.logger ?? deps.logger,
+      pipelines: opts.pipelines ?? deps.pipelines,
     });
     const named = (name: string) =>
       sink.calls.filter((call) => call.name === name);
@@ -2513,6 +2518,115 @@ describe('freshness on the read path', () => {
       named('resize.read').map((call) => call.labels.outcome),
       ['enqueued', 'in-flight'],
     );
+  });
+
+  const hiding = new PipelineRegistry({ default: { serveStale: false } });
+
+  test('serveStale: false: a stale row is not served; its cell is missing, goes through beforeEnqueue, is queued and counted as missing', async () => {
+    const seen: unknown[] = [];
+    const urls: unknown[] = [];
+    const hooks = new HookBus({
+      logger: silent,
+      taps: {
+        beforeEnqueue: (list) => {
+          seen.push(structuredClone(list));
+          return list;
+        },
+      },
+    });
+    const storage = makeStorage({
+      publicUrl: (ref: StorageRef) => {
+        urls.push(ref);
+        return 'https://cdn/x';
+      },
+    });
+    const { reader, tasks, named } = freshReader({
+      hooks,
+      storage,
+      pipelines: hiding,
+    });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.deepEqual(decision.ready, []);
+    assert.deepEqual(decision.missing, [variant]);
+    assert.equal(Object.hasOwn(decision, 'stale'), false);
+    assert.deepEqual(seen, [[variant]]);
+    assert.deepEqual(tasks.added[0].previews, [variant]);
+    assert.deepEqual(urls, []); // no URL is built for it, so no publicUrl log either
+    const [read] = named('resize.read');
+    assert.equal(read.labels.outcome, 'enqueued');
+    assert.equal(read.context.missing, 1);
+    assert.equal(read.context.stale, 0);
+    assert.deepEqual(named('resize.preview.stale'), []);
+  });
+
+  test('serveStale: false still serves a fresh row', async () => {
+    const { reader, tasks } = freshReader({ pipelines: hiding });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config }),
+      sizes,
+    });
+    assert.equal(decision.ready.length, 1);
+    assert.equal(decision.ready[0].url, 'https://cdn/p1');
+    assert.equal(decision.ready[0].stale, undefined);
+    assert.deepEqual(decision.missing, []);
+    assert.equal(tasks.rows.length, 0);
+  });
+
+  test('serveStale: false: a formatPublicUrls tap that throws never brings the stale row back', async () => {
+    const hooks = new HookBus({
+      logger: silent,
+      taps: {
+        formatPublicUrls: () => {
+          throw new Error('tap');
+        },
+      },
+    });
+    const { reader } = freshReader({ hooks, pipelines: hiding });
+    const { decision, output } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.equal(output, undefined);
+    assert.deepEqual(decision.ready, []);
+    assert.deepEqual(decision.missing, [variant]);
+  });
+
+  test('serveStale: false: with enqueueMissing: false or no task queue, the cell is still hidden and missing', async () => {
+    const suppressed = freshReader({ pipelines: hiding });
+    const off = await suppressed.reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+      enqueueMissing: false,
+    });
+    assert.deepEqual(off.decision.ready, []);
+    assert.deepEqual(off.decision.missing, [variant]);
+    assert.equal(suppressed.tasks.rows.length, 0);
+
+    const eager = freshReader({ pipelines: hiding, eagerOnly: true });
+    const none = await eager.reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.deepEqual(none.decision.ready, []);
+    assert.deepEqual(none.decision.missing, [variant]);
+  });
+
+  test('serveStale: true serves a stale row marked stale, as an unset serveStale does', async () => {
+    const { reader, tasks } = freshReader({
+      pipelines: new PipelineRegistry({ default: { serveStale: true } }),
+    });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.equal(decision.ready.length, 1);
+    assert.equal(decision.ready[0].stale, true);
+    assert.deepEqual(decision.stale, [variant]);
+    assert.deepEqual(decision.missing, []);
+    assert.equal(tasks.rows.length, 1);
   });
 });
 

@@ -146,7 +146,8 @@ export interface ReadyEntry {
    * Set only when the stored preview is stale: made from another original, or with other image
    * settings or pipeline version, or it cannot be proven fresh (written before previews recorded
    * their signatures, or its media has no stored dimensions or no original). It is still served,
-   * and its replacement is requested like a missing variant (see `ReadDecision.stale`).
+   * unless its pipeline sets `serveStale: false`, and its replacement is requested like a missing
+   * variant (see `ReadDecision.stale`).
    */
   stale?: true;
 }
@@ -159,7 +160,8 @@ export interface ReadDecision {
    * `missing`. Like `missing`, they are requested, and queued only when the read queues (not
    * with `enqueueMissing: false`, without an original, or without a usable task queue), so it does
    * not confirm a queued task; nor that the stale preview was served (a cell whose `publicUrl`
-   * threw is not). Set only when there is one, so a fresh decision has no `stale` key.
+   * threw is not). Set only when there is one, so a fresh decision has no `stale` key. A pipeline
+   * with `serveStale: false` lists its stale cells in `missing`, never here.
    */
   stale?: MissingPreview[];
 }
