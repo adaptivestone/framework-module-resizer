@@ -238,9 +238,8 @@ is `RESIZE_CONFIG_STORAGE_MISSING`; without a `database` section or a `media` op
 `RESIZE_MEDIA_REQUIRED`; a `'database'` queue without a `database` section is
 `RESIZE_CONFIG_INVALID`.
 
-With strict types, a loaded Mongoose document is not a `MediaLike` (Mongoose types nested fields
-as nullable): pass `media: doc as MediaLike`. One cast is enough; `as unknown as` hides real
-mismatches. Or type the model's `original` and `previews` paths with `Original` and `Preview`.
+A loaded Mongoose document, hydrated or lean, is a `MediaInput` (its fields may be `null`): every
+Resizer call that takes a `media` accepts it with no cast.
 
 Wired by hand, the same Resizer is:
 
@@ -391,8 +390,8 @@ a task queue, so the process consumes nothing (an `error` line says so). Framewo
     for `invalidate()`, `InvalidateOpts`; for `uploadOriginal()`, `UploadOriginalOpts`; for
     `adoptOriginal()`, `AdoptOriginalOpts`; and `PictureUrls`, what `formatPictureUrls` makes of a
     decision;
-  - the media and preview shapes: `MediaLike`, `Original`, `OriginalFormat`, `Preview`,
-    `PreviewFormat`, `PreviewScope`, `Filters`, `StorageRef`;
+  - the media and preview shapes: `MediaLike`, `MediaInput`, `Original`, `OriginalFormat`,
+    `Preview`, `PreviewFormat`, `PreviewScope`, `Filters`, `StorageRef`;
   - the config sections: the image settings `ResizeConfig`, `ResizeLimits` and `ResizeFailOn`, and `DeepPartial`
     for overrides; storage `StorageConfig`, `LocalStorageConfig`, `S3StorageConfig`; database
     `MongoDatabaseConfig`; coordination `CoordinationOptions`; worker `FrameworkWorkerConfig`; the

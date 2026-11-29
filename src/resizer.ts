@@ -50,6 +50,7 @@ import type {
   GenerateResult,
   InvalidateOpts,
   LazyPart,
+  MediaInput,
   MediaLike,
   Original,
   PrewarmOpts,
@@ -869,7 +870,7 @@ export class Resizer {
    * media finds it gone and deletes its own uploads.
    */
   async deleteMedia(opts: {
-    media: MediaLike;
+    media: MediaInput;
     originals?: 'retain' | 'delete';
   }): Promise<{
     deleted: StorageRef[];
@@ -883,7 +884,9 @@ export class Resizer {
         { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
       );
     }
-    const mediaId = requireMediaId(opts.media);
+    // MediaInput as MediaLike: every reader treats null as absent (see Reader.resolve).
+    const media = opts.media as MediaLike;
+    const mediaId = requireMediaId(media);
     if (await this.media.loadMedia(mediaId)) {
       throw new ResizeMediaError(
         `resize: deleteMedia() found media ${mediaId} still in the media store, so nothing was deleted — delete the document first, then call deleteMedia() with the copy you loaded before; for a media that stays, use invalidate()`,
@@ -891,13 +894,13 @@ export class Resizer {
       );
     }
     // A lean copy can hold `previews: null`, a `null` row or `original: null`.
-    const original = opts.media.original?.storageRef;
+    const original = media.original?.storageRef;
     const retainOriginal = opts.originals !== 'delete' && original != null;
     const originalKey = original != null ? refKey(original) : undefined;
     const refs: StorageRef[] = [];
     const doubtful: StorageRef[] = [];
     const doubtfulKeys = new Set<string>();
-    for (const row of opts.media.previews ?? []) {
+    for (const row of media.previews ?? []) {
       const ref = row?.storageRef;
       if (ref == null || previewScope(row).resizer !== this.name) {
         continue;

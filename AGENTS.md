@@ -177,9 +177,8 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Keep `minimize: false` on the media schema (already the Framework `BaseModel` default; direct
    Mongoose users pass `{ minimize: false }` to `new Schema`), or empty objects in `storageRef` values
    can disappear on save. A hand-written schema has its fields listed under
-   `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` in [Error codes](./README.md#error-codes). With strict types,
-   pass a loaded document as `media: doc as MediaLike` (`import type { MediaLike }`), or type the
-   model's `original`/`previews` paths with `Original`/`Preview` (framework hosts: `TsTypeOverride`).
+   `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` in [Error codes](./README.md#error-codes). A loaded document,
+   hydrated or lean, passes as `media` with no cast (`MediaInput`).
 
 7. Prepare queue infrastructure outside the resizer runtime. The `ResizeTask` model declares its
    indexes (the framework's `Lock` model too, used only beside a task queue without `gatesByTask`,

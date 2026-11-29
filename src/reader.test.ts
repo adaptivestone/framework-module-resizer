@@ -707,6 +707,61 @@ describe('resolve — partitioning', () => {
     assert.equal(decision.missing.length, 1);
     assert.equal(decision.missing[0].sizeKey, '300x300');
   });
+
+  test('a lean document with null fields reads as one without them: served stale, queued, never a throw', async () => {
+    const tasks = new MemoryTaskQueue();
+    const reader = new Reader(
+      readerDeps(
+        new Dispatcher({
+          tasks,
+          locks: undefined, // a task queue that gates by task needs none
+          coordination: defaultCoordination,
+          timingOf: (queue) => timingOf(tasks, queue),
+          name: 'default',
+          logger: silent,
+        }),
+      ),
+    );
+    const { decision } = await reader.resolve({
+      media: {
+        _id: { toString: () => 'm1' },
+        original: {
+          storageRef: { key: 'o' },
+          width: 64,
+          height: 48,
+          format: null,
+          size: null,
+        },
+        previews: [
+          {
+            storageRef: { key: 'p' },
+            identity: null,
+            resizer: null,
+            pipeline: null,
+            sizeKey: '10x10',
+            format: 'webp',
+            contentType: 'image/webp',
+            filters: null,
+            fit: null,
+            origin: null,
+            encodeSig: null,
+          },
+        ],
+      },
+      sizes: [{ width: 10, height: 10 }],
+    });
+    assert.deepEqual(
+      decision.ready.map((e) => [e.url, e.stale]),
+      [['https://cdn/p', true]],
+    );
+    assert.equal(tasks.added.length, 1);
+    const none = await reader.resolve({
+      media: { id: 'm2', original: null, previews: null },
+      sizes: [{ width: 10, height: 10 }],
+    });
+    assert.deepEqual(none.decision.ready, []);
+    assert.equal(none.decision.missing.length, 1);
+  });
 });
 
 // ---------------------------------------------------------------------------

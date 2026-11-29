@@ -126,6 +126,24 @@ export interface MediaLike {
   previews?: Preview[];
 }
 
+/**
+ * A media as a database hands it back: a hydrated or lean Mongoose document of a schema that spreads
+ * resizeMediaSchemaFragment passes as it is. Any field may be absent or null, and `filters` is what a
+ * Mixed path reads as. resolve, prewarm, generate, invalidate and deleteMedia take it; a MediaLike is one.
+ */
+export interface MediaInput {
+  id?: string | null;
+  _id?: { toString(): string } | null;
+  original?: { [K in keyof Original]?: Original[K] | null } | null;
+  previews?:
+    | readonly ({
+        [K in Exclude<keyof Preview, 'filters'>]?: Preview[K] | null;
+      } & {
+        filters?: unknown;
+      })[]
+    | null;
+}
+
 // fit:true → the uncropped variant bounded by config.maxSize (size key "fit").
 // width/height present → a cropped (cover) variant. filters → keyed alternate rendering.
 export interface SizeInput {
@@ -255,7 +273,7 @@ export interface PictureUrls {
 export type LazyPart<T> = () => T | Promise<T>;
 
 export interface ResolveOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -265,7 +283,7 @@ export interface ResolveOpts {
 }
 
 export interface PrewarmOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -275,7 +293,7 @@ export interface PrewarmOpts {
 
 // Options for eager `generate`.
 export interface GenerateOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -302,7 +320,7 @@ export interface GenerateResult {
 
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.
 export interface InvalidateOpts {
-  media: MediaLike;
+  media: MediaInput;
   pipeline?: string; // only its rows; default: every pipeline of this Resizer
 }
 

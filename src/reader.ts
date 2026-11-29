@@ -122,7 +122,10 @@ export class Reader {
 
     try {
       // Inside the guard, so a missing options object also returns the safe empty decision.
-      const { media } = opts;
+      // MediaInput is MediaLike as a database returns it. Every reader treats null as absent (`??`,
+      // `?.`, `== null`, `typeof`: images.ts requireMediaId, previewScope, isUsablePreview,
+      // freshness.ts storedDims, expectedOrigin), so the cast changes nothing at run time.
+      const media = opts.media as MediaLike;
       const ctx = opts.ctx ?? {};
       const pipeline = opts.pipeline ?? 'default';
       pipelineLabel = pipeline;
@@ -452,7 +455,7 @@ export class Reader {
     let expanded: MissingPreview[] = [];
     try {
       const ctx = opts.ctx ?? {};
-      const { media } = opts;
+      const media = opts.media as MediaLike; // see resolve()
       const pipeline = opts.pipeline ?? 'default';
       const mediaId = requireMediaId(media);
       const sizes = (await hooks.runWaterfall(

@@ -3371,6 +3371,27 @@ describe('generate (eager)', () => {
     );
   });
 
+  test('a lean document whose original and previews are null → ResizeNoOriginalError (null fields)', async () => {
+    installApp();
+    const { storage } = makeStorage(redPng);
+    const { mediaStore } = makeMediaStore(null);
+    const r = new FrameworkResizer({ storage, media: mediaStore });
+    await assert.rejects(
+      () =>
+        r.generate({
+          media: { id: 'm1', original: null, previews: null },
+          sizes: [{ width: 20, height: 20 }],
+          formats: ['jpeg'],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ResizeNoOriginalError);
+        assert.equal(err.code, 'RESIZE_NO_ORIGINAL');
+        assert.equal(err.mediaId, 'm1');
+        return true;
+      },
+    );
+  });
+
   test('eager generation passes a falsy scalar original and persists a falsy preview ref', async () => {
     installApp();
     const refs: unknown[] = [];
@@ -3431,7 +3452,7 @@ describe('generate (eager)', () => {
         r.generate({
           media: {
             id: 'm1',
-            // @ts-expect-error a JS host may store an original without a storageRef
+            // A hydrated document reads a never-set original as {}: MediaInput admits it.
             original: {},
           },
           sizes: [{ width: 20, height: 20 }],

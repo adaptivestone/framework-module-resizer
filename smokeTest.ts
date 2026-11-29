@@ -322,7 +322,7 @@ import {
   type DriverRegistry,
   type InvalidateOpts,
   LockStore,
-  type MediaLike,
+  type MediaInput,
   MediaStore,
   NoopMetrics,
   type Preview,
@@ -423,7 +423,7 @@ const typedMediaStore = () => {
   );
   return [new MongoMediaStore({ model: File }), mongoParts(mongoose.connection, { mediaModel: File })];
 };
-// A strict host passes a loaded Mongoose document as the MediaLike the Resizer takes (README,
+// A strict host passes a loaded Mongoose document, hydrated or lean, as it is (README,
 // "Without the framework").
 const resolveDocument = async (resizer: Resizer) => {
   const File = mongoose.model(
@@ -432,8 +432,16 @@ const resolveDocument = async (resizer: Resizer) => {
   );
   const doc = await File.findById('x').orFail();
   const lean = await File.findById('x').lean().orFail();
-  await resizer.resolve({ media: lean as MediaLike, sizes: [{ width: 300 }] });
-  return resizer.resolve({ media: doc as MediaLike, sizes: [{ width: 300 }] });
+  const input: MediaInput = lean;
+  const sizes = [{ width: 300 }];
+  for (const media of [doc, lean, input]) {
+    await resizer.prewarm({ media, sizes });
+    await resizer.generate({ media, sizes });
+    await resizer.invalidate({ media });
+    await resizer.deleteMedia({ media });
+  }
+  await resizer.resolve({ media: lean, sizes });
+  return resizer.resolve({ media: doc, sizes });
 };
 
 class MemoryMedia extends MediaStore {

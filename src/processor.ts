@@ -751,7 +751,8 @@ export class Processor {
       storage,
     } = this.#deps;
     const ctx = opts.ctx ?? {};
-    const { media } = opts;
+    // MediaInput as MediaLike: every reader treats null as absent (see Reader.resolve).
+    const media = opts.media as MediaLike;
     const pipeline = opts.pipeline ?? 'default';
     // Eager mode is host-facing: a media with no id/_id is a caller bug → throw a named error
     // rather than silently keying on the literal 'undefined'.
@@ -915,7 +916,9 @@ export class Processor {
    */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
     const { logger, media: mediaStore, name } = this.#deps;
-    const mediaId = requireMediaId(opts.media);
+    // MediaInput as MediaLike (see Reader.resolve); the caller's copy, not the stored one below.
+    const callerMedia = opts.media as MediaLike;
+    const mediaId = requireMediaId(callerMedia);
     const media = await mediaStore.loadMedia(mediaId);
     if (!media) {
       return [];
@@ -943,7 +946,7 @@ export class Processor {
     // only logged, and through logNeverThrow, so a throwing logger cannot lose them either: the
     // refs are the host's only record of the removed objects.
     try {
-      const previews = opts.media.previews;
+      const previews = callerMedia.previews;
       if (Array.isArray(previews)) {
         for (let i = previews.length - 1; i >= 0; i -= 1) {
           const identity = previews[i]?.identity;

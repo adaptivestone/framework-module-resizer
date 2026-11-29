@@ -161,6 +161,49 @@ test('a copy with previews: null and original: null deletes nothing and throws n
   assert.deepEqual(deleted, []);
 });
 
+test("a lean copy whose row fields are null deletes that row as the default Resizer's, and throws nothing", async () => {
+  const { r, files } = world();
+  files.set('p', Buffer.from('p'));
+  const copy = {
+    _id: { toString: () => 'm1' },
+    original: {
+      storageRef: { key: 'o' },
+      width: null,
+      height: null,
+      format: null,
+      size: null,
+    },
+    previews: [
+      {
+        storageRef: { key: 'p' },
+        resizer: null,
+        pipeline: null,
+        identity: null,
+        sizeKey: null,
+        format: null,
+        contentType: null,
+        filters: null,
+        fit: null,
+        origin: null,
+        encodeSig: null,
+      },
+      { storageRef: null }, // skipped, like any row without a storageRef
+    ],
+  };
+
+  const kept = await r.deleteMedia({ media: copy });
+
+  assert.deepEqual(kept, { deleted: [{ key: 'p' }], failed: [] });
+  assert.ok(files.has('o'));
+  assert.ok(!files.has('p'));
+  const removed = await r.deleteMedia({
+    media: { ...copy, previews: [] },
+    originals: 'delete',
+  });
+  assert.deepEqual(removed, { deleted: [{ key: 'o' }], failed: [] });
+  assert.ok(!files.has('o'));
+});
+
 test('a storage without delete throws RESIZE_STORAGE_DELETE_MISSING before any load', async () => {
   const { r, load, files } = world({ withDelete: false });
 
