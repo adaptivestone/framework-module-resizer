@@ -1395,8 +1395,9 @@ a body over `accept.maxBytes` is `RESIZE_ORIGINAL_TOO_LARGE`, before any decode;
 `accept.formats` is `RESIZE_ORIGINAL_FORMAT_DISABLED`; an image under `accept.minWidth` or
 `accept.minHeight` is `RESIZE_ORIGINAL_TOO_SMALL`. The minimums apply to the upright size the
 returned `Original` records, an SVG's measured size (rounded) included. An `accept` that would widen
-the config (a format `upload.formats` does not list) or is malformed is `ResizeSetupError`
-`RESIZE_UPLOAD_ACCEPT_INVALID`, before the bytes are read.
+the config (a format `upload.formats` does not list), is malformed, holds another key (a misspelt
+`minwidth`, say) or is not a plain object (a `Map`, a class instance) is `ResizeSetupError`
+`RESIZE_UPLOAD_ACCEPT_INVALID`, before the bytes are read: a wrong rule fails closed.
 
 ### Decoders
 
@@ -1473,10 +1474,12 @@ it in `decoders` in every process). When the stored format's decoder refuses the
 media has no stored format) and every other decoder refuses them too, it fails with
 `ResizeMediaError` `RESIZE_SOURCE_FORMAT_UNSUPPORTED` (`retryable: false`: dead-lettered at once).
 
-**What an upload rejection says.** `uploadOriginal()` throws a `ResizeOriginalError` whose message
-carries the engine's line, for example `resize uploadOriginal: bytes are not a supported image:
-gifload_buffer: Unexpected end of GIF source data`. The code is the stable part: the text may change
-with Sharp, and it may reach end users through `badRequest(err.message)`. Check `err.retryable`:
+**What an upload rejection says.** `uploadOriginal()` refuses a file with a `ResizeOriginalError`
+(a wrong `accept` is a fault of the call, not of the file: `ResizeSetupError`
+`RESIZE_UPLOAD_ACCEPT_INVALID`). Its message carries the engine's line, for example
+`resize uploadOriginal: bytes are not a supported image: gifload_buffer: Unexpected end of GIF
+source data`. The code is the stable part: the text may change with Sharp, and it may reach end
+users through `badRequest(err.message)`. Check `err.retryable`:
 when it is `true`, the module gave no verdict on the file, so answer with your own text. A
 `ResizeOriginalError` is not retryable by default, since the same bytes get the same refusal. The
 exceptions say what they are:
@@ -2833,7 +2836,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_TASK_IN_FLIGHT` | — | In `prewarm()` issues: a task for this media, pipeline and queue is active, or a dead one is cooling down, and it does not cover these variants: one task per media, pipeline and queue runs at a time — call `prewarm()` again after it ends (a read after it ends queues them too) |
 | `RESIZE_TASK_MAX_ATTEMPTS` | `false` | A task was delivered more often than `maxAttempts` with no outcome: its workers kept crashing, or, on push delivery, a record was not started, or an outage or a bad deploy used up its receives (see [How a record ends](#how-a-record-ends)). Dead at once. Fix that cause. |
 | `RESIZE_TASK_TIMEOUT` | `true` | A task ran past `taskTimeoutMs` (on push delivery, past the time the function had, and the message names that budget): raise it. Healthy tasks fail with this code, or are dead-lettered with no previews, beside a slow step: Sharp work that does not go through `rasterToSharp` (`sharp(raster.data, { raw: raster.info })`, a raster spread into a new object), a chain with `.timeout({ seconds: 0 })`, or a slow `beforeStep` holds libuv's threads, and other tasks' Sharp calls wait behind it. `taskTimeoutMs` ends the task but not its variants in progress: each keeps its thread and memory until it ends, and can still store its row; its replace is refused over a newer row with other signatures (see [Deleting files](#deleting-files)) — run the work through `rasterToSharp`, or give it its own `.timeout({ seconds })` |
-| `RESIZE_UPLOAD_ACCEPT_INVALID` | `false` | From `uploadOriginal({ accept })`: `accept` is not an object, or it would widen the config or is malformed: a format `upload.formats` does not list (an alias such as `jpg` included), a `formats` that is empty or not a list of ids, or a `maxBytes`, `minWidth` or `minHeight` that is not a positive safe integer. A `ResizeSetupError`: nothing was read or stored — fix the call. |
+| `RESIZE_UPLOAD_ACCEPT_INVALID` | `false` | From `uploadOriginal({ accept })`: `accept` is not a plain object (a `Map` or a class instance counts), holds a key other than `formats`, `maxBytes`, `minWidth` and `minHeight` (a misspelt `minwidth`, say), or would widen the config or is malformed: a format `upload.formats` does not list (an alias such as `jpg` included), a `formats` that is empty or not a list of ids, or a `maxBytes`, `minWidth` or `minHeight` that is not a positive safe integer. A `ResizeSetupError`: nothing was read or stored — fix the call. |
 | `RESIZE_WORKER_INCOMPLETE` | `true` | A task left variants missing. Its previews are saved and it is retried for the missing ones, then dead-lettered after `maxAttempts`, or at once when every missing variant failed with `retryable: false` on an original the media still holds. A final error of the whole task is this code too when a reload finds another original on the media, and its next delivery renders the new one. Its `cause` is the first failure: fix what it names. |
 
 ### Symptoms without a code

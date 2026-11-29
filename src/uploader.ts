@@ -221,15 +221,21 @@ async function identifyOriginal(
   };
 }
 
+/** The narrowing rules of one upload's `accept`, each one set. */
+interface AcceptRules {
+  formats?: OriginalFormat[];
+  maxBytes?: number;
+  minWidth?: number;
+  minHeight?: number;
+}
+
 /**
  * The rules one upload's `accept` adds within `upload.*`, with each key left out or null dropped.
  * An `accept` that could widen the config, or that is malformed, is a wrong call, not a wrong file:
- * a setup error, thrown before the bytes are read. Unknown keys are ignored, as other options' are.
+ * a setup error, thrown before the bytes are read. An unknown key, or an object that is not plain
+ * (a Map, a class instance), is refused too: a misspelt rule must not narrow nothing in silence.
  */
-function acceptRules(
-  accept: unknown,
-  config: ResizeConfig,
-): NonNullable<UploadOriginalOpts['accept']> {
+function acceptRules(accept: unknown, config: ResizeConfig): AcceptRules {
   if (accept === null || accept === undefined) {
     return {};
   }
@@ -238,11 +244,20 @@ function acceptRules(
       code: 'RESIZE_UPLOAD_ACCEPT_INVALID',
       retryable: false,
     });
-  if (typeof accept !== 'object' || Array.isArray(accept)) {
+  const proto =
+    typeof accept === 'object' ? Object.getPrototypeOf(accept) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
     throw invalid('accept must be an object');
   }
+  const known = ['formats', 'maxBytes', 'minWidth', 'minHeight'];
+  const unknown = Object.keys(accept).find((key) => !known.includes(key));
+  if (unknown !== undefined) {
+    throw invalid(
+      `accept has an unknown key '${unknown}': use formats, maxBytes, minWidth or minHeight`,
+    );
+  }
   const given = accept as Record<string, unknown>;
-  const rules: NonNullable<UploadOriginalOpts['accept']> = {};
+  const rules: AcceptRules = {};
   const { formats } = given;
   if (formats !== null && formats !== undefined) {
     if (

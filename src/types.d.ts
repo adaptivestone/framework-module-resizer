@@ -64,14 +64,14 @@ export interface UploadOriginalOpts {
   visibility: 'public' | 'private';
   namespace?: string;
   // What this call accepts, within upload.*: it narrows and never widens. A key left out, or null,
-  // narrows nothing. Malformed, or a format upload.formats does not list: RESIZE_UPLOAD_ACCEPT_INVALID,
-  // before the bytes are read.
+  // narrows nothing. Malformed (an unknown key or an object that is not plain included), or a format
+  // upload.formats does not list: RESIZE_UPLOAD_ACCEPT_INVALID, before the bytes are read.
   accept?: {
-    formats?: OriginalFormat[]; // a non-empty list; each id in upload.formats
-    maxBytes?: number; // a positive safe integer; above upload.maxBytes it changes nothing
-    minWidth?: number; // a positive safe integer: the upright width the returned Original records
-    minHeight?: number; // the same, for the height; an SVG's measured size counts too
-  };
+    formats?: OriginalFormat[] | null; // a non-empty list; each id in upload.formats
+    maxBytes?: number | null; // a positive safe integer; above upload.maxBytes it changes nothing
+    minWidth?: number | null; // a positive safe integer: the upright width the returned Original records
+    minHeight?: number | null; // the same, for the height; an SVG's measured size counts too
+  } | null;
 }
 
 export interface AdoptOriginalOpts {

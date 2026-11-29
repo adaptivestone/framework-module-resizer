@@ -1417,31 +1417,60 @@ describe('uploadOriginal — accept', () => {
     const { uploader, uploads } = configuredUploader({
       formats: ['jpeg', 'png'],
     });
-    for (const accept of [
-      { formats: ['gif'] }, // allowed by the defaults, not by this config
-      { formats: ['jpg'] }, // an alias is not a format id
-      { formats: [] },
-      { formats: 'png' },
-      { maxBytes: 0 },
-      { maxBytes: 1.5 },
-      { maxBytes: '10' },
-      { minWidth: -1 },
-      { minWidth: Number.MAX_SAFE_INTEGER + 1 },
-      { minHeight: Number.NaN },
-      'png',
-      [],
-    ]) {
+    const prefix = 'resize uploadOriginal: ';
+    const notAnObject = `${prefix}accept must be an object`;
+    const notAList = `${prefix}accept.formats must be a non-empty list of format ids`;
+    const unlisted = (id: string) =>
+      `${prefix}accept.formats holds '${id}', which upload.formats does not list`;
+    const notAnInteger = (key: string) =>
+      `${prefix}accept.${key} must be a positive safe integer`;
+    const unknownKey = (key: string) =>
+      `${prefix}accept has an unknown key '${key}': use formats, maxBytes, minWidth or minHeight`;
+    const cases: [label: string, accept: unknown, message: string][] = [
+      // Allowed by the defaults, not by this config.
+      ["formats ['gif']", { formats: ['gif'] }, unlisted('gif')],
+      // An alias is not a format id.
+      ["formats ['jpg']", { formats: ['jpg'] }, unlisted('jpg')],
+      ['formats []', { formats: [] }, notAList],
+      ["formats 'png'", { formats: 'png' }, notAList],
+      ['maxBytes 0', { maxBytes: 0 }, notAnInteger('maxBytes')],
+      ['maxBytes 1.5', { maxBytes: 1.5 }, notAnInteger('maxBytes')],
+      ["maxBytes '10'", { maxBytes: '10' }, notAnInteger('maxBytes')],
+      ['minWidth -1', { minWidth: -1 }, notAnInteger('minWidth')],
+      [
+        'minWidth MAX_SAFE_INTEGER + 1',
+        { minWidth: Number.MAX_SAFE_INTEGER + 1 },
+        notAnInteger('minWidth'),
+      ],
+      ['minHeight NaN', { minHeight: Number.NaN }, notAnInteger('minHeight')],
+      // A misspelt rule fails closed: it would otherwise narrow nothing.
+      ['minwidth (misspelt)', { minwidth: 200 }, unknownKey('minwidth')],
+      ["the string 'png'", 'png', notAnObject],
+      ['an array', [], notAnObject],
+      ['a Map', new Map([['minWidth', 200]]), notAnObject],
+      [
+        'a class instance',
+        new (class Rules {
+          minWidth = 200;
+        })(),
+        notAnObject,
+      ],
+    ];
+    for (const [label, accept, message] of cases) {
       await assert.rejects(
         uploader.upload({
           body: garbage,
           visibility: 'private',
           accept,
         } as never),
-        (err: unknown) =>
-          err instanceof ResizeSetupError &&
-          err.code === 'RESIZE_UPLOAD_ACCEPT_INVALID' &&
-          err.retryable === false,
-        JSON.stringify(accept),
+        (err: unknown) => {
+          assert.ok(err instanceof ResizeSetupError, label);
+          assert.equal(err.code, 'RESIZE_UPLOAD_ACCEPT_INVALID', label);
+          assert.equal(err.retryable, false, label);
+          assert.equal(err.message, message, label);
+          return true;
+        },
+        label,
       );
     }
     assert.equal(uploads.length, 0);
@@ -1449,18 +1478,75 @@ describe('uploadOriginal — accept', () => {
       undefined,
       null,
       { formats: null, minWidth: undefined },
+      { formats: null, maxBytes: null, minWidth: null, minHeight: null },
     ]) {
-      assert.equal(
-        (
-          await uploader.upload({
-            body: png,
-            visibility: 'private',
-            accept,
-          } as never)
-        ).format,
-        'png',
+      const original = await uploader.upload({
+        body: png,
+        visibility: 'private',
+        accept,
+      });
+      assert.equal(original.format, 'png');
+    }
+    // A plain object without a prototype is still a plain object.
+    const bare = Object.assign(Object.create(null), { minWidth: 32 });
+    assert.equal(
+      (
+        await uploader.upload({
+          body: png,
+          visibility: 'private',
+          accept: bare,
+        })
+      ).width,
+      32,
+    );
+  });
+
+  test('the rules narrow together: each one still refuses with the others set, and the bytes are checked first', async () => {
+    const { uploader, uploads } = configuredUploader();
+    const edge = {
+      formats: ['jpeg', 'png'],
+      maxBytes: png.byteLength,
+      minWidth: 32,
+      minHeight: 24,
+    };
+    const original = await uploader.upload({
+      body: png,
+      visibility: 'private',
+      accept: edge,
+    });
+    assert.deepEqual([original.width, original.height], [32, 24]);
+    const tightenings: [rule: Partial<typeof edge>, code: string][] = [
+      [{ formats: ['jpeg'] }, 'RESIZE_ORIGINAL_FORMAT_DISABLED'],
+      [{ maxBytes: png.byteLength - 1 }, 'RESIZE_ORIGINAL_TOO_LARGE'],
+      [{ minWidth: 33 }, 'RESIZE_ORIGINAL_TOO_SMALL'],
+      [{ minHeight: 25 }, 'RESIZE_ORIGINAL_TOO_SMALL'],
+    ];
+    for (const [tightened, code] of tightenings) {
+      await assert.rejects(
+        uploader.upload({
+          body: png,
+          visibility: 'private',
+          accept: { ...edge, ...tightened },
+        }),
+        { code },
+        JSON.stringify(tightened),
       );
     }
+    // Every rule fails: the byte limit, checked before the decode, is the one reported.
+    await assert.rejects(
+      uploader.upload({
+        body: png,
+        visibility: 'private',
+        accept: {
+          formats: ['jpeg'],
+          maxBytes: 1,
+          minWidth: 1000,
+          minHeight: 1000,
+        },
+      }),
+      { code: 'RESIZE_ORIGINAL_TOO_LARGE', message: /accept\.maxBytes \(1\)/ },
+    );
+    assert.equal(uploads.length, 1);
   });
 
   test('over accept.maxBytes is RESIZE_ORIGINAL_TOO_LARGE naming it, before any decode; above upload.maxBytes it changes nothing', async () => {
