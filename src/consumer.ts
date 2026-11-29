@@ -98,8 +98,8 @@ export interface ConsumerDeps {
   // outcome are recorded. Undefined, or absent: nothing is recorded for the task.
   metricsOf?: (task: LeasedTask) => ResizeMetrics | undefined;
   // Optional: the stop deadline, in ms after run()'s signal aborts. Every wait after the stop ends
-  // by then: a queue call not answered is left to its lease, and a handler still running is
-  // detached. Unset: no deadline.
+  // by then, apart from a task's observers (OBSERVER_STOP_GRACE_MS): a queue call not answered is
+  // left to its lease, and a handler still running is detached. Unset: no deadline.
   stopGraceMs?: number;
 }
 
@@ -525,7 +525,7 @@ export class Consumer {
     // The stop had come when the timeout fired: the timeout only ended the wait for a stopped task.
     let stoppedFirst = false;
     // The stop deadline ended the wait: the handler is still running, and is detached.
-    let detached = false;
+    let cutOff = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
@@ -558,7 +558,7 @@ export class Consumer {
         ...(cut
           ? [
               cut.late.then(() => {
-                detached = true;
+                cutOff = true;
               }),
             ]
           : []),
@@ -577,7 +577,7 @@ export class Consumer {
     const handlerError = handlerRejection;
     const rendered = handlerRendered;
     ended = true;
-    if (detached) {
+    if (cutOff) {
       // Still running at the stop deadline. The worker makes no more calls for it (no renewal, no
       // terminal call, no gate call) and reports nothing: its claim waits out its lease, and this
       // delivery stays counted. `run.leaseLost`: no pending gate call takes the lock back or makes
@@ -1065,14 +1065,23 @@ export class Consumer {
     try {
       const result = await Promise.race([answer, late]);
       if (result === TIMED_OUT) {
-        logNeverThrow(
-          logger,
-          this.#cut.aborted
-            ? `resize worker: ${what} had not answered at the stop deadline (stopGraceMs ${this.#deps.stopGraceMs} ms) — the call goes on without the worker`
-            : waitMs === 0
+        if (this.#cut.aborted) {
+          // A warn, as the other stop deadline lines: a call sent once the deadline has passed gets
+          // one timer turn, which a healthy networked lock store cannot answer in.
+          logNeverThrow(
+            logger,
+            `resize worker: ${what} had not answered at the stop deadline (stopGraceMs ${this.#deps.stopGraceMs} ms) — the call goes on without the worker`,
+            undefined,
+            'warn',
+          );
+        } else {
+          logNeverThrow(
+            logger,
+            waitMs === 0
               ? `resize worker: ${what} was sent with no time left to wait for it: the task's gate bound (${this.#gateWaitMs} ms) was used up before it, by a lease renewal or earlier gate calls that did not answer — the call goes on without the worker`
               : `resize worker: ${what} timed out: gave up waiting after ${waitMs} ms (the gate bound is ${this.#gateWaitMs} ms per call, and for all the calls at a task's end) — the call goes on without the worker`,
-        );
+          );
+        }
         return undefined;
       }
       return result;

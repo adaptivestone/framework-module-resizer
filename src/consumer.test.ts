@@ -1080,15 +1080,16 @@ describe('stopGraceMs: one deadline after the stop', () => {
     });
     await tasks.add({ ...newTask(), gateOwner: 'g1' });
     const locks = clockLocks();
-    let afterLoop = false;
+    const seen: HandleOpts[] = [];
     const late: string[] = [];
-    // Every call the worker could make for the task, recorded once the loop has returned.
+    // Every call the worker could make for the task, recorded from the stop deadline on: in the
+    // detach itself, as the loop returns, and later.
     const watch = (target: object, prefix: string, names: string[]) => {
       for (const name of names) {
         const real = Reflect.get(target, name) as (...a: unknown[]) => unknown;
         Object.assign(target, {
           [name]: (...args: unknown[]) => {
-            if (afterLoop) {
+            if (seen[0]?.detached?.aborted) {
               late.push(`${prefix}.${name}`);
             }
             return real.apply(target, args);
@@ -1098,7 +1099,6 @@ describe('stopGraceMs: one deadline after the stop', () => {
     };
     watch(tasks, 'tasks', ['renew', 'complete', 'fail', 'release']);
     watch(locks, 'locks', ['extend', 'acquire', 'release']);
-    const seen: HandleOpts[] = [];
     const finish = Promise.withResolvers<void>();
     const { tookMs, events, warns } = await stopWhen(
       tasks,
@@ -1112,7 +1112,6 @@ describe('stopGraceMs: one deadline after the stop', () => {
         coordinationOf: () => ({ cooldownMs: 0, gateTtlMs: 600_000, locks }),
       },
     );
-    afterLoop = true;
     assert.ok(tookMs < 150 + 350, `run() resolved ${tookMs} ms after the stop`);
     assert.equal(seen[0].stop?.aborted, true);
     assert.equal(seen[0].detached?.aborted, true);
@@ -1241,14 +1240,15 @@ describe('stopGraceMs: one deadline after the stop', () => {
       warns.join('\n'),
       /giving task task-1 back had not answered/,
     );
-    // The cut, not the gate bound, ended the wait for the hanging extends.
+    // The cut, not the gate bound, ended the wait for the hanging extends: a warn, as the other
+    // stop deadline lines, not an error (the gate bound's own line is an error).
     assert.ok(
-      errors.includes(
+      warns.includes(
         'resize worker: extending the gate lock of task task-1 had not answered at the stop deadline (stopGraceMs 100 ms) — the call goes on without the worker',
       ),
-      errors.join('\n'),
+      warns.join('\n'),
     );
-    assert.doesNotMatch(errors.join('\n'), /timed out|no time left/);
+    assert.deepEqual(errors, []);
   });
 
   test('a renewal that never answers holds a stopped task for the grace, not the gate bound', {
@@ -1309,7 +1309,7 @@ describe('stopGraceMs: one deadline after the stop', () => {
       throw new Error('the database went away');
     };
     let started = false;
-    await stopWhen(tasks, () => started, {
+    const { warns, errors } = await stopWhen(tasks, () => started, {
       stopGraceMs: 50,
       handle: (_task, { signal }) => {
         started = true;
@@ -1320,6 +1320,14 @@ describe('stopGraceMs: one deadline after the stop', () => {
     });
     await delay(300);
     assert.deepEqual(unhandled, []);
+    // The deadline cut the call: its later rejection is not waited for, nor logged as a failure.
+    assert.ok(
+      warns.includes(
+        'resize worker: completing task task-1 had not answered at the stop deadline (stopGraceMs 50 ms) — left to its lease',
+      ),
+      warns.join('\n'),
+    );
+    assert.deepEqual(errors, []);
   });
 
   test('the detached signal still aborts at the deadline after run() returned', async () => {
@@ -1329,6 +1337,11 @@ describe('stopGraceMs: one deadline after the stop', () => {
     await tasks.add(newTask());
     const stop = new AbortController();
     const seen: HandleOpts[] = [];
+    // Unref'd timers are not listed: the deadline's timer must not keep a stopped worker alive.
+    const liveTimers = () =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Timeout')
+        .length;
+    const timersBefore = liveTimers();
     // The stop lands as the task starts and the handler never settles: the timeout (30 ms) ends
     // the wait and gives the task back, long before the deadline (300 ms).
     await consume(tasks, {
@@ -1342,6 +1355,7 @@ describe('stopGraceMs: one deadline after the stop', () => {
       },
       logger: silent,
     });
+    assert.equal(liveTimers(), timersBefore);
     assert.deepEqual(tasks.releaseCalls, ['task-1']);
     assert.equal(seen[0].detached?.aborted, false);
     await delay(400);
