@@ -14,10 +14,11 @@ Before you upgrade, read [`UPGRADING.md`](./UPGRADING.md): it lists what to chan
   `namespace`). A failed read, or a write that threw, keeps the files and logs their refs. S3 needs
   `s3:DeleteObject` on `bucketPublic`: a delete that fails is logged as a `warn` ("could not
   delete the preview file …; it stays in storage"), the file stays, and `generate()` returns its
-  ref in `undeleted`. A host that copies `previews` between documents sets `cleanup: false` (a
-  config key, and an option of `new Resizer`, `createResizer` and `new FrameworkResizer`), which
-  keeps 0.4 behaviour, as a storage without `delete` does. See
-  [Deleting files](./README.md#deleting-files).
+  ref in `undeleted`. A replaced file is deleted as soon as its replacement is stored, so a page or
+  a response built before then names a URL that fails. A host that copies `previews` between
+  documents, or delays its deletes for its cache time, sets `cleanup: false` (a config key, and an
+  option of `new Resizer`, `createResizer` and `new FrameworkResizer`), which deletes nothing, as in
+  0.4; so does a storage without `delete`. See [Deleting files](./README.md#deleting-files).
 - **`MongoMediaStore` refuses a late replace.** The replace of the worker and `generate()` is fenced
   on the media's rows when its render started (for `generate()`, the rows of the `media` the caller
   passed): when a stored row of a replaced identity carries an `origin` and `encodeSig` pair not seen
@@ -41,7 +42,7 @@ optional.
 
 **Changed**
 
-- The `info` line for replaced rows no longer ends "; their files are not deleted": it reads
+- The `info` line for replaced rows no longer says "; their files are not deleted": it reads
   `resize: replaced <n> outdated preview(s) of media <id>: storage refs <refs>`. A filter or alert on
   the old text must match the shorter line.
 - `generate()` counts a variant the media store refused in `failed`, unless its fresh read shows the
@@ -84,7 +85,7 @@ optional.
   delivery.
 - A renewal that reports the lease lost while the task's end waits for its gate calls now leaves the
   task to its next delivery (`resize worker: task … lost its lease — left to its next delivery`), as
-  one that reported it earlier did, where 0.4 completed it.
+  one that reported it earlier did, where 0.4 went on to complete, fail or give it back.
 - The `media` of `ResolveOpts`, `PrewarmOpts`, `GenerateOpts` and `InvalidateOpts` is now a
   `MediaInput`, so host code that reads `opts.media` from these types as a `MediaLike` stops
   compiling: narrow the value, or keep a `MediaLike` variable of its own.

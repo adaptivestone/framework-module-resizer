@@ -14,20 +14,31 @@ workers together.
 **Grant `s3:DeleteObject`** on `bucketPublic` to every role that runs the API (`generate()`,
 `deleteMedia()`), a worker or the push delivery function, and on `bucketPrivate` too if you call
 `deleteMedia({ originals: 'delete' })`. Cleanup is on by default, and without the grant each delete
-fails: it is logged as a `warn` ("could not delete the preview file …; it stays in storage"), the
-file stays, `generate()` returns its ref in `undeleted`, and `deleteMedia()` returns it in `failed`.
-Nothing else fails. See `S3Storage` under [Drivers](./README.md#drivers).
+fails. A cleanup delete (the worker's or `generate()`'s) is logged as a `warn` ("could not delete
+the preview file …; it stays in storage"), the file stays, and `generate()` returns its ref in
+`undeleted`; `deleteMedia()` logs nothing and returns it in `failed`, so check that list. Nothing
+else fails. See `S3Storage` under [Drivers](./README.md#drivers).
 
 **A host that copies `previews` between documents**, or adopts a preview as another media's
 original, sets `cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
 sees one media only, so the module would delete a file another document still names. See
 [Deleting files](./README.md#deleting-files).
 
+**With the default cleanup, a replaced preview file is deleted as soon as its replacement is
+stored**, inside the task or the `generate()` call, before `onPreviewReplaced` fires. A page or a
+response built before then names a URL that fails (a CDN may still serve its copy). A host that delays its deletes for its
+cache time, as the 0.4.1 README suggested, or that reads or archives the replaced file in its tap,
+sets `cleanup: false` and keeps its tap.
+
+**Check the three host rules** under [Files the module deletes](#files-the-module-deletes) too:
+media model reads on the primary, and `deleteMedia()` and `generate()` outside a database
+transaction, or the module can delete a file a row still names.
+
 **A custom storage driver implements `delete` only if every upload returns a ref no other upload
-returns.** A driver that names files by their bytes must not implement it. Without `delete`, cleanup
-stays off for that storage, `verify()` warns once, and `deleteMedia()` throws
-`RESIZE_STORAGE_DELETE_MISSING`. See the `ResizeStorage` contract under
-[Drivers](./README.md#drivers).
+returns.** A driver that names files by their bytes must not implement it, and a 0.4 driver that
+already has a `delete` method gets it called. Without `delete`, cleanup stays off for that storage,
+`verify()` warns once, and `deleteMedia()` throws `RESIZE_STORAGE_DELETE_MISSING`. See the
+`ResizeStorage` contract under [Drivers](./README.md#drivers).
 
 Then upgrade, and go through the rest of this list:
 
@@ -37,10 +48,11 @@ npm i @adaptivestone/framework-module-resize
 
 ### Files the module deletes
 
-- **Remove a tap that deletes `row.storageRef`.** `onPreviewReplaced` now fires after the cleanup,
-  so such a tap deletes a file that is already gone: harmless through `storage.delete`, where a
-  missing object is success, but useless. The same goes for code that deletes the refs of
-  `GenerateResult.replaced`. Keep them only with `cleanup: false` or a storage without `delete`.
+- **A tap that deletes `row.storageRef`.** `onPreviewReplaced` now fires after the cleanup, so with
+  cleanup on the file is usually gone by then (a delete through `storage.delete` of a missing object
+  is success): remove the tap, and code that deletes the refs of `GenerateResult.replaced`, since
+  the sweep below finds what the cleanup kept. Removing it is right only with cleanup on: keep it
+  with `cleanup: false` or a storage without `delete`.
 - **Keep a sweep**, with its age rule, for the files a crash, a failed delete, a failed fresh read
   or a task detached at a stop deadline leaves: see **A sweep** under
   [Deleting files](./README.md#deleting-files).
@@ -53,7 +65,7 @@ npm i @adaptivestone/framework-module-resize
   nothing. It keeps the original unless you pass `originals: 'delete'`. See **Deleting a media**
   under [Operations](./README.md#operations).
 - **A log filter or alert on the `info` line for replaced rows** must match the shorter line: it no
-  longer ends "; their files are not deleted", and reads
+  longer says "; their files are not deleted", and reads
   `resize: replaced <n> outdated preview(s) of media <id>: storage refs <refs>`.
 - **`generate()` counts a variant the media store refused in `failed`** (a late replace, or an
   appended row left out when the reload that would tell why fails), unless its fresh read shows the
