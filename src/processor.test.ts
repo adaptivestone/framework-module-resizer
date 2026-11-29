@@ -7203,6 +7203,127 @@ describe('cleanup after the persist', () => {
 });
 
 // ---------------------------------------------------------------------------
+// A task still running at the stop deadline is detached: it starts no new upload, media write or
+// delete.
+// ---------------------------------------------------------------------------
+
+describe('a task detached at the stop deadline', () => {
+  test('a variant whose upload would start after the deadline is not uploaded, and nothing is recorded', async () => {
+    const detached = new AbortController();
+    const deps = processorDeps();
+    const { storage, uploads } = makeStorage(redPng);
+    const { mediaStore, appendCalls } = makeMediaStore(mediaDoc());
+    deps.storage = storage;
+    deps.media = mediaStore;
+    // The deadline passes while the variant's step runs.
+    deps.pipelines = new PipelineRegistry({
+      default: {
+        variantSteps: [
+          (r) => {
+            detached.abort();
+            return r;
+          },
+        ],
+      },
+    });
+    await assert.rejects(
+      new Processor(deps).processTask(task({ previews: [variant()] }), {
+        detached: detached.signal,
+      }),
+      { code: 'RESIZE_WORKER_INCOMPLETE' },
+    );
+    assert.equal(uploads.length, 0);
+    assert.equal(appendCalls.length, 0);
+  });
+
+  test('an upload that ends after the deadline is not recorded, and its ref is logged', async () => {
+    const detached = new AbortController();
+    const deps = processorDeps();
+    const { logger, logs } = recordingLogger();
+    deps.logger = logger;
+    // The deadline passes while the upload runs.
+    const { storage, uploads } = makeStorage(redPng, () => detached.abort());
+    const { mediaStore, appendCalls } = makeMediaStore(mediaDoc());
+    deps.storage = storage;
+    deps.media = mediaStore;
+    await assert.rejects(
+      new Processor(deps).processTask(task({ previews: [variant()] }), {
+        detached: detached.signal,
+      }),
+      { code: 'RESIZE_WORKER_INCOMPLETE' },
+    );
+    assert.equal(uploads.length, 1);
+    assert.equal(appendCalls.length, 0);
+    assert.ok(
+      logs.warn.some(
+        ([line]) =>
+          String(line).includes('detached at the stop deadline') &&
+          String(line).includes(uploads[0].key),
+      ),
+    );
+  });
+
+  test('a task detached after its write deletes nothing: the replaced file is kept and logged', async () => {
+    const scope = { resizer: 'default', pipeline: 'default' };
+    const dims = { width: 64, height: 48 };
+    /** processTask over a media whose 20x20 row is stale; `abort`: the replace ends past the deadline. */
+    const run = async (abort: boolean) => {
+      const deps = processorDeps();
+      const { logger, logs } = recordingLogger();
+      deps.logger = logger;
+      const stale: Preview = {
+        identity: deps.catalog.identity(scope, variant()),
+        storageRef: { bucket: 'previews', key: 'stale.jpg' },
+        sizeKey: '20x20',
+        format: 'jpeg',
+        contentType: 'image/jpeg',
+        encodeSig: 'another',
+      };
+      const rows = new Map([['m1', [stale]]]);
+      const store = fakeMedia({
+        previews: rows,
+        load: async () =>
+          mediaDoc({ original: dims, previews: rows.get('m1') }),
+      });
+      const detached = new AbortController();
+      const replace = store.replacePreviews;
+      // The write is acknowledged, then the deadline passes before the worker goes on.
+      store.replacePreviews = async (...args) => {
+        const out = await replace(...args);
+        if (abort) {
+          detached.abort();
+        }
+        return out;
+      };
+      deps.media = store;
+      const deleted: string[] = [];
+      const { storage } = makeStorage(redPng);
+      storage.delete = async (ref) => {
+        deleted.push(refKey(ref));
+      };
+      deps.storage = storage;
+      await new Processor(deps).processTask(task({ previews: [variant()] }), {
+        detached: detached.signal,
+      });
+      return { deleted, logs };
+    };
+
+    const kept = await run(true);
+    assert.deepEqual(kept.deleted, []);
+    assert.ok(
+      kept.logs.warn.some(
+        ([line]) =>
+          String(line).includes('are not deleted') &&
+          String(line).includes('stale.jpg'),
+      ),
+    );
+    // Control: without the abort, phase A's rule deletes the replaced file.
+    const control = await run(false);
+    assert.deepEqual(control.deleted, ['stale.jpg']);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Freshness in the worker and in eager generate(): the warnings, the caller's dimensions, a
 // persist that fails between its two writes, and a store that cannot replace.
 // ---------------------------------------------------------------------------

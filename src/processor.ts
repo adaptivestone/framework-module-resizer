@@ -1073,10 +1073,17 @@ export class Processor {
         'resize worker',
         pending,
         undefined,
+        opts.detached,
       );
       throw err;
     }
-    await this.#afterPersist(task.mediaId, 'resize worker', pending, refreshed);
+    await this.#afterPersist(
+      task.mediaId,
+      'resize worker',
+      pending,
+      refreshed,
+      opts.detached,
+    );
     if (!refreshed) {
       logger.info(
         `resize worker: media ${task.mediaId} was deleted while processing — no-op complete`,
@@ -1263,13 +1270,15 @@ export class Processor {
    * After the fresh read that follows a persist (`fresh`: the media, null when it is gone, undefined
    * when the read failed): delete the candidates that no row and not the original names
    * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows (ctx {}). Resolves with the
-   * refs whose delete failed, each logged.
+   * refs whose delete failed, each logged. No delete starts once `detached` (the task's stop
+   * deadline; generate() has none) has aborted.
    */
   async #afterPersist(
     mediaId: string,
     who: string,
     pending: Pick<RenderPendingResult, 'candidates' | 'removed'>,
     fresh: MediaLike | null | undefined,
+    detached?: AbortSignal,
   ): Promise<StorageRef[]> {
     const { hooks, logger, storage } = this.#deps;
     const undeleted = await deleteUnreferenced({
@@ -1280,6 +1289,7 @@ export class Processor {
       mediaId,
       candidates: pending.candidates,
       fresh,
+      detached,
     });
     for (const row of pending.removed) {
       await hooks.runObservers('onPreviewReplaced', row, {});
@@ -1297,6 +1307,7 @@ export class Processor {
       persist,
       signal,
       stop,
+      detached,
       mode,
       taskId,
     } = args;
@@ -1460,6 +1471,7 @@ export class Processor {
         if (backfillDims) {
           const recorded = await this.#recorder.record(mediaId, scope, [], {
             backfillDims,
+            detached,
           });
           if (recorded.failure) {
             throw recorded.failure.error;
@@ -1612,6 +1624,10 @@ export class Processor {
           // keep its sized raster during the upload.
           sized.release(plan.size);
         }
+        // Past the stop deadline no upload starts: the variant gets no row, no failure and no line.
+        if (detached?.aborted) {
+          return;
+        }
         const ref = await storage.upload({
           key: `previews/${randomHex()}.${encoded.format}`,
           body: encoded.data,
@@ -1690,6 +1706,7 @@ export class Processor {
         replacing,
         originDims: mediaDims,
         expected,
+        detached,
       });
       if (recorded.failure) {
         // The persist failed. A write the store rejected is logged by the recorder; a malformed

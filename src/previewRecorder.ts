@@ -16,7 +16,7 @@
 // that were written.
 import type { Catalog } from './catalog.ts';
 import type { MediaStore, ReplacedPreviews } from './contracts/media.ts';
-import { ResizeSetupError } from './errors.ts';
+import { ResizeGenerateError, ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import {
   canonicalizeFilterValue,
@@ -316,6 +316,9 @@ export interface RecordOptions {
   // The media's rows at the start of the render, passed to the replace as `{ expected }`: a store
   // refuses the replace when the stored rows of a replaced identity changed since.
   expected?: Preview[];
+  // The task's stop deadline: once it has aborted, no further write starts, and the rows not
+  // written are logged and returned as `failure`.
+  detached?: AbortSignal;
 }
 
 export interface RecordResult {
@@ -356,7 +359,8 @@ export class PreviewRecorder {
    * with `opts.backfillDims` when the original never carried dims (an append of no rows when there
    * are only dims to record), then replace the stored rows of the identities in `opts.replacing`
    * with the rest in one write, and resolve with what the store kept. It never rejects: a failed
-   * write is logged and returned as `failure`, for the caller to rethrow.
+   * write is logged and returned as `failure`, for the caller to rethrow, and so are the rows a
+   * write it did not start once `opts.detached` aborted would have written.
    */
   async record(
     mediaId: string,
@@ -364,7 +368,7 @@ export class PreviewRecorder {
     previews: Preview[],
     opts: RecordOptions = {},
   ): Promise<RecordResult> {
-    const { backfillDims, replacing, originDims, expected } = opts;
+    const { backfillDims, replacing, originDims, expected, detached } = opts;
     const isReplacement = (p: Preview): boolean =>
       replacing?.has(this.#identity(scope, p)) === true;
     const replacements = replacing?.size ? previews.filter(isReplacement) : [];
@@ -391,6 +395,12 @@ export class PreviewRecorder {
         requireReplacePreviews(this.#deps.media);
       }
       if (appends.length > 0 || backfillDims) {
+        if (detached?.aborted) {
+          result.failure = {
+            error: this.#detached(mediaId, [...appends, ...replacements]),
+          };
+          return settle();
+        }
         const appended = await this.#append(mediaId, scope, appends, {
           pending: replacements,
           backfillDims,
@@ -405,6 +415,10 @@ export class PreviewRecorder {
         result.refused = appended.refused;
       }
       if (replacements.length > 0) {
+        if (detached?.aborted) {
+          result.failure = { error: this.#detached(mediaId, replacements) };
+          return settle();
+        }
         const replaced = await this.#replace(
           mediaId,
           scope,
@@ -446,6 +460,26 @@ export class PreviewRecorder {
     this.#deps.logger.warn(
       `resize: media ${mediaId} no longer exists; ${rows.length} uploaded preview(s) are not recorded: storage refs ${describeRefs(rows)}`,
     );
+  }
+
+  /**
+   * The uploads not written because the task was detached at the stop deadline: one warning when
+   * there are any, and the error the caller rethrows.
+   */
+  #detached(mediaId: string, rows: Preview[]): ResizeGenerateError {
+    const n = rows.length;
+    if (n > 0) {
+      this.#deps.logger.warn(
+        `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded: storage refs ${describeRefs(rows)}`,
+      );
+    }
+    return new ResizeGenerateError({
+      mediaId,
+      failed: n,
+      requested: n,
+      code: 'RESIZE_WORKER_INCOMPLETE',
+      message: `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded`,
+    });
   }
 
   /** Uploads the store left out although it does not hold their identity. */

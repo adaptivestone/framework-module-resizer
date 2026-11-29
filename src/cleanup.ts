@@ -99,7 +99,7 @@ export interface CleanupArgs {
   mediaId: string;
   candidates: readonly StorageRef[]; // only from a write that resolved
   fresh: MediaLike | null | undefined; // the loadMedia after that write: null gone, undefined failed or not made
-  detached?: AbortSignal; // passed to deleteRefs as `stop`; no phase A caller sets it
+  detached?: AbortSignal; // the run's stop deadline (`processTask` passes it); no delete starts once it aborted
 }
 
 /** The one rule for every automatic delete. Resolves with the refs whose delete rejected. */
@@ -159,7 +159,11 @@ export async function deleteUnreferenced(
       );
     }
   }
-  const { failed } = await deleteRefs(storage, toDelete, args.detached);
+  const { deleted, failed } = await deleteRefs(
+    storage,
+    toDelete,
+    args.detached,
+  );
   for (const { ref, error } of failed) {
     logNeverThrow(
       logger,
@@ -167,6 +171,31 @@ export async function deleteUnreferenced(
       error,
       'warn',
     );
+  }
+  if (args.detached?.aborted) {
+    // The refs deleteRefs did not try once the deadline passed, each file once: compared by
+    // `refKey`, or as itself when it cannot be encoded, as deleteRefs tells duplicates apart.
+    const tried = new Set<unknown>(
+      [...deleted, ...failed.map(({ ref }) => ref)].map(
+        (ref) => refKey(ref) ?? ref,
+      ),
+    );
+    const kept = toDelete.filter((ref) => {
+      const key = refKey(ref) ?? ref;
+      if (tried.has(key)) {
+        return false;
+      }
+      tried.add(key);
+      return true;
+    });
+    if (kept.length > 0) {
+      logNeverThrow(
+        logger,
+        `${who}: the task of media ${mediaId} was detached at the stop deadline; ${kept.length} file(s) are not deleted: storage refs ${describeRefs(kept)}`,
+        undefined,
+        'warn',
+      );
+    }
   }
   return failed.map(({ ref }) => ref);
 }

@@ -415,6 +415,58 @@ test('record() passes opts.expected to replacePreviews', async () => {
   assert.deepEqual(calls[2][3], { expected: [] });
 });
 
+test('record() makes no write once detached has aborted, and logs the rows it did not write', async () => {
+  const old = preview('20x20', 'old.jpg');
+  const rows = new Map([['m1', [old]]]);
+  const { media, calls } = recordingStore(rows);
+  const detached = new AbortController();
+  const append = media.appendPreviews.bind(media);
+  // The stop deadline passes while the append runs.
+  media.appendPreviews = async (...args) => {
+    const out = await append(...args);
+    detached.abort();
+    return out;
+  };
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const added = preview('40x40', 'added.jpg');
+  const result = await recorder.record('m1', scope, [replacement, added], {
+    replacing: new Set([replacement.identity as string]),
+    detached: detached.signal,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.write),
+    ['append'],
+  );
+  assert.deepEqual(result.stored, [added]);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  assert.deepEqual(
+    logs.warn.map((a) => a[0]),
+    [
+      'resize worker: the task of media m1 was detached at the stop deadline; 1 uploaded preview(s) are not recorded: storage refs {"key":"new.jpg"}',
+    ],
+  );
+});
+
+test('record() with detached already aborted writes nothing', async () => {
+  const old = preview('20x20', 'old.jpg');
+  const rows = new Map([['m1', [old]]]);
+  const { media, calls } = recordingStore(rows);
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const added = preview('40x40', 'added.jpg');
+  const result = await recorder.record('m1', scope, [replacement, added], {
+    replacing: new Set([replacement.identity as string]),
+    detached: AbortSignal.abort(),
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(result.stored, []);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  assert.equal(logs.warn.length, 1);
+});
+
 test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {
   const media = fakeMedia({
     load: async () => {

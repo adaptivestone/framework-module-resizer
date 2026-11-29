@@ -282,7 +282,63 @@ test('deleteUnreferenced passes detached to deleteRefs: once aborted, it deletes
   assert.deepEqual(failed, []);
   assert.deepEqual(deleted, []);
   assert.equal(files.size, 3);
-  assert.deepEqual(logs, { info: [], warn: [], error: [] });
+  assert.deepEqual(logs, {
+    info: [],
+    warn: [
+      [
+        'resize worker: the task of media m1 was detached at the stop deadline; 2 file(s) are not deleted: storage refs {"key":"a"}, {"key":"b"}',
+      ],
+    ],
+    error: [],
+  });
+});
+
+/** world() whose storage aborts the returned `detached` after its first delete. */
+function detachedAfterFirstDelete() {
+  const w = world();
+  const inner = w.storage.delete;
+  assert.ok(inner);
+  const detached = new AbortController();
+  w.storage.delete = async (ref) => {
+    await inner(ref);
+    detached.abort();
+  };
+  return { ...w, detached };
+}
+
+test('deleteUnreferenced deletes nothing more once detached has aborted, and logs the refs it kept', async () => {
+  const { args, deleted, logs, detached } = detachedAfterFirstDelete();
+  const failed = await deleteUnreferenced({
+    ...args,
+    detached: detached.signal,
+  });
+  assert.deepEqual(deleted, ['a']);
+  assert.deepEqual(failed, []);
+  assert.ok(
+    logs.warn.some(
+      ([line]) =>
+        String(line).includes(
+          'detached at the stop deadline; 1 file(s) are not deleted',
+        ) && String(line).includes('"b"'),
+    ),
+  );
+});
+
+test('the kept-refs line names each kept file once, and no file that was deleted', async () => {
+  const { args, deleted, files, logs, detached } = detachedAfterFirstDelete();
+  const failed = await deleteUnreferenced({
+    ...args,
+    candidates: [{ key: 'a' }, { key: 'b' }, { key: 'a' }, { key: 'b' }],
+    detached: detached.signal,
+  });
+  assert.deepEqual(failed, []);
+  assert.deepEqual(deleted, ['a']);
+  assert.ok(files.has('b'));
+  assert.deepEqual(logs.warn, [
+    [
+      'resize worker: the task of media m1 was detached at the stop deadline; 1 file(s) are not deleted: storage refs {"key":"b"}',
+    ],
+  ]);
 });
 
 test('off, or a storage without delete: nothing is deleted or logged', async () => {
