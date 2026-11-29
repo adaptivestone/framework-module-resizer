@@ -411,6 +411,7 @@ export interface S3StorageConfig {
   region?: string;
   endpoint?: string; // S3-compatible: MinIO / localstack / R2
   forcePathStyle?: boolean;
+  cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: none
 }
 export type StorageConfig = LocalStorageConfig | S3StorageConfig;
 

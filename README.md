@@ -606,11 +606,11 @@ Resizer with its own objects. Its messages name both files
 Resizer's own sections, which only `FrameworkResizer` reads:
 - `mediaModelName` (required): the host media model, used by `FrameworkMediaStore`.
 - `storage`: `{ driver: 'local', rootDir, publicBaseUrl, privateRootDir? }` or `{ driver: 's3',
-  bucketPublic, bucketPrivate?, publicBaseUrl?, region?, endpoint?, forcePathStyle? }`. Required
-  unless the code passes `storage`. S3 is imported only when selected; credentials come from the
-  AWS SDK's default chain. Switching the driver in an environment file keeps the other keys of
-  the merged section, so set `publicBaseUrl` there too. A custom storage driver passed in
-  `drivers` adds its own section (see [Drivers by name](#drivers-by-name)).
+  bucketPublic, bucketPrivate?, publicBaseUrl?, region?, endpoint?, forcePathStyle?,
+  cacheControl? }`. Required unless the code passes `storage`. S3 is imported only when selected;
+  credentials come from the AWS SDK's default chain. Switching the driver in an environment file
+  keeps the other keys of the merged section, so set `publicBaseUrl` there too. A custom storage
+  driver passed in `drivers` adds its own section (see [Drivers by name](#drivers-by-name)).
 - `queue`: the name of the queue its tasks go to (a key of `queues`), or `false` for eager only.
   Missing, it is `'default'` when `queues` has entries, and eager only when there are none. A name
   that `queues` does not define, the implied `'default'` too, is `ResizeConfigError`
@@ -923,6 +923,7 @@ markup.
 | `bucketPublic` | required | Previews |
 | `bucketPrivate` | for private uploads | Originals; must differ from `bucketPublic` |
 | `publicBaseUrl` | optional | CDN/base URL |
+| `cacheControl` | optional | `Cache-Control` of public objects; `false` sends none |
 | `client` | optional | An existing `S3Client`; otherwise one is built from `region` / `endpoint` / `forcePathStyle` |
 
 The ref is `{ bucket, key, namespace? }`. Every read accepts only the two configured buckets, so a
@@ -939,12 +940,16 @@ from a client's input: within those buckets it would publish previews of someone
 `amazonaws.com.cn` in both forms. SVG objects are uploaded with `Content-Disposition: attachment`.
 
 Every public object `S3Storage` uploads (previews and public raster originals, and a host's own
-direct uploads) carries `Cache-Control: public, max-age=31536000, immutable`. Every key the module
-writes is new, so an object never changes under its URL; if you call `S3Storage.upload` yourself,
-give every upload a new key, as the `ResizeStorage.upload` contract requires (the driver does not
-check). CDNs and browsers keep these objects up to a year, so purge your CDN when one that must
-disappear sooner is deleted, by you or by the module (browsers that already have it may keep it
-until it expires). Private objects get no cache header.
+direct uploads) carries `Cache-Control: public, max-age=31536000, immutable`, unless `cacheControl`
+(`storage.cacheControl` in a config) sets another value or is `false`, which sends none. Every key
+the module writes is new, so an object never changes under its URL; if you call `S3Storage.upload`
+yourself, give every upload a new key, as the `ResizeStorage.upload` contract requires (the driver
+does not check). With the default, CDNs and browsers keep these objects up to a year, so purge your
+CDN when one that must disappear sooner is deleted, by you or by the module (browsers that already
+have it may keep it until it expires). A shorter `max-age` narrows how long a URL handed out before
+a delete or a `serveStale: false` change can still be served from caches. The header is written at
+upload, so a new value reaches only objects uploaded after the change: those already stored keep
+theirs. Private objects get no cache header either way.
 
 `delete(ref)` checks the ref as a read does and sends one `DeleteObject`; a missing key is success.
 The role needs `s3:DeleteObject` on `bucketPublic` for [Deleting files](#deleting-files), and on

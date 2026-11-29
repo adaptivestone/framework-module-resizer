@@ -332,6 +332,27 @@ describe('S3Storage', () => {
     );
   });
 
+  test('cacheControl replaces the header of every public object, false sends none, and private objects get none either way', async () => {
+    const { client, sent } = fakeClient();
+    const s = new S3Storage({
+      bucketPublic: 'pub',
+      bucketPrivate: 'priv',
+      client,
+      cacheControl: 'public, max-age=300',
+    });
+    await s.upload(args('previews/a.webp', 'public'));
+    assert.equal(sent[0].input.CacheControl, 'public, max-age=300');
+    await s.upload(args('originals/a.jpg', 'private'));
+    assert.equal('CacheControl' in sent[1].input, false);
+    const none = fakeClient();
+    await new S3Storage({
+      bucketPublic: 'pub',
+      client: none.client,
+      cacheControl: false,
+    }).upload(args('previews/b.webp', 'public'));
+    assert.equal('CacheControl' in none.sent[0].input, false);
+  });
+
   test('refuses private URL, unknown bucket, missing bucket and invalid refs', async () => {
     const { client } = fakeClient();
     const s = new S3Storage({
@@ -772,5 +793,51 @@ describe('S3Storage.fromConfig', () => {
       () => s.publicUrl({ bucket: 'priv', key: 'originals/a.jpg' }),
       ResizeSecurityError,
     );
+  });
+
+  test('storage.cacheControl reaches the uploads: unset keeps the default, a string replaces it, false sends none', async (t) => {
+    const sent: Array<{ input: Record<string, unknown> }> = [];
+    t.mock.method(
+      S3Client.prototype,
+      'send',
+      async (command: { input: Record<string, unknown> }) => {
+        sent.push(command);
+        return {};
+      },
+    );
+    for (const [cacheControl, expected] of [
+      [undefined, 'public, max-age=31536000, immutable'],
+      ['public, max-age=60', 'public, max-age=60'],
+      [false, undefined],
+    ] as const) {
+      const s = S3Storage.fromConfig(
+        {
+          driver: 's3',
+          bucketPublic: 'pub',
+          region: 'eu-west-1',
+          ...(cacheControl === undefined ? {} : { cacheControl }),
+        },
+        ctx,
+      );
+      await s.upload(args('previews/a.webp', 'public'));
+      assert.equal(sent.at(-1)?.input.CacheControl, expected);
+    }
+  });
+
+  test('storage.cacheControl that is neither a non-empty string nor false is RESIZE_CONFIG_INVALID', () => {
+    for (const cacheControl of [true, '', 0, null]) {
+      assert.throws(
+        () =>
+          S3Storage.fromConfig(
+            {
+              driver: 's3',
+              bucketPublic: 'pub',
+              cacheControl,
+            } as unknown as S3StorageConfig,
+            ctx,
+          ),
+        invalid('cacheControl', 'a non-empty string or false'),
+      );
+    }
   });
 });

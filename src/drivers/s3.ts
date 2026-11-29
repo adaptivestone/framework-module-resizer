@@ -36,7 +36,11 @@ import {
   ResizeSetupError,
   ResizeStorageError,
 } from '../errors.ts';
-import { optionalString, requiredString } from '../helpers/configSection.ts';
+import {
+  invalidConfigValue,
+  optionalString,
+  requiredString,
+} from '../helpers/configSection.ts';
 import { missingPackageOf } from '../helpers/peers.ts';
 import type { S3StorageConfig, StorageRef } from '../types.d.ts';
 import {
@@ -45,7 +49,7 @@ import {
   validateStoredKey,
 } from './placement.ts';
 
-// The Cache-Control header of every public object (see `upload` for why it is safe).
+// The default Cache-Control header of every public object (see `upload` for why it is safe).
 const PUBLIC_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 
 interface S3StorageRef {
@@ -61,6 +65,7 @@ export interface S3StorageOptions {
   region?: string;
   endpoint?: string; // S3-compatible: MinIO / localstack / R2
   forcePathStyle?: boolean;
+  cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: none
   // Bring-your-own configured client: a custom credential provider, proxy, retry strategy,
   // or a shared instance. When absent the driver constructs one from
   // region/endpoint/forcePathStyle. (This option is also the injection point exercised by the
@@ -125,7 +130,8 @@ export class S3Storage extends ResizeStorage {
    * the merged section. A key set to `undefined` is left out, so the SDK's defaults apply. A
    * missing or empty bucketPublic, or an optional key set to something other than a string, is
    * RESIZE_CONFIG_INVALID naming `ctx.where`; '' passes as before (`publicBaseUrl: ''` means no
-   * CDN base: the bucket URL), and `forcePathStyle` is passed on as given. A `publicUrl` key that
+   * CDN base: the bucket URL), and `forcePathStyle` is passed on as given. `cacheControl` must be a
+   * non-empty string or `false` (no header), or it is RESIZE_CONFIG_INVALID. A `publicUrl` key that
    * is set is RESIZE_CONFIG_REMOVED_KEY naming `ctx.where`, as the constructor refuses the option:
    * every other unknown key is ignored here, so it would otherwise fall through to bucket URLs.
    * Credentials come from the AWS provider chain; a host that needs its own client constructs
@@ -160,7 +166,18 @@ export class S3Storage extends ResizeStorage {
       'storage.endpoint',
       where,
     );
-    const { forcePathStyle } = section;
+    const { forcePathStyle, cacheControl } = section;
+    if (
+      cacheControl !== undefined &&
+      cacheControl !== false &&
+      (typeof cacheControl !== 'string' || cacheControl.length === 0)
+    ) {
+      throw invalidConfigValue(
+        'storage.cacheControl',
+        where,
+        'a non-empty string or false',
+      );
+    }
     return new S3Storage({
       bucketPublic,
       ...(bucketPrivate === undefined ? {} : { bucketPrivate }),
@@ -168,6 +185,7 @@ export class S3Storage extends ResizeStorage {
       ...(region === undefined ? {} : { region }),
       ...(endpoint === undefined ? {} : { endpoint }),
       ...(forcePathStyle === undefined ? {} : { forcePathStyle }),
+      ...(cacheControl === undefined ? {} : { cacheControl }),
     });
   }
 
@@ -238,7 +256,9 @@ export class S3Storage extends ResizeStorage {
   // directly must give each object a new key, as the contract says. A host that deletes a public
   // object that must disappear sooner purges its CDN, which may keep serving the URL for up to a
   // year; the purge does not reach copies that browsers already hold, which they may keep until
-  // they expire.
+  // they expire. The `cacheControl` option replaces that header (a shorter max-age narrows how long
+  // such copies last), or `false` sends none. Private objects get none either way. The header is
+  // written at upload, so a changed value reaches only objects uploaded after the change.
   async upload({
     key,
     body,
@@ -296,14 +316,15 @@ export class S3Storage extends ResizeStorage {
         { code: 'RESIZE_S3_PRIVATE_BUCKET_REQUIRED' },
       );
     }
+    const cacheControl = this.#opts.cacheControl ?? PUBLIC_CACHE_CONTROL;
     await this.#getClient().send(
       new PutObjectCommand({
         Bucket: bucket,
         Key: physicalKey,
         Body: body,
         ContentType: contentType,
-        ...(visibility === 'public'
-          ? { CacheControl: PUBLIC_CACHE_CONTROL }
+        ...(visibility === 'public' && cacheControl !== false
+          ? { CacheControl: cacheControl }
           : {}),
         ...(contentType === 'image/svg+xml'
           ? { ContentDisposition: 'attachment' }

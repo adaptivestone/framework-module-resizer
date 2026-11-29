@@ -126,10 +126,10 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Set `mediaModelName: 'File'` (your host media model's name). It holds the Resizer's own sections:
    - `storage`: `{ driver: 'local', rootDir, publicBaseUrl, privateRootDir? }` or
      `{ driver: 's3', bucketPublic, bucketPrivate?, publicBaseUrl?, region?, endpoint?,
-     forcePathStyle? }` (credentials from the AWS chain). Local: the framework serves no static
-     files, so serve exactly `rootDir`, never a parent, as below: `privateRootDir` sits beside it by
-     default, and the module cannot detect that. The scaffold takes `publicBaseUrl` from
-     `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment;
+     forcePathStyle?, cacheControl? }` (credentials from the AWS chain). Local: the framework
+     serves no static files, so serve exactly `rootDir`, never a parent, as below: `privateRootDir`
+     sits beside it by default, and the module cannot detect that. The scaffold takes
+     `publicBaseUrl` from `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment;
    - `queue`: the name of a `queues` entry, or `false` = eager only.
 
    and the PROCESS-WIDE sections, read only from `src/config/resize.ts`:
