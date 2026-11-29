@@ -368,10 +368,14 @@ export function isCatalogCovered(
   return expandMissingPreviews(mediaLike, sizes, formats, scope).length === 0;
 }
 
-/** A row that can be served: it has a storage ref and a raster content type (never SVG). */
-function isUsablePreview(preview: Preview): boolean {
+/**
+ * A row that can be served: it has a storage ref and a raster content type (never SVG). A `null`
+ * element (outside the type: MongoDB leaves one after an `$unset` on an array index) is not.
+ */
+function isUsablePreview(preview: Preview | null | undefined): boolean {
   return Boolean(
-    preview.storageRef != null &&
+    preview != null &&
+      preview.storageRef != null &&
       preview.contentType &&
       preview.contentType !== 'image/svg+xml' &&
       preview.format !== 'svg',

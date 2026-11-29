@@ -870,7 +870,7 @@ export class Processor {
       media.previews = [
         ...(media.previews ?? []).filter(
           (row) =>
-            !(typeof row.identity === 'string' && replaced.has(row.identity)),
+            !(typeof row?.identity === 'string' && replaced.has(row.identity)),
         ),
         ...generated,
       ];
@@ -930,6 +930,10 @@ export class Processor {
     }
     const identities = new Set<string>();
     for (const row of media.previews ?? []) {
+      // A null element (outside the type, see images.ts isUsablePreview) is no row to remove.
+      if (row == null) {
+        continue;
+      }
       const scope = previewScope(row);
       if (
         typeof row.identity === 'string' &&

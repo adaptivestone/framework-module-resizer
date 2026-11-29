@@ -91,6 +91,8 @@ every new contract member is optional.
 - The `media` of `ResolveOpts`, `PrewarmOpts`, `GenerateOpts` and `InvalidateOpts` is now a
   `MediaInput`, so host code that reads `opts.media` from these types as a `MediaLike` stops
   compiling: narrow the value, or keep a `MediaLike` variable of its own.
+- A `null` element in `previews` is skipped: it made `resolve()` serve nothing and `generate()` /
+  `invalidate()` throw.
 
 **New**
 

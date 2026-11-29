@@ -1034,6 +1034,99 @@ describe('MongoMediaStore: a replaced row stores an _id exactly when an appended
   });
 });
 
+describe('a null element in previews (an $unset on an array index leaves one) is skipped', () => {
+  const sizes = [
+    { width: 10, height: 10 },
+    { width: 20, height: 20 },
+  ];
+
+  /** A media with a fresh 10x10 and 20x20, then its first row unset to null; and its Resizer. */
+  async function withNullRow() {
+    const errors: unknown[][] = [];
+    const { storage } = memoryStorage();
+    const r = new Resizer({
+      config: makeImageConfig({ formats: ['webp'] }),
+      logger: {
+        info: () => {},
+        warn: () => {},
+        error: (...args: unknown[]) => void errors.push(args),
+      },
+      storage,
+      media: mediaStore(),
+    });
+    const png = await sharp({
+      create: { width: 64, height: 48, channels: 3, background: '#c00' },
+    })
+      .png()
+      .toBuffer();
+    const original = await r.uploadOriginal({
+      body: png,
+      visibility: 'private',
+    });
+    const id = String((await Media().create({ original }))._id);
+    await r.generate({
+      media: (await Media().findById(id).lean()) as unknown as MediaLike,
+      sizes,
+    });
+    await Media().collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(id) },
+      { $unset: { 'previews.0': 1 } } as never,
+    );
+    const lean = async () =>
+      (await Media().findById(id).lean()) as unknown as MediaLike;
+    const media = await lean();
+    assert.equal(media.previews?.[0], null, 'sanity check: the null element');
+    const good = media.previews?.[1] as Preview;
+    return { r, id, errors, lean, media, good };
+  }
+
+  test('resolve() serves the other row and logs no error', async () => {
+    const { r, errors, media, good } = await withNullRow();
+
+    const { decision } = await r.resolve({
+      media,
+      sizes,
+      enqueueMissing: false,
+    });
+
+    assert.deepEqual(
+      decision.ready.map((entry) => entry.sizeKey),
+      [good.sizeKey],
+    );
+    assert.equal(decision.missing.length, 1);
+    assert.deepEqual(errors, []);
+  });
+
+  test('generate() renders the variant of the null element and keeps the element', async () => {
+    const { r, id, media, good } = await withNullRow();
+
+    const result = await r.generate({ media, sizes });
+
+    assert.equal(result.failed, 0);
+    assert.equal(result.created.length, 1);
+    assert.notEqual(result.created[0].sizeKey, good.sizeKey);
+    assert.deepEqual(
+      (await storedPreviews(id)).map((row) => row?.sizeKey ?? null),
+      [null, good.sizeKey, result.created[0].sizeKey],
+    );
+    // The caller's copy holds what the store holds.
+    assert.deepEqual(
+      (media.previews ?? []).map((row) => row?.sizeKey ?? null),
+      [null, good.sizeKey, result.created[0].sizeKey],
+    );
+  });
+
+  test('invalidate() returns the ref of the other row only, and the null element stays', async () => {
+    const { r, id, media, good } = await withNullRow();
+
+    const refs = await r.invalidate({ media });
+
+    assert.deepEqual(refs, [good.storageRef]);
+    assert.deepEqual(await storedPreviews(id), [null]);
+    assert.deepEqual(media.previews, [null]);
+  });
+});
+
 // The paths under `value` that hold null (an undefined written through an update pipeline would).
 function nullPaths(value: unknown, path = ''): string[] {
   if (value === null) {
