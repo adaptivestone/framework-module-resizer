@@ -1418,7 +1418,7 @@ describe('uploadOriginal — accept', () => {
       formats: ['jpeg', 'png'],
     });
     const prefix = 'resize uploadOriginal: ';
-    const notAnObject = `${prefix}accept must be an object`;
+    const notAnObject = `${prefix}accept must be a plain object`;
     const notAList = `${prefix}accept.formats must be a non-empty list of format ids`;
     const unlisted = (id: string) =>
       `${prefix}accept.formats holds '${id}', which upload.formats does not list`;

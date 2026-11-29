@@ -247,7 +247,7 @@ function acceptRules(accept: unknown, config: ResizeConfig): AcceptRules {
   const proto =
     typeof accept === 'object' ? Object.getPrototypeOf(accept) : undefined;
   if (proto !== Object.prototype && proto !== null) {
-    throw invalid('accept must be an object');
+    throw invalid('accept must be a plain object');
   }
   const known = ['formats', 'maxBytes', 'minWidth', 'minHeight'];
   const unknown = Object.keys(accept).find((key) => !known.includes(key));

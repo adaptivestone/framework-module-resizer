@@ -21,24 +21,32 @@ else fails. See `S3Storage` under [Drivers](./README.md#drivers).
 
 **A host that copies `previews` between documents**, or adopts a preview as another media's
 original, sets `cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
-sees one media only, so the module would delete a file another document still names. See
+sees one media only, so the module would delete a file another document still names. The same
+holds for a second database that names the same files: an environment restored from another's dump
+that writes to the same bucket or folder (a staging copy of production, say) sets
+`cleanup: false` and never calls `deleteMedia()`, or gets storage of its own. See
 [Deleting files](./README.md#deleting-files).
 
 **With the default cleanup, a replaced preview file is deleted as soon as its replacement is
 stored**, inside the task or the `generate()` call, before `onPreviewReplaced` fires. A page or a
-response built before then names a URL that fails (a CDN may still serve its copy). A host that delays its deletes for its
-cache time, as the 0.4.1 README suggested, or that reads or archives the replaced file in its tap,
-sets `cleanup: false` and keeps its tap.
+response built before then names a URL that fails (a CDN may still serve its copy). A host that
+delays its deletes for its cache time, as the 0.4.1 README suggested, or that reads or archives the
+replaced file in its tap, sets `cleanup: false` and keeps its tap.
 
 **Check the three host rules** under [Files the module deletes](#files-the-module-deletes) too:
-media model reads on the primary, and `deleteMedia()` and `generate()` outside a database
-transaction, or the module can delete a file a row still names.
+media model reads on the primary, `deleteMedia()` and `generate()` outside a database transaction,
+and no preview's own file adopted as an original (adopt a copy), or the module can delete a file
+still in use.
 
-**A custom storage driver implements `delete` only if every upload returns a ref no other upload
-returns.** A driver that names files by their bytes must not implement it, and a 0.4 driver that
-already has a `delete` method gets it called. Without `delete`, cleanup stays off for that storage,
-`verify()` warns once, and `deleteMedia()` throws `RESIZE_STORAGE_DELETE_MISSING`. See the
-`ResizeStorage` contract under [Drivers](./README.md#drivers).
+**A custom storage driver implements `delete` only if every upload stores a new object (never
+writes a key again) under a ref no other upload returns.** A driver that names files by their bytes
+must not implement it. A 0.4 driver that already has a `delete` method gets it called with a
+`StorageRef`, and must resolve when the object is already gone: rename or adapt a method of another
+signature. One that returns other than `Promise<void>` (a `boolean`, say) fails to compile (TS2416
+in a class that extends `ResizeStorage`); one that takes a key compiles, and is then called with a
+ref. Without `delete`, cleanup stays off for that storage, `verify()` warns once, and
+`deleteMedia()` throws `RESIZE_STORAGE_DELETE_MISSING`. See the `ResizeStorage` contract under
+[Drivers](./README.md#drivers).
 
 Then upgrade, and go through the rest of this list:
 

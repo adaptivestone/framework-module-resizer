@@ -16,9 +16,10 @@ Before you upgrade, read [`UPGRADING.md`](./UPGRADING.md): it lists what to chan
   delete the preview file …; it stays in storage"), the file stays, and `generate()` returns its
   ref in `undeleted`. A replaced file is deleted as soon as its replacement is stored, so a page or
   a response built before then names a URL that fails. A host that copies `previews` between
-  documents, or delays its deletes for its cache time, sets `cleanup: false` (a config key, and an
-  option of `new Resizer`, `createResizer` and `new FrameworkResizer`), which deletes nothing, as in
-  0.4; so does a storage without `delete`. See [Deleting files](./README.md#deleting-files).
+  documents, runs a second database that names the same files (a staging copy of production on its
+  bucket, say), or delays its deletes for its cache time, sets `cleanup: false` (a config key, and
+  an option of `new Resizer`, `createResizer` and `new FrameworkResizer`), which deletes nothing, as
+  in 0.4; so does a storage without `delete`. See [Deleting files](./README.md#deleting-files).
 - **`MongoMediaStore` refuses a late replace.** The replace of the worker and `generate()` is fenced
   on the media's rows when its render started (for `generate()`, the rows of the `media` the caller
   passed): when a stored row of a replaced identity carries an `origin` and `encodeSig` pair not seen
@@ -33,8 +34,9 @@ Before you upgrade, read [`UPGRADING.md`](./UPGRADING.md): it lists what to chan
   `stopGraceMs`, a task detached at the deadline keeps its counted attempt. See
   [Stopping a worker](./README.md#stopping-a-worker).
 
-Nothing regenerates or migrates, and custom drivers keep compiling: every new contract member is
-optional.
+Nothing regenerates or migrates, and custom drivers keep compiling, except a storage driver whose
+own `delete` method is not assignable to `delete(ref: StorageRef): Promise<void>` (see UPGRADING):
+every new contract member is optional.
 
 - **Reversed from 0.4.0:** deleting storage objects is no longer only the host's job. The module
   deletes the preview files it made once no row names them; originals stay the host's unless it

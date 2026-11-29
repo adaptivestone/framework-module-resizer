@@ -354,7 +354,7 @@ Observers (worker side, and for the first two `generate()` too): `onPreviewGener
 observer. With `cleanup` on (the default) the module deletes a replaced row's file itself, once a
 fresh read shows no row names it, before `onPreviewReplaced` fires (a task detached at the stop
 deadline keeps it: see [Stopping a worker](./README.md#stopping-a-worker)); delete from that observer
-or a sweep only with `cleanup: false` or a storage without `delete`, as
+only with `cleanup: false` or a storage without `delete`, and keep a sweep either way, as
 [Deleting files](./README.md#deleting-files) says.
 
 Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant
@@ -433,8 +433,9 @@ still logged. See [Metrics](./README.md#metrics).
   own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
   media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
   document is gone. A host that copies `previews` between documents sets `cleanup: false` and never
-  calls `deleteMedia()`. Never adopt a preview's own file as an original: copy it to a new key and
-  adopt the copy.
+  calls `deleteMedia()`, and so does a second database that names the same files (a staging copy of
+  production on its bucket), unless it gets storage of its own. Never adopt a preview's own file as
+  an original: copy it to a new key and adopt the copy.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from
   a client's input: within the two configured buckets it would publish previews of someone else's
   object.
