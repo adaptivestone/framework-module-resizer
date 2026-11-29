@@ -136,7 +136,12 @@ async function runUntil(
   done: () => boolean,
   opts: Pick<
     ConsumeOptions,
-    'logger' | 'resizers' | 'coordinationOf' | 'metricsOf' | 'onEvent'
+    | 'logger'
+    | 'resizers'
+    | 'coordinationOf'
+    | 'metricsOf'
+    | 'onEvent'
+    | 'stopGraceMs'
   > = {},
 ) {
   const events: { event: TaskEvent; task: LeasedTask; error?: unknown }[] = [];
@@ -2867,6 +2872,100 @@ describe('a late answer never undoes the end of a task', () => {
       /lost its lease — left to its next delivery/,
     );
   });
+
+  for (const by of ['the gate bound', 'the stop deadline'] as const) {
+    test(`a renewal that reports the lease lost right after ${by} ended the wait for it: no completion, no gate release and no event`, {
+      timeout: 5000,
+    }, async () => {
+      const base = clockLocks();
+      const lockCalls: string[] = [];
+      const locks: LockStore = {
+        acquire: (lockKey, owner, ttlMs) => {
+          lockCalls.push('acquire');
+          return base.acquire(lockKey, owner, ttlMs);
+        },
+        extend: (lockKey, owner, ttlMs) => {
+          lockCalls.push('extend');
+          return base.extend(lockKey, owner, ttlMs);
+        },
+        release: (lockKey, owner) => {
+          lockCalls.push('release');
+          return base.release(lockKey, owner);
+        },
+      };
+      const tasks = new PlainTaskQueue({ timing: lateTiming });
+      assert.equal(await base.acquire(key, 'g1', 600_000), true);
+      await tasks.add({ ...newTask(), gateOwner: 'g1' });
+      // The first renewal is in flight when the handler ends. The worker stops waiting for it at
+      // the gate bound (200 ms), or at the stop deadline; right then it reports the lease lost,
+      // while the task's end waits for its gate calls.
+      let renewSent!: () => void;
+      const sent = new Promise<void>((resolve) => {
+        renewSent = resolve;
+      });
+      let answerRenew!: (held: boolean) => void;
+      tasks.renew = () => {
+        renewSent();
+        return new Promise<boolean>((resolve) => {
+          answerRenew = resolve;
+        });
+      };
+      const completeCalls: string[] = [];
+      const realComplete = tasks.complete.bind(tasks);
+      tasks.complete = async (task: ClaimedTask) => {
+        completeCalls.push(task.taskId);
+        return realComplete(task);
+      };
+      const warned: string[] = [];
+      const lost = () =>
+        warned.some((line) =>
+          /task task-1 lost its lease — left to its next delivery/.test(line),
+        );
+      let renewing = false;
+      const events = await runUntil(
+        tasks,
+        async (_task, { signal }) => {
+          await sent;
+          if (by === 'the stop deadline') {
+            // The stop comes while the renewal is in flight; the handler ends with it.
+            renewing = true;
+            await new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+          }
+        },
+        by === 'the stop deadline'
+          ? () => renewing
+          : () => lost() || completeCalls.length > 0,
+        {
+          ...(by === 'the stop deadline' ? { stopGraceMs: 50 } : {}),
+          coordinationOf: () => ({
+            cooldownMs: 30_000,
+            gateTtlMs: 600_000,
+            locks,
+          }),
+          logger: {
+            ...silent,
+            warn: (line: unknown) => {
+              warned.push(String(line));
+              if (
+                /the lease renewal of task task-1 (had not answered at the stop deadline|did not answer within)/.test(
+                  String(line),
+                )
+              ) {
+                answerRenew(false);
+              }
+            },
+          },
+        },
+      );
+      assert.deepEqual(completeCalls, []);
+      assert.deepEqual(lockCalls, ['extend'], 'only the extend at the start');
+      assert.deepEqual(events, []);
+      assert.equal(tasks.rows[0].status, 'processing');
+      assert.ok(lost(), warned.join('\n'));
+    });
+  }
 });
 
 describe('the dead-letter cooldown on a task queue with gatesByTask', () => {

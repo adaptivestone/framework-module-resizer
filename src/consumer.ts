@@ -620,11 +620,14 @@ export class Consumer {
         'warn',
       );
     }
-    if (leaseLost) {
-      // Another worker may hold the task now. Any write would be stale: SQS accepts the delete of
-      // an old receipt, and both deliveries share the gate owner, so a completion here would
-      // release the gate of the delivery that runs it now. So no terminal call, no gate call and
-      // no event: the task is left to its next delivery.
+    // True when a renewal reported the lease lost. Another worker may hold the task now. Any write
+    // would be stale: SQS accepts the delete of an old receipt, and both deliveries share the gate
+    // owner, so a completion here would release the gate of the delivery that runs it now. So no
+    // terminal call, no gate call and no event: the task is left to its next delivery.
+    const leftAfterLeaseLoss = (): boolean => {
+      if (!leaseLost) {
+        return false;
+      }
       taskController.abort();
       const failure =
         handlerError === undefined ? '' : `: ${causeText(handlerError)}`;
@@ -634,9 +637,17 @@ export class Consumer {
         undefined,
         'warn',
       );
+      return true;
+    };
+    if (leftAfterLeaseLoss()) {
       return;
     }
     await this.#within(gateCalls, gateDeadline);
+    // A renewal whose wait the gate bound or the stop deadline ended may have reported the lease
+    // lost while the gate calls were waited for.
+    if (leftAfterLeaseLoss()) {
+      return;
+    }
     settled = true;
 
     if (timedOut && !stoppedFirst) {

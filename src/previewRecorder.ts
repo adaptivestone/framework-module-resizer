@@ -477,7 +477,12 @@ export class PreviewRecorder {
     const n = rows.length;
     const message = `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded`;
     if (n > 0) {
-      this.#deps.logger.warn(`${message}: storage refs ${describeRefs(rows)}`);
+      logNeverThrow(
+        this.#deps.logger,
+        `${message}: storage refs ${describeRefs(rows)}`,
+        undefined,
+        'warn',
+      );
     }
     return new ResizeGenerateError({
       mediaId,

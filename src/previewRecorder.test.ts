@@ -473,6 +473,39 @@ test('record() with detached already aborted writes nothing', async () => {
   );
 });
 
+test('a detached record() under a logger whose warn throws still fails as incomplete, and the line goes to the console', async (t) => {
+  const { media, calls } = recordingStore(new Map());
+  const consoleWarn = t.mock.method(console, 'warn', () => {});
+  const recorder = new PreviewRecorder({
+    catalog: new Catalog({ config }),
+    media,
+    logger: {
+      info() {},
+      warn() {
+        throw new TypeError('the logger broke');
+      },
+      error() {},
+    },
+  });
+  const result = await recorder.record(
+    'm1',
+    scope,
+    [preview('40x40', 'added.jpg')],
+    { detached: AbortSignal.abort() },
+  );
+  assert.deepEqual(calls, []);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  assert.deepEqual(
+    consoleWarn.mock.calls.map((c) => c.arguments),
+    [
+      [
+        'resize worker: the task of media m1 was detached at the stop deadline; 1 uploaded preview(s) are not recorded: storage refs {"key":"added.jpg"}',
+      ],
+    ],
+  );
+});
+
 test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {
   const media = fakeMedia({
     load: async () => {
