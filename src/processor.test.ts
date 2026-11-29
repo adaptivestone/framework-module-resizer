@@ -7321,6 +7321,47 @@ describe('a task detached at the stop deadline', () => {
     const control = await run(false);
     assert.deepEqual(control.deleted, ['stale.jpg']);
   });
+
+  test('a task with only the measured dimensions to record, detached before that write, makes none', async () => {
+    const detached = new AbortController();
+    const deps = processorDeps();
+    const scope = { resizer: 'default', pipeline: 'default' };
+    // A 20x20 row signed for redPng's 64x48, on an original that never recorded its dimensions:
+    // fresh once the source is measured, so only the dimensions are left to write.
+    const { previews } = stampFresh(
+      mediaDoc({
+        original: { width: 64, height: 48 },
+        previews: [
+          {
+            identity: deps.catalog.identity(scope, variant()),
+            storageRef: { bucket: 'previews', key: 'fresh.jpg' },
+            sizeKey: '20x20',
+            format: 'jpeg',
+            contentType: 'image/jpeg',
+          },
+        ],
+      }),
+      { config: deps.config },
+    );
+    const { storage, uploads } = makeStorage(redPng);
+    const download = storage.download;
+    // The deadline passes while the original downloads.
+    storage.download = async (...args) => {
+      detached.abort();
+      return download(...args);
+    };
+    const { mediaStore, appendCalls } = makeMediaStore(mediaDoc({ previews }));
+    deps.storage = storage;
+    deps.media = mediaStore;
+    await assert.rejects(
+      new Processor(deps).processTask(task({ previews: [variant()] }), {
+        detached: detached.signal,
+      }),
+      { code: 'RESIZE_WORKER_INCOMPLETE' },
+    );
+    assert.equal(uploads.length, 0);
+    assert.equal(appendCalls.length, 0);
+  });
 });
 
 // ---------------------------------------------------------------------------
