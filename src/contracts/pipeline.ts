@@ -18,7 +18,7 @@ export type BeforeStep = (
     ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * `generate()`.
+     * `generate()` and under push delivery.
      */
     signal?: AbortSignal;
   },
@@ -42,7 +42,7 @@ export type VariantStep = (
     ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * `generate()`.
+     * `generate()` and under push delivery.
      */
     signal?: AbortSignal;
   },

@@ -479,8 +479,8 @@ used to apply before its resize (such as `trim()`) apply to the preview. The `en
 decision reads the channels of the last step's result, so transparency a step adds is flattened on a
 flattened format. `media` is the live object, so read it and never write to it: a write reaches the
 next variant and your own document. `MediaLike` has no host fields, so TypeScript needs a cast. In a
-worker, `signal` aborts at the stop, never at `taskTimeoutMs` (none in `generate()`): see
-[Stopping a worker](#stopping-a-worker).
+worker, `signal` aborts at the stop, never at `taskTimeoutMs` (none in `generate()` or under push
+delivery): see [Stopping a worker](#stopping-a-worker).
 
 ```ts
 variantSteps: [

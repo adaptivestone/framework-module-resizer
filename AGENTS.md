@@ -358,11 +358,11 @@ sweep only with `cleanup: false` or a storage without `delete`, as
 Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant
 on that size's pixels, after the resize and before the encode; both take a `Raster` and return a
 `Raster`. A variantStep reads the preview's size from `raster.info` and owns its copy of the pixels.
-A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in `generate()`.
-An optional pipeline `version` (string) is part of each preview row's `encodeSig`: bump it when a
-step's output changes, and the pipeline's stored previews are regenerated on their next read. Until
-then the old ones are served, as stale. For a change that must hide them (a blur, a redaction),
-rename the pipeline instead: see
+A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in `generate()`
+and under push delivery. An optional pipeline `version` (string) is part of each preview row's
+`encodeSig`: bump it when a step's output changes, and the pipeline's stored previews are
+regenerated on their next read. Until then the old ones are served, as stale. For a change that must
+hide them (a blur, a redaction), rename the pipeline instead: see
 [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 
 ```ts

@@ -10,7 +10,11 @@ import sharp, {
 } from 'sharp';
 import type { Raster } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
-import type { Pipeline, VariantStep } from './contracts/pipeline.ts';
+import type {
+  BeforeStep,
+  Pipeline,
+  VariantStep,
+} from './contracts/pipeline.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
 import { ResizeGenerateError } from './errors.ts';
@@ -541,6 +545,7 @@ function slowStepWorker(
   previews: Array<{ sizeKey: string; width: number; height: number }>,
   timing: Partial<QueueTimingOptions>,
   concurrency = 4,
+  beforeSteps: BeforeStep[] = [],
 ) {
   const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 5, ...timing } });
   const stored = new Map<string, Preview[]>();
@@ -561,7 +566,7 @@ function slowStepWorker(
       previews: stored,
     }),
     tasks,
-    pipelines: { default: { variantSteps } },
+    pipelines: { default: { beforeSteps, variantSteps } },
   });
   const add = () =>
     tasks.add({
@@ -674,13 +679,46 @@ test('meta.signal aborts at the worker stop, not at taskTimeoutMs', async () => 
     },
   );
   await add();
+  const [row] = tasks.rows;
   await workUntil(
     { logger: silent },
-    () => tasks.rows[0].status === 'completed',
+    () => row.status === 'completed' || row.status === 'dead',
   );
+  assert.equal(row.status, 'completed');
   assert.ok(seen[0].signal instanceof AbortSignal);
   assert.equal(seen[0].afterTimeout, false);
   assert.equal(seen[0].signal?.aborted, true); // workUntil stopped the worker
+});
+
+test('in a worker a beforeStep gets the same meta.signal as a variantStep: the stop', async () => {
+  let before: AbortSignal | undefined;
+  let variant: AbortSignal | undefined;
+  const { tasks, add } = slowStepWorker(
+    [
+      (r, m) => {
+        variant = m.signal;
+        return r;
+      },
+    ],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    { taskTimeoutMs: 5000, maxAttempts: 3 },
+    4,
+    [
+      (r, m) => {
+        before = m.signal;
+        return r;
+      },
+    ],
+  );
+  await add();
+  const [row] = tasks.rows;
+  await workUntil(
+    { logger: silent },
+    () => row.status === 'completed' || row.status === 'dead',
+  );
+  assert.equal(row.status, 'completed');
+  assert.ok(before instanceof AbortSignal);
+  assert.equal(before, variant);
 });
 
 test('generate() gives both kinds of step no meta.signal', async () => {

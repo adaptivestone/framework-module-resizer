@@ -156,7 +156,7 @@ export interface BeforeStepMeta {
   media: MediaLike;
   source: SourceInfo;
   ctx: Record<string, unknown>;
-  signal?: AbortSignal;
+  signal?: AbortSignal; // the worker's stop: each beforeStep's `meta.signal`, not the task's signal
 }
 
 /** What a step resolved with, as a one-frame Raster, or a step error naming the problem. */

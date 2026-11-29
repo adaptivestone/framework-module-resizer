@@ -487,7 +487,8 @@ async function deliver(
         }
       : timing,
     handle: (leased, opts) => {
-      const running = lane.deps.handle(leased, opts);
+      // No worker stop here: this loop's own stop lands after a timeout, and must not reach steps.
+      const running = lane.deps.handle(leased, { ...opts, stop: undefined });
       const ended = () => {
         endedByItself = !opts.signal.aborted;
       };
