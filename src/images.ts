@@ -5,6 +5,7 @@ import { ResizeMediaError, ResizeSetupError } from './errors.ts';
 import { isPositiveFinite } from './helpers/guards.ts';
 import type {
   Filters,
+  MediaInput,
   MediaLike,
   MissingPreview,
   Preview,
@@ -357,12 +358,14 @@ export function toMissingPreview(
  * missing or stale.
  */
 export function isCatalogCovered(
-  media: MediaLike,
+  media: MediaInput,
   sizes: SizeInput[],
   formats: PreviewFormat[],
   scope: PreviewScope = DEFAULT_SCOPE,
 ): boolean {
-  return expandMissingPreviews(media, sizes, formats, scope).length === 0;
+  // MediaInput as MediaLike: storedPreviewRows treats null as absent (see Reader.resolve).
+  const mediaLike = media as MediaLike;
+  return expandMissingPreviews(mediaLike, sizes, formats, scope).length === 0;
 }
 
 /** A row that can be served: it has a storage ref and a raster content type (never SVG). */

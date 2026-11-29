@@ -239,7 +239,7 @@ is `RESIZE_CONFIG_STORAGE_MISSING`; without a `database` section or a `media` op
 `RESIZE_CONFIG_INVALID`.
 
 A loaded Mongoose document, hydrated or lean, is a `MediaInput` (its fields may be `null`): every
-Resizer call that takes a `media` accepts it with no cast.
+call that takes a `media` accepts it with no cast.
 
 Wired by hand, the same Resizer is:
 

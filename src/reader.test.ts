@@ -40,7 +40,12 @@ import {
   makeResizeConfig,
 } from './testHelpers/resizeConfig.ts';
 import { timingOf } from './timing.ts';
-import type { MediaLike, ResizeLogger, StorageRef } from './types.d.ts';
+import type {
+  MediaInput,
+  MediaLike,
+  ResizeLogger,
+  StorageRef,
+} from './types.d.ts';
 
 // ---------------------------------------------------------------------------
 // Harness — a recording ambient app (getConfig('resize') → { mediaModelName },
@@ -2800,7 +2805,7 @@ describe('resolve — media loaded without the module fields', () => {
         },
       },
     });
-    const read = (media: MediaLike) =>
+    const read = (media: MediaInput) =>
       resizer.resolve({
         media,
         sizes: [{ width: 10, height: 10 }],
@@ -2909,7 +2914,7 @@ describe('resolve — media loaded without the module fields', () => {
       { id: 'm1', original: originalField, previews: [] },
       // Raw writes make these: a warning here would be a false alarm.
       { id: 'm2', original: originalField },
-      { id: 'm3', original: null } as unknown as MediaLike,
+      { id: 'm3', original: null },
     ]) {
       await read(media);
     }

@@ -129,7 +129,11 @@ export interface MediaLike {
 /**
  * A media as a database hands it back: a hydrated or lean Mongoose document of a schema that spreads
  * resizeMediaSchemaFragment passes as it is. Any field may be absent or null, and `filters` is what a
- * Mixed path reads as. resolve, prewarm, generate, invalidate and deleteMedia take it; a MediaLike is one.
+ * Mixed path reads as. resolve, prewarm, generate, invalidate, deleteMedia and isCatalogCovered take
+ * it; a MediaLike is one.
+ * generate() and invalidate() update the object passed, `readonly` notwithstanding: generate() may
+ * replace its `previews` and set the original's width and height, and invalidate() splices the rows
+ * it removed out of `previews`.
  */
 export interface MediaInput {
   id?: string | null;

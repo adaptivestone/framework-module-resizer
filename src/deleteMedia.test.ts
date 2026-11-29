@@ -152,10 +152,7 @@ test('a copy with previews: null and original: null deletes nothing and throws n
   const { r, deleted } = world();
   const lean = { id: 'm1', previews: null, original: null };
 
-  const result = await r.deleteMedia({
-    media: lean as unknown as MediaLike,
-    originals: 'delete',
-  });
+  const result = await r.deleteMedia({ media: lean, originals: 'delete' });
 
   assert.deepEqual(result, { deleted: [], failed: [] });
   assert.deepEqual(deleted, []);
