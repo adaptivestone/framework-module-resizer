@@ -2515,7 +2515,9 @@ store cannot answer in, so its line is expected then.
 - A task still running at the deadline is detached, with the `warn` `resize worker: task … was still
   running at the stop deadline (stopGraceMs … ms) — detached: …`. It starts no new upload, media
   write or delete, and the worker makes no further call for it: its claim waits out its lease (up to
-  `leaseMs`), and the delivery counts as an attempt. Files it uploaded but did not record stay in
+  `leaseMs`), and the delivery counts as an attempt. A call already in progress then is not
+  cancelled: an upload finishes, and so does an `appendPreviews`, which on `MongoMediaStore` is one
+  update per row, so the rest of its rows are still stored. Files it uploaded but did not record stay in
   storage, as after a SIGKILL, and with `cleanup` on so do files it had not deleted by then, such as
   those of the rows it replaced. The detached work names them itself when it reaches its record or
   its cleanup, in the `warn` `resize worker: the task of media … was detached at the stop deadline;
@@ -2523,8 +2525,10 @@ store cannot answer in, so its line is expected then.
   refs …`, and `onPreviewReplaced` still gets the replaced rows, but only while the process runs:
   a stalled step holds all of this back, and a CLI that exits as soon as `runWorker()` returns may
   log neither line. A sweep finds such files (see [Deleting files](#deleting-files)).
-- `runWorker()` returns by the deadline + 5 s (observers) + 5 s (flush). Process exit is the host's:
-  detached work can keep Node running, and the framework command only awaits `runWorker()`.
+- `runWorker()` returns by the deadline + 5 s (observers) + 5 s (flush). That holds once the worker
+  has started: a stop that comes during its start checks waits for them, with no task claimed, so a
+  kill then costs nothing. Process exit is the host's: detached work can keep Node running, and the
+  framework command only awaits `runWorker()`.
 - A step that honours `meta.signal`, which aborts at the stop, lets its task end in time and be
   given back instead of detached. A `variantStep` that rejects on it fails its variant, which logs the `warn`
   `resize worker: variant … failed for media …` and a failed-variant metric; the task is still given
