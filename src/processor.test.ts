@@ -7209,31 +7209,45 @@ describe('cleanup after the persist', () => {
 
 describe('a task detached at the stop deadline', () => {
   test('a variant whose upload would start after the deadline is not uploaded, and nothing is recorded', async () => {
-    const detached = new AbortController();
-    const deps = processorDeps();
-    const { storage, uploads } = makeStorage(redPng);
-    const { mediaStore, appendCalls } = makeMediaStore(mediaDoc());
-    deps.storage = storage;
-    deps.media = mediaStore;
-    // The deadline passes while the variant's step runs.
-    deps.pipelines = new PipelineRegistry({
-      default: {
-        variantSteps: [
-          (r) => {
-            detached.abort();
-            return r;
-          },
-        ],
-      },
-    });
-    await assert.rejects(
-      new Processor(deps).processTask(task({ previews: [variant()] }), {
-        detached: detached.signal,
-      }),
-      { code: 'RESIZE_WORKER_INCOMPLETE' },
-    );
-    assert.equal(uploads.length, 0);
-    assert.equal(appendCalls.length, 0);
+    // Without stored dimensions the gated write of the measured ones fails the task; with them
+    // nothing is left to write, and the coverage check fails it.
+    for (const [media, why] of [
+      [mediaDoc(), /detached at the stop deadline; 0 uploaded preview/],
+      [
+        mediaDoc({ original: { width: 64, height: 48 } }),
+        /is incomplete; missing/,
+      ],
+    ] as const) {
+      const detached = new AbortController();
+      const deps = processorDeps();
+      const { logger, logs } = recordingLogger();
+      deps.logger = logger;
+      const { storage, uploads } = makeStorage(redPng);
+      const { mediaStore, appendCalls } = makeMediaStore(media);
+      deps.storage = storage;
+      deps.media = mediaStore;
+      // The deadline passes while the variant's step runs.
+      deps.pipelines = new PipelineRegistry({
+        default: {
+          variantSteps: [
+            (r) => {
+              detached.abort();
+              return r;
+            },
+          ],
+        },
+      });
+      await assert.rejects(
+        new Processor(deps).processTask(task({ previews: [variant()] }), {
+          detached: detached.signal,
+        }),
+        { code: 'RESIZE_WORKER_INCOMPLETE', message: why },
+      );
+      assert.equal(uploads.length, 0);
+      assert.equal(appendCalls.length, 0);
+      // The skipped variant has no line of its own.
+      assert.deepEqual(logs.warn, [], String(why));
+    }
   });
 
   test('an upload that ends after the deadline is not recorded, and its ref is logged', async () => {

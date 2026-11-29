@@ -464,7 +464,13 @@ test('record() with detached already aborted writes nothing', async () => {
   assert.deepEqual(result.stored, []);
   const error = result.failure?.error as { code?: string };
   assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
-  assert.equal(logs.warn.length, 1);
+  // The appends and the replacements: no upload goes unnamed.
+  assert.deepEqual(
+    logs.warn.map((a) => a[0]),
+    [
+      'resize worker: the task of media m1 was detached at the stop deadline; 2 uploaded preview(s) are not recorded: storage refs {"key":"added.jpg"}, {"key":"new.jpg"}',
+    ],
+  );
 });
 
 test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {

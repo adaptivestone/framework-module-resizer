@@ -338,11 +338,13 @@ export interface RecordResult {
   refused: string[];
   // The stored rows the replacement removed.
   removed: Preview[];
-  // Set when the persist failed: the caller rethrows `error`. A write the store rejected is
-  // already logged here; an append result that is not an array (RESIZE_MEDIA_APPEND_RESULT_INVALID)
-  // and a store without replacePreviews are not, and reach the caller through `error` alone.
-  // `stored` then holds only what the store kept before the failure: the append before a failed
-  // replace, or the rows a failed append stored part-way (by the reloaded media).
+  // Set when the persist failed: the caller rethrows `error`. A write the store rejected, and a
+  // write not started once `detached` aborted with rows to write, are already logged here; an
+  // append result that is not an array (RESIZE_MEDIA_APPEND_RESULT_INVALID), a store without
+  // replacePreviews and a detached write of the dimensions alone are not, and reach the caller
+  // through `error` alone. `stored` then holds only what the store kept before the failure: the
+  // append before a failed or detached replace, or the rows a failed append stored part-way (by
+  // the reloaded media).
   failure?: { error: unknown };
 }
 
@@ -397,7 +399,10 @@ export class PreviewRecorder {
       if (appends.length > 0 || backfillDims) {
         if (detached?.aborted) {
           result.failure = {
-            error: this.#detached(mediaId, [...appends, ...replacements]),
+            error: this.#detachedFailure(mediaId, [
+              ...appends,
+              ...replacements,
+            ]),
           };
           return settle();
         }
@@ -416,7 +421,9 @@ export class PreviewRecorder {
       }
       if (replacements.length > 0) {
         if (detached?.aborted) {
-          result.failure = { error: this.#detached(mediaId, replacements) };
+          result.failure = {
+            error: this.#detachedFailure(mediaId, replacements),
+          };
           return settle();
         }
         const replaced = await this.#replace(
@@ -463,22 +470,21 @@ export class PreviewRecorder {
   }
 
   /**
-   * The uploads not written because the task was detached at the stop deadline: one warning when
-   * there are any, and the error the caller rethrows.
+   * The error the caller rethrows for the uploads not written because the task was detached at the
+   * stop deadline, logged with their refs when there are any.
    */
-  #detached(mediaId: string, rows: Preview[]): ResizeGenerateError {
+  #detachedFailure(mediaId: string, rows: Preview[]): ResizeGenerateError {
     const n = rows.length;
+    const message = `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded`;
     if (n > 0) {
-      this.#deps.logger.warn(
-        `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded: storage refs ${describeRefs(rows)}`,
-      );
+      this.#deps.logger.warn(`${message}: storage refs ${describeRefs(rows)}`);
     }
     return new ResizeGenerateError({
       mediaId,
       failed: n,
       requested: n,
       code: 'RESIZE_WORKER_INCOMPLETE',
-      message: `resize worker: the task of media ${mediaId} was detached at the stop deadline; ${n} uploaded preview(s) are not recorded`,
+      message,
     });
   }
 

@@ -341,6 +341,27 @@ test('the kept-refs line names each kept file once, and no file that was deleted
   ]);
 });
 
+test('a delete that failed before the deadline is not in the kept-refs line', async () => {
+  const w = world();
+  const detached = new AbortController();
+  w.storage.delete = async () => {
+    detached.abort();
+    throw new Error('denied');
+  };
+  const failed = await deleteUnreferenced({
+    ...w.args,
+    detached: detached.signal,
+  });
+  assert.deepEqual(failed, [{ key: 'a' }]);
+  assert.deepEqual(
+    w.logs.warn.map(([line]) => line),
+    [
+      'resize worker: could not delete the preview file {"key":"a"} of media m1; it stays in storage',
+      'resize worker: the task of media m1 was detached at the stop deadline; 1 file(s) are not deleted: storage refs {"key":"b"}',
+    ],
+  );
+});
+
 test('off, or a storage without delete: nothing is deleted or logged', async () => {
   const off = world();
   assert.deepEqual(

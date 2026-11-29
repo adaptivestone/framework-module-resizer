@@ -1709,10 +1709,12 @@ export class Processor {
         detached,
       });
       if (recorded.failure) {
-        // The persist failed. A write the store rejected is logged by the recorder; a malformed
-        // append result and a store without replacePreviews are not, and travel in `error`. What
-        // the store kept before the failure (the append before a failed replace, or the part of a
-        // failed append the reloaded media holds) is stored; nothing else this call rendered is.
+        // The persist failed. A write the store rejected, and rows not written once the task was
+        // detached, are logged by the recorder; a malformed append result, a store without
+        // replacePreviews and a detached write of the dimensions alone are not, and travel in
+        // `error`. What the store kept before the failure (the append before a failed or detached
+        // replace, or the part of a failed append the reloaded media holds) is stored; nothing
+        // else this call rendered is.
         const { error } = recorded.failure;
         const stored = new Set(recorded.stored);
         for (const { plan, row } of rendered) {
