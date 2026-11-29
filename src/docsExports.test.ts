@@ -842,7 +842,7 @@ test('RELEASE.md records how 0.4.0 shipped, and what stays open for the next rel
   };
   // Read top to bottom, §3 Publish comes before §6: it must send the owner there first.
   assert.ok(
-    section('## 3. Publish').includes('](#6-the-owners-checks-for-040)'),
+    section('## 3. Publish').includes('](#6-the-owners-checks-for-050)'),
     '§3 points at §6',
   );
   assert.doesNotMatch(

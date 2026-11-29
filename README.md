@@ -955,7 +955,11 @@ header either way.
 
 `delete(ref)` checks the ref as a read does and sends one `DeleteObject`; a missing key is success.
 The role needs `s3:DeleteObject` on `bucketPublic` for [Deleting files](#deleting-files), and on
-`bucketPrivate` too for `deleteMedia({ originals: 'delete' })`.
+`bucketPrivate` too for `deleteMedia({ originals: 'delete' })`. The `DeleteObject` that
+`delete(ref)` sends names no version, so on a bucket with versioning on it only adds a delete
+marker: the old version stays, and is billed, until a lifecycle rule expires noncurrent versions,
+so give a versioned `bucketPublic` such a rule, and a versioned `bucketPrivate` too for
+`deleteMedia({ originals: 'delete' })`.
 
 **`mongoParts(connection, { mediaModel, timing?, logger? })`** returns `{ media, locks, tasks }`
 to spread into a Resizer: a `MongoMediaStore` over your media model, and a `MongoLockStore` and a
@@ -2484,7 +2488,8 @@ for (const ref of refs) await getResizer().storage.delete?.(ref);
   Resizer's previews of every pipeline (call it on each Resizer that made previews of the media),
   each distinct ref once, and the original only with `originals: 'delete'`. With the default
   `'retain'`, a preview row that names the original's ref is kept too. It ignores `cleanup`. It
-  resolves with `{ deleted, failed }`: a failed delete is returned with its error, never thrown.
+  resolves with `{ deleted, failed }`: a failed delete is returned with its error, never thrown,
+  and a ref already gone counts as deleted, so a second call lists the same refs in `deleted` again.
   With `cleanup` on, a task still running for the media finds it gone and deletes its own uploads;
   with `cleanup: false` they stay for a sweep (see [Deleting files](#deleting-files)). With a copy
   loaded before, the files of the rows a task stored after it was loaded stay for a sweep too, since

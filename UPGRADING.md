@@ -13,11 +13,13 @@ workers together.
 
 **Grant `s3:DeleteObject`** on `bucketPublic` to every role that runs the API (`generate()`,
 `deleteMedia()`), a worker or the push delivery function, and on `bucketPrivate` too if you call
-`deleteMedia({ originals: 'delete' })`. Cleanup is on by default, and without the grant each delete
-fails. A cleanup delete (the worker's or `generate()`'s) is logged as a `warn` ("could not delete
-the preview file …; it stays in storage"), the file stays, and `generate()` returns its ref in
-`undeleted`; `deleteMedia()` logs nothing and returns it in `failed`, so check that list. Nothing
-else fails. See `S3Storage` under [Drivers](./README.md#drivers).
+`deleteMedia({ originals: 'delete' })`; on a bucket with versioning on, a delete only adds a delete
+marker, and the old version stays, billed, until a lifecycle rule expires noncurrent versions.
+Cleanup is on by default, and without the grant each delete fails. A cleanup delete (the worker's
+or `generate()`'s) is logged as a `warn` ("could not delete the preview file …; it stays in
+storage"), the file stays, and `generate()` returns its ref in `undeleted`; `deleteMedia()` logs
+nothing and returns it in `failed`, so check that list. Nothing else fails. See `S3Storage` under
+[Drivers](./README.md#drivers).
 
 **A host that copies `previews` between documents**, or adopts a preview as another media's
 original, sets `cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
