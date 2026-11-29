@@ -2526,7 +2526,7 @@ store cannot answer in, so its line is expected then.
 - `runWorker()` returns by the deadline + 5 s (observers) + 5 s (flush). Process exit is the host's:
   detached work can keep Node running, and the framework command only awaits `runWorker()`.
 - A step that honours `meta.signal`, which aborts at the stop, lets its task end in time and be
-  given back instead of detached. A step that rejects on it fails its variant, which logs the `warn`
+  given back instead of detached. A `variantStep` that rejects on it fails its variant, which logs the `warn`
   `resize worker: variant … failed for media …` and a failed-variant metric; the task is still given
   back. The signal does not abort at `taskTimeoutMs`. It lives as long as the worker: remove a
   listener a step adds to it when the step ends.
