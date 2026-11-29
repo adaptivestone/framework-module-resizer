@@ -764,6 +764,7 @@ test('serveStale: false serves the new row once its task has stored it', async (
   const pipeline: Pipeline = { serveStale: false };
   const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
   const doc = await w.seed(r);
+  const oldUrl = `/m/${keyOf(rowsOf(doc)[0])}`;
   pipeline.version = 'v2';
 
   const first = await w.read(r, doc);
@@ -775,6 +776,7 @@ test('serveStale: false serves the new row once its task has stored it', async (
   assert.equal(served.decision.ready.length, 1);
   assert.equal(served.decision.ready[0].stale, undefined);
   assert.equal(served.decision.ready[0].url, `/m/${keyOf(rowsOf(doc)[0])}`);
+  assert.notEqual(served.decision.ready[0].url, oldUrl); // the new row, not the seeded one
   assert.equal('stale' in served.decision, false);
 });
 

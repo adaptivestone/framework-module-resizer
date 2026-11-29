@@ -58,9 +58,9 @@ export interface Pipeline {
   version?: string;
   /**
    * `false`: a stale stored preview of this pipeline is never served. Its cell is missing until the
-   * replacement is stored: queued through `beforeEnqueue` and listed in `decision.missing`. Any
-   * reason makes a row stale (another original, other image settings, another `version`). Default
-   * `true`; only `false` hides.
+   * read finds a fresh row for it: queued through `beforeEnqueue` and listed in `decision.missing`.
+   * A row stale for any reason is hidden (another original, other image settings, another
+   * `version`, or a row the read cannot prove fresh). Default `true`; only `false` hides.
    */
   serveStale?: boolean;
 }

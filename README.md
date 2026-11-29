@@ -1740,9 +1740,9 @@ queue that cannot be used, `enqueueMissing: false`) or that each old row was ser
 whose `publicUrl` throws is not served but is still queued: the replacement gets a new ref. A
 pipeline that is not registered serves every stored row as fresh, since nothing can replace it. A
 pipeline with `serveStale: false` serves no stale row: each such cell is missing (queued through
-`beforeEnqueue`, in `decision.missing`) until its replacement is stored. `prewarm()` reports only
-fresh rows as `ready`, whatever `serveStale` says; stale ones are required and queued like missing
-ones.
+`beforeEnqueue`, in `decision.missing`) until the read finds a fresh row for it. `prewarm()` reports
+only fresh rows as `ready`, whatever `serveStale` says; stale ones are required and queued like
+missing ones.
 
 **The worker and `generate()`** render the stale variants again and count only fresh rows as done.
 The worker judges freshness by its own settings: a queued variant that is fresh for it is skipped
@@ -1965,17 +1965,22 @@ export const resizer = new FrameworkResizer({
 ```
 
 - A hidden cell is an ordinary missing cell: `resolve()` queues it through `beforeEnqueue` and lists
-  it in `decision.missing`, while the task waits, is retried or is dead, until the replacement is
-  stored.
+  it in `decision.missing`, while the task waits, is retried or is dead, until the read finds a fresh
+  row for it.
 - Every reason to be stale counts, not only the version: an encode change or a new original, too,
-  shows placeholders on that pipeline until each preview renders again.
+  shows placeholders on that pipeline until each preview renders again. A row the read cannot prove
+  fresh is hidden too: on a media without stored dimensions until its first task records them; on
+  every read that passes the original without its stored width and height (see **`resolve()` must
+  receive `original` as stored** under [Freshness](#freshness)); and on a media with previews but no
+  original, for which nothing is queued.
 - Hiding is not removal. The old file stays in storage until its replacement is stored (queued by a
   read or `prewarm()`, or rendered by `generate()`), and a URL handed out earlier keeps working until
   then. Cleanup then deletes the old file (see [Deleting files](#deleting-files)), never with
   `cleanup: false` or a storage without `delete`. CDN and browser caches can still serve a URL handed
   out earlier; a shorter S3 `cacheControl` narrows that (see `S3Storage` under [Drivers](#drivers)).
   To replace every media now, run `generate()` or `prewarm()` for each. For content that must
-  disappear at once, rename the pipeline and delete the old files (steps 4 and 5).
+  disappear at once, call `invalidate()` for each media and delete the refs it returns, then purge
+  the CDN, as steps 4 and 5 do.
 - A process where the pipeline is not registered serves its rows as fresh: register it in every
   process.
 - An eager-only host queues nothing on read: it calls `generate()` for each media, and until then
@@ -2306,10 +2311,10 @@ await ResizeTask.updateOne(
   ```
 
   With only `previews` dropped, the line ends in "its previews are not seen and may be made again";
-  with previews and no original, in "its previews are served as stale and no task is queued". A
-  media loaded with an empty `previews` and no original logs nothing: it is a new row. One with
-  neither field gets the warning above, which is one harmless line for a lean row the module never
-  wrote.
+  with previews and no original, in "its previews are served as stale (not at all with
+  `serveStale: false`) and no task is queued". A media loaded with an empty `previews` and no
+  original logs nothing: it is a new row. One with neither field gets the warning above, which is
+  one harmless line for a lean row the module never wrote.
 
   On `MongoTaskQueue`, the first added task checks the gate index, once per model. A missing index
   is one `error` line (`resize: the ResizeTask collection '<name>' has no gate index: …`, or one that
@@ -2819,7 +2824,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `npx --no -- resize-scaffold --check` reports drift in `src/config/resize.ts` or a `resize.<NODE_ENV>.ts` override ("uses the old config shape") right after the upgrade | intended, for every config scaffolded before 0.3.0: a top-level `queue: { … }` object (a `queue` entry inside `queues` is fine), or `defaultFrameworkResizeConfig` imported from `…/config/resize.js` (only full-line `//` comments are skipped) — rewrite it to the new shape (see [Config reference](#config-reference)), or move it aside, re-run `npx --no -- resize-scaffold` and copy your settings back. The config file is never diffed, and a second Resizer's `configName` file is not checked: review it yourself |
 | previews without `origin` / `encodeSig` (written by 0.2.x or earlier), or rows that `invalidate` leaves behind | old rows: rows without `origin` and `encodeSig` are stale — served until replaced and regenerated on their next read. Rows without an `identity` (written before 0.3.0) are never removed by `invalidate` or `replacePreviews`, so their replacement is stored beside them and neither the cleanup nor a sweep finds their files — delete those rows and files yourself. Any other replaced row's file is deleted, unless `cleanup: false` or a storage without `delete` keeps it (then clean up as [Deleting files](#deleting-files) says) |
 | previews are re-rendered after a config change or an upgrade | freshness working as designed: a stored preview made with other image settings, another pipeline `version`, another original, or without `origin` and `encodeSig` (written by 0.2.x or earlier) is stale, served until replaced, and regenerated on its next read, `prewarm()` or `generate()`. It costs a render and an upload per preview. With `cleanup` on (the default) the module deletes the old files, except those of rows without an `identity` (the row above); an `onPreviewReplaced` observer, the "resize: replaced … outdated preview(s) … storage refs" log line and a sweep are for `cleanup: false` or a storage without `delete`, as [Deleting files](#deleting-files) says. The wave shares the queue with new uploads' previews: plan worker capacity |
-| the warning `resize resolve: media … was loaded without its stored …` (once per Resizer) | the query's projection dropped `original` or `previews`, so nothing is served or queued, or previews are served as stale, or previews are made again (the line says which) — add `...resizeMediaPaths` to the query. A lean row the module never wrote has neither field: one harmless line |
+| the warning `resize resolve: media … was loaded without its stored …` (once per Resizer) | the query's projection dropped `original` or `previews`, so nothing is served or queued, or previews are served as stale (not at all with `serveStale: false`), or previews are made again (the line says which) — add `...resizeMediaPaths` to the query. A lean row the module never wrote has neither field: one harmless line |
 | reads count `no-original` though `uploadOriginal()` succeeded, and no preview is ever queued | the media schema has no `original` path, so `save()` dropped the `Original` the upload returned, and `verify()` passes: nothing fails at boot. A read serves nothing and queues nothing, the `resize.read` metric counts it as `no-original` ([Metrics](#metrics)), a lean row also logs the `loaded without its stored original` warning once, and `generate()` throws `RESIZE_NO_ORIGINAL` — spread `resizeMediaSchemaFragment` into the media schema (the [Quick start](#quick-start-framework-eager)), then upload the original again: the first upload's object is stored with no row holding its ref |
 | one task per read that renders nothing, and the warning "found every requested preview … already fresh" | the API and the worker run different image settings or pipeline versions (deploy them together), or `resolve()` got the media without its stored original (a projection that drops `original.width` / `height`, or a reshaped `storageRef`) — pass `original` as stored |
 | previews re-rendered over and over during a deploy | two worker versions with different settings run side by side (a rolling deploy, a canary), and each re-makes the other's rows: every read after a task ends queues them again, and each replaced preview costs one render and one upload, and one orphaned file with `cleanup: false` or a storage without `delete`, or when the fresh read or the delete fails — deploy every worker at once, or change settings only after the old workers have stopped |

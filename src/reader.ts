@@ -3,7 +3,7 @@
 // (resolveSizes / beforeEnqueue / formatPublicUrls) and never throwing into the caller's read. A
 // stale stored preview (made from another original or with other settings) is still served,
 // marked stale, and its replacement is queued with the missing ones; a pipeline with
-// `serveStale: false` serves none, and each such cell is missing until its replacement is stored.
+// `serveStale: false` serves none, and each such cell is missing until the read finds a fresh row.
 // `prewarm` is the request half of pre-warming at upload: it expands the catalog through the same
 // waterfalls and hands what is missing or stale to the Dispatcher, which confirms what was
 // queued. The original itself is never served: an original smaller than the box still gets a
@@ -674,7 +674,7 @@ function notLoadedEffect(media: MediaLike, paths: string[]): string {
     // A getter that throws: the warning must not stop the read, and no preview was seen.
   }
   return holdsPreviews
-    ? 'its previews are served as stale and no task is queued'
+    ? 'its previews are served as stale (not at all with `serveStale: false`) and no task is queued'
     : 'nothing is served or queued for it';
 }
 

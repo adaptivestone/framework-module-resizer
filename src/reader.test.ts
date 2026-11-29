@@ -8,6 +8,7 @@ import mongoose, { Schema } from 'mongoose';
 import { Catalog } from './catalog.ts';
 import { defaultCoordination } from './config/resize.ts';
 import type { LockStore } from './contracts/locks.ts';
+import type { Pipeline } from './contracts/pipeline.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { NewTask, TaskAddResult } from './contracts/taskQueue.ts';
 import { Dispatcher } from './dispatcher.ts';
@@ -2628,6 +2629,72 @@ describe('freshness on the read path', () => {
     assert.deepEqual(decision.missing, []);
     assert.equal(tasks.rows.length, 1);
   });
+
+  test('serveStale is read from the live pipeline object on each read', async () => {
+    const live: Pipeline = {};
+    const { reader } = freshReader({
+      pipelines: new PipelineRegistry({ default: live }),
+    });
+    const media = stampFresh(seeded(), { config: otherConfig });
+    const served = await reader.resolve({ media, sizes });
+    assert.equal(served.decision.ready[0].stale, true);
+
+    live.serveStale = false;
+    const hidden = await reader.resolve({ media, sizes });
+    assert.deepEqual(hidden.decision.ready, []);
+    assert.deepEqual(hidden.decision.missing, [variant]);
+  });
+
+  test('serveStale: false in one grid: the fresh cell is served; the stale and the never-made cells are missing, in cell order, and queued as one task', async () => {
+    const { reader, tasks, named } = freshReader({ pipelines: hiding });
+    const media = stampFresh(seeded(), { config });
+    // A 30x30 row of the same media, signed with other settings: stale.
+    const [staleRow] =
+      stampFresh(
+        {
+          id: 'm1',
+          original: media.original,
+          previews: [
+            {
+              storageRef: { key: 'p3' },
+              resizer: 'default',
+              pipeline: 'default',
+              sizeKey: '30x30',
+              format: 'webp',
+              contentType: 'image/webp',
+            },
+          ],
+        },
+        { config: otherConfig },
+      ).previews ?? [];
+    media.previews?.push(staleRow);
+    const stale30 = {
+      sizeKey: '30x30',
+      requestedWidth: 30,
+      requestedHeight: 30,
+      format: 'webp',
+    };
+    const { decision } = await reader.resolve({
+      media,
+      sizes: [
+        { width: 30, height: 30 },
+        { width: 10, height: 10 },
+        { width: 20, height: 20 },
+      ],
+    });
+    assert.deepEqual(
+      decision.ready.map((entry) => [entry.url, entry.stale]),
+      [['https://cdn/p1', undefined]],
+    );
+    assert.deepEqual(decision.missing, [stale30, added]);
+    assert.equal(Object.hasOwn(decision, 'stale'), false);
+    // One task holds both; its payload is canonical (sorted), not in cell order.
+    assert.deepEqual(tasks.added[0].previews, [added, stale30]);
+    const [read] = named('resize.read');
+    assert.equal(read.context.ready, 1);
+    assert.equal(read.context.missing, 2);
+    assert.equal(read.context.stale, 0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2729,7 +2796,7 @@ describe('resolve — media loaded without the module fields', () => {
     assert.equal(withRows.warns.length, 1);
     assert.match(
       withRows.warns[0],
-      /stored original \(.*so its previews are served as stale and no task is queued/,
+      /stored original \(.*so its previews are served as stale \(not at all with `serveStale: false`\) and no task is queued/,
     );
     const without = logged('other');
     await without.read(hydrated({ original: 0 }));
@@ -2751,7 +2818,7 @@ describe('resolve — media loaded without the module fields', () => {
     assert.equal(warns.length, 1);
     assert.match(
       warns[0],
-      /stored original \(.*so its previews are served as stale and no task is queued/,
+      /stored original \(.*so its previews are served as stale \(not at all with `serveStale: false`\) and no task is queued/,
     );
   });
 
