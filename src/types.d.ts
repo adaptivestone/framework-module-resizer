@@ -377,8 +377,9 @@ export interface FrameworkWorkerConfig {
   enabled: boolean; // default false — permits `npm run cli ResizeWorker` to run
   sharpConcurrency: number; // default 1 — sharp.concurrency()
   sharpCache: boolean; // default false — sharp.cache()
-  // No default; 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a task still
-  // running is detached and no queue or lock call is waited for. See README "Stopping a worker".
+  // No default (no deadline); 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a
+  // task still running is detached and no queue or lock call is waited for, so 0 detaches a running
+  // task at once. See README "Stopping a worker".
   stopGraceMs?: number;
 }
 

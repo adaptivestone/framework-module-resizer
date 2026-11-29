@@ -352,8 +352,8 @@ Observers (worker side, and for the first two `generate()` too): `onPreviewGener
 `onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. Do not wait in an
 observer. With `cleanup` on (the default) the module deletes a replaced row's file itself, once a
 fresh read shows no row names it, before `onPreviewReplaced` fires (a task detached at the stop
-deadline keeps it, logged: see [Stopping a worker](./README.md#stopping-a-worker)); delete from that
-observer or a sweep only with `cleanup: false` or a storage without `delete`, as
+deadline keeps it: see [Stopping a worker](./README.md#stopping-a-worker)); delete from that observer
+or a sweep only with `cleanup: false` or a storage without `delete`, as
 [Deleting files](./README.md#deleting-files) says.
 
 Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant

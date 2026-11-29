@@ -803,11 +803,11 @@ may then be rendered on both; the media store keeps one row per preview identity
   task ends is awaited first), the worker makes no call for it at all (no completion, no gate
   call). Every lock store call waits at most `min(leaseMs, 30000)` ms, and a task's end waits that
   long at most for its renewals and all its gate calls, so a hanging lock store never holds the
-  worker; a call that does not answer in time is logged as failed, with the wait it was given. The
-  task's final gate action (the release, or the retry, cooldown or give-back hold) comes after the
-  calls made while it ran; one of those that answers after the final action (a slow store) is
-  followed by the final action again, so a late extend cannot cut a cooldown short, nor a late
-  re-take re-create a released lock. This gate is best
+  worker; a call that does not answer in time is logged, naming the gate bound or
+  [the stop deadline](#stopping-a-worker). The task's final gate action (the release, or the retry,
+  cooldown or give-back hold) comes after the calls made while it ran; one of those that answers
+  after the final action (a slow store) is followed by the final action again, so a late extend
+  cannot cut a cooldown short, nor a late re-take re-create a released lock. This gate is best
   effort across a lost lease, an ambiguous enqueue (one lease) and a lock store failure: at worst a
   second task renders the same variants, and the media store keeps one row per preview identity.
 
@@ -2471,10 +2471,10 @@ Then:
 
 1. Each consume loop stops claiming. A task claimed just as the stop came goes back to the queue
    without running.
-2. The task in progress starts no new variant. A task whose variants were all done completes as
-   usual. Otherwise the variants already in progress finish, their rows are stored, and the task
-   goes back to the queue for the next worker to make the rest, unless `stopGraceMs` cuts the stop
-   short (see below).
+2. The task in progress starts no new variant. The variants already in progress finish, and their
+   rows are stored. The task then goes back to the queue, and the next worker makes the rest. A task
+   whose variants were all done completes as usual. All of this holds unless `stopGraceMs` cuts the
+   stop short (see below).
 3. The worker waits for the task up to its `taskTimeoutMs`, counted from the task's start. A timeout
    that comes after the stop gives the task back all the same (its variants in progress run on). One
    that came before the stop still fails the task with `RESIZE_TASK_TIMEOUT`, and that counts as an
@@ -2500,24 +2500,36 @@ not count as an attempt on Mongo. On SQS it does, because SQS counts every recei
 back): the task is then recovered as after a SIGKILL, once its lease runs out.
 
 With `stopGraceMs` (`worker.stopGraceMs` in `src/config/resize.ts`, or `runWorker({ stopGraceMs })`:
-an integer of ms, 0 to 2147483647), one deadline, the stop + `stopGraceMs`, bounds every wait after
-the stop: the claim, the lease renewals and gate calls, and complete, fail and give-back. A queue
-call unanswered by then is left to its lease. It is not cancelled, so a complete, fail or give-back
-may still land later, with no task event, observer call or `resize.task` outcome.
+an integer of ms, 0 to 2147483647, where `0` detaches a running task at once; unset, there is no
+deadline), one deadline, the stop + `stopGraceMs`, bounds every wait after the stop: the claim, the
+lease renewals and gate calls, and complete, fail and give-back. A queue call unanswered by then is
+left to its lease. It is not cancelled, so a complete, fail or give-back may still land later, with
+no task event, observer call or `resize.task` outcome. Each queue or gate call the deadline stops
+waiting for logs one `warn`,
+`resize worker: … had not answered at the stop deadline (stopGraceMs … ms) — …`, which ends in
+`left to its lease` for the claim, complete, fail and give-back, in
+`the task ends without its answer` for a lease renewal, and in `the call goes on without the worker`
+for a gate call. A gate call made after the deadline gets one timer turn, which a networked lock
+store cannot answer in, so its line is expected then.
 - A task whose work ends before the deadline ends as above: completed, or given back.
 - A task still running at the deadline is detached, with the `warn` `resize worker: task … was still
   running at the stop deadline (stopGraceMs … ms) — detached: …`. It starts no new upload, media
   write or delete, and the worker makes no further call for it: its claim waits out its lease (up to
   `leaseMs`), and the delivery counts as an attempt. Files it uploaded but did not record stay in
-  storage, as after a SIGKILL, named in the `warn` `resize worker: the task of media … was detached
-  at the stop deadline; … uploaded preview(s) are not recorded: storage refs …`. With `cleanup` on,
-  files it had not deleted by then, such as those of the rows it replaced, stay too, named in the
-  `warn` `… file(s) are not deleted: storage refs …`, and `onPreviewReplaced` still gets those rows.
+  storage, as after a SIGKILL, and with `cleanup` on so do files it had not deleted by then, such as
+  those of the rows it replaced. The detached work names them itself when it reaches its record or
+  its cleanup, in the `warn` `resize worker: the task of media … was detached at the stop deadline;
+  … uploaded preview(s) are not recorded: storage refs …` or `… file(s) are not deleted: storage
+  refs …`, and `onPreviewReplaced` still gets the replaced rows, but only while the process runs:
+  a stalled step holds all of this back, and a CLI that exits as soon as `runWorker()` returns may
+  log neither line. A sweep finds such files (see [Deleting files](#deleting-files)).
 - `runWorker()` returns by the deadline + 5 s (observers) + 5 s (flush). Process exit is the host's:
   detached work can keep Node running, and the framework command only awaits `runWorker()`.
 - A step that honours `meta.signal`, which aborts at the stop, lets its task end in time and be
-  given back instead of detached. The signal does not abort at `taskTimeoutMs`. It lives as long as
-  the worker: remove a listener a step adds to it when the step ends.
+  given back instead of detached. A step that rejects on it fails its variant, which logs the `warn`
+  `resize worker: variant … failed for media …` and a failed-variant metric; the task is still given
+  back. The signal does not abort at `taskTimeoutMs`. It lives as long as the worker: remove a
+  listener a step adds to it when the step ends.
 - Cost: a short grace costs one attempt per detached task per deploy, which at a low `maxAttempts`
   can dead-letter it. SQS counts every receive, a give-back too.
 
@@ -2808,7 +2820,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | Sharp's `timeout: …% complete` as the cause of a `variant … failed` warning | a `rasterToSharp` chain in a `variantStep` ran past `limits.processingTimeoutSeconds`, and only that variant failed. A slow resize or encode gets the same text, so the warning does not say which. On a worker the task then retries and, after `maxAttempts`, is dead-lettered into the cooldown (`coordination.cooldownMs`) — for a step: make it cheaper, or give the chain its own `.timeout({ seconds })` (`0` turns it off); for a resize or encode: raise the limit |
 | `resize worker: task … is dead (…)` at `error` | the task was dead-lettered; the line holds the code, the reason (`last attempt`, `not retryable`, `delivered more often than maxAttempts`) and the cause — fix the cause first, then the next read after `coordination.cooldownMs` queues the media again. The line is one line; the error goes to your logger as the second argument, and what it prints is your logger's. A logger that formats its first argument itself (pino, or a wrapper around `console.error`) can still treat a `%` in a cause as a placeholder, and Winston, the framework's logger included, leaves the error out of an entry whose line holds a sequence such as `%c3` or `%s` |
 | the warning `resize worker: the … observers of task … did not settle within … ms` | a task observer (`afterTaskComplete`, `onTaskFailed` or `onTaskDeadLettered`) was still running after `taskTimeoutMs`, or, once the worker was stopping, 5 s after the later of the stop and the task's end (the line says which). The task's state stands, the worker goes on, and the tap keeps running beside the next task — fix the tap |
-| the warning `resize worker: task … was still running at the stop deadline …` | the task's work outlasted `stopGraceMs` after a stop: the task was detached, so the delivery counts as an attempt and its claim waits out its lease. The `warn` lines `… uploaded preview(s) are not recorded: storage refs …` and `… file(s) are not deleted: storage refs …` that may follow name the files it left in storage (see [Stopping a worker](#stopping-a-worker)) — raise `stopGraceMs`, honour `meta.signal` in slow steps, or lower the work per task |
+| the warning `resize worker: task … was still running at the stop deadline …` | the task's work outlasted `stopGraceMs` after a stop: the task was detached, so the delivery counts as an attempt and its claim waits out its lease. The `warn` lines `… uploaded preview(s) are not recorded: storage refs …` and `… file(s) are not deleted: storage refs …` that may follow, while the process still runs, name the files it left in storage (see [Stopping a worker](#stopping-a-worker)) — raise `stopGraceMs`, honour `meta.signal` in slow steps, or lower the work per task |
 | a preview URL fails while a read calls that preview ready, neither stale nor missing | its file was deleted, usually by a sweep without the age rule: a read never checks storage, so nothing renders it again — call `invalidate()` on that media, and the next read or `prewarm()` queues its previews again. Then fix the sweep: list objects first, read rows after, and delete only objects older than a day and more than twice `taskTimeoutMs` |
 | a variant stays missing for ~10 min after its task was dead-lettered | `coordination.cooldownMs` (default 600000): the dead task holds the gate of its media, pipeline and queue until the cooldown ends, so reads queue nothing and `prewarm()` reports `RESIZE_TASK_IN_FLIGHT` (SQS: `RESIZE_ENQUEUE_LOCK_CONTENDED`) — fix the cause in the logs first |
 | `TS2305` or `TS2724` on `FrameworkStorageConfig`, `FrameworkLocalStorageConfig` or `FrameworkS3StorageConfig` (TypeScript may suggest `FrameworkWorkerConfig`, which is another type) | these aliases are removed — import `StorageConfig`, `LocalStorageConfig` or `S3StorageConfig`, the same types under their core names, from the same entry |

@@ -713,7 +713,7 @@ test('two queues, each with a task whose step outlasts the grace: runWorker retu
     signal: stop.signal,
   });
   const tookMs = performance.now() - stopped;
-  assert.ok(tookMs < 100 + 900, `${tookMs} ms`);
+  assert.ok(tookMs < 100 + 400, `${tookMs} ms`); // below the steps' 600 ms
   await delay(700); // past the steps
   assert.deepEqual(uploads, []);
   assert.equal(stored.get('m1')?.length ?? 0, 0);

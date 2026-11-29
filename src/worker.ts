@@ -560,8 +560,9 @@ export interface RunWorkerOptions {
   // logged and dropped; and a Resizer registered at start that shares such a task queue must be
   // listed too (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
   resizers?: Resizer[];
-  // Default none; 0 to 2147483647 — bounds a stop: this many ms after `signal` aborts, a task still
-  // running is detached and no queue or lock call is waited for. See README "Stopping a worker".
+  // Default none (no deadline); 0 to 2147483647 — bounds a stop: this many ms after `signal` aborts,
+  // a task still running is detached and no queue or lock call is waited for, so 0 detaches a
+  // running task at once. See README "Stopping a worker".
   stopGraceMs?: number;
 }
 
