@@ -106,7 +106,8 @@ every new contract member is optional.
   [Stopping a worker](./README.md#stopping-a-worker).
 - `meta.signal` in `beforeSteps` and `variantSteps`, the worker's stop:
   [Stopping a worker](./README.md#stopping-a-worker).
-- `serveStale: false` on a pipeline never serves a stale preview:
+- `serveStale: false` on a pipeline never serves a stale preview, and any other value than a boolean
+  throws `RESIZE_CONFIG_INVALID` at construction:
   [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 - `uploadOriginal({ accept })` narrows the upload rules for one call, with the new codes
   `RESIZE_ORIGINAL_TOO_SMALL` and `RESIZE_UPLOAD_ACCEPT_INVALID`:
