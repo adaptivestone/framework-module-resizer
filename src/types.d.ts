@@ -355,7 +355,7 @@ export interface QueueTimingOptions {
   retryBackoffMs: { base: number; max: number }; // default { base: 5000, max: 300000 }
   maxAttempts: number; // default 5 — deliveries before dead-letter (every lease counts, incl. reclaims)
   idlePollMs: number; // default 1000, at most 2147483647 — sleep after an empty poll
-  taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed
+  taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed (given back when a worker stop came first)
 }
 
 // How a Resizer with a task queue coordinates its queued work, in ms
@@ -377,6 +377,9 @@ export interface FrameworkWorkerConfig {
   enabled: boolean; // default false — permits `npm run cli ResizeWorker` to run
   sharpConcurrency: number; // default 1 — sharp.concurrency()
   sharpCache: boolean; // default false — sharp.cache()
+  // No default; 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a task still
+  // running is detached and no queue or lock call is waited for. See README "Stopping a worker".
+  stopGraceMs?: number;
 }
 
 // Where a Resizer keeps files: the config's `storage` section (createResizer's config, or a

@@ -2497,6 +2497,82 @@ describe('worker metrics', () => {
     }
   });
 
+  test('runWorker refuses a stopGraceMs that is not a non-negative integer a timer can wait, before any claim', async () => {
+    const tasks = new MemoryTaskQueue({ timing: fast });
+    const resizer = resizerOn(tasks);
+    for (const stopGraceMs of [-1, 1.5, 2_147_483_648, '2000'] as never[]) {
+      await assert.rejects(
+        runWorker({
+          resizers: [resizer],
+          signal: AbortSignal.timeout(2000),
+          stopGraceMs,
+        }),
+        {
+          code: 'RESIZE_CONFIG_INVALID',
+          message: `resize worker: \`stopGraceMs\` must be a non-negative integer of at most 2147483647 (ms), got ${typeof stopGraceMs === 'string' ? `'${stopGraceMs}'` : stopGraceMs}`,
+        },
+      );
+    }
+    assert.equal(tasks.claims.length, 0);
+  });
+
+  // A real Consumer over a real Processor: the step is still running at the stop deadline.
+  test('SIGTERM on a real worker whose step stalls for 20 s, with stopGraceMs 2000: runWorker() returns within 12 s', {
+    timeout: 60_000,
+  }, async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--import',
+        fileURLToPath(new URL('./testHelpers/noAws.ts', import.meta.url)),
+        fileURLToPath(
+          new URL('./testHelpers/stalledStepWorker.ts', import.meta.url),
+        ),
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let out = '';
+    let err = '';
+    child.stderr.on('data', (chunk) => {
+      err += String(chunk);
+    });
+    // Resolves once stdout holds `line`; rejects with what the child printed after 20 s.
+    const printed = (line: string) =>
+      new Promise<void>((resolve, reject) => {
+        const failed = setTimeout(
+          () => reject(new Error(`no '${line}': ${out} ${err}`)),
+          20_000,
+        );
+        const onData = () => {
+          if (out.includes(line)) {
+            clearTimeout(failed);
+            child.stdout.off('data', onData);
+            resolve();
+          }
+        };
+        child.stdout.on('data', onData);
+        onData();
+      });
+    child.stdout.on('data', (chunk) => {
+      out += String(chunk);
+    });
+    try {
+      await printed('the step is stalled');
+      const stopped = performance.now();
+      child.kill('SIGTERM');
+      // Not the exit: the stalled step's timer keeps Node alive.
+      await printed('runWorker returned');
+      assert.ok(performance.now() - stopped < 12_000, out);
+      assert.match(
+        out,
+        /was still running at the stop deadline \(stopGraceMs 2000 ms\)/,
+      );
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
   test("the worker awaits each served sink's flush once when it stops", async () => {
     const tasks = new MemoryTaskQueue({ timing: fast });
     const rec = recordingMetrics();

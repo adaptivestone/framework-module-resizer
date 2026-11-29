@@ -1,7 +1,7 @@
 // The framework's worker entry (the `ResizeWorker` CLI command runs it). It adds what the core
 // worker leaves to the host: the `worker.enabled` switch and Sharp tuning from `worker` in
 // src/config/resize.ts (process-wide: whatever files the process's Resizers read), graceful
-// shutdown on SIGTERM/SIGINT, and the app logger.
+// shutdown on SIGTERM/SIGINT, bounded by `worker.stopGraceMs` when it is set, and the app logger.
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
 import { listResizers } from '../resizer.ts';
 import { runWorker } from '../worker.ts';
@@ -48,6 +48,9 @@ export async function runResizeWorker(
       signal: controller.signal,
       logger: app.logger,
       sharp: { concurrency: worker.sharpConcurrency, cache: worker.sharpCache },
+      ...(worker.stopGraceMs === undefined
+        ? {}
+        : { stopGraceMs: worker.stopGraceMs }),
     });
   } finally {
     process.removeListener('SIGTERM', abort);

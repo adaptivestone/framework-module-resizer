@@ -549,12 +549,16 @@ function slowStepWorker(
 ) {
   const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 5, ...timing } });
   const stored = new Map<string, Preview[]>();
+  const uploads: string[] = []; // the keys uploaded
   new Resizer({
     config: makeImageConfig({ formats: ['webp'], concurrency }),
     logger: silent,
     storage: {
       download: async () => plain(40, 20),
-      upload: async ({ key }) => ({ key }),
+      upload: async ({ key }) => {
+        uploads.push(key);
+        return { key };
+      },
       publicUrl: () => '',
     },
     media: fakeMedia({
@@ -581,7 +585,7 @@ function slowStepWorker(
         requestedHeight: height,
       })),
     });
-  return { tasks, stored, add };
+  return { tasks, stored, uploads, add };
 }
 
 const overlay = (r: Raster) =>
@@ -658,6 +662,73 @@ test('a worker stopped during a step saves the variant in progress and gives the
   // Its second step and its encode ran after the stop.
   assert.equal(stored.get('m1')?.length, 1);
   assert.equal(row.status, 'pending');
+});
+
+test('two queues, each with a task whose step outlasts the grace: runWorker returns once by the deadline, and neither task uploads, records or is given back', async () => {
+  const stop = new AbortController();
+  let starts = 0;
+  let stopped = 0;
+  const { tasks, stored, uploads, add } = slowStepWorker(
+    [
+      async (r) => {
+        starts++;
+        if (starts === 2) {
+          stopped = performance.now();
+          stop.abort();
+        }
+        await delay(600);
+        return r;
+      },
+    ],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    { maxAttempts: 3 },
+  );
+  await add();
+  await tasks.add({
+    resizer: 'default',
+    queue: 'bulk',
+    mediaId: 'm1',
+    pipeline: 'default',
+    previews: [
+      {
+        sizeKey: '20x10',
+        format: 'webp',
+        requestedWidth: 20,
+        requestedHeight: 10,
+      },
+    ],
+  });
+  const warns: string[] = [];
+  const rec = {
+    ...silent,
+    warns,
+    warn: (line: unknown) => {
+      warns.push(String(line));
+    },
+  };
+  await runWorker({
+    logger: rec,
+    queue: ['default', 'bulk'],
+    stopGraceMs: 100,
+    signal: stop.signal,
+  });
+  const tookMs = performance.now() - stopped;
+  assert.ok(tookMs < 100 + 900, `${tookMs} ms`);
+  await delay(700); // past the steps
+  assert.deepEqual(uploads, []);
+  assert.equal(stored.get('m1')?.length ?? 0, 0);
+  assert.deepEqual(
+    tasks.rows.map((r) => [r.status, r.attempts]),
+    [
+      ['processing', 1],
+      ['processing', 1],
+    ],
+  );
+  assert.equal(
+    rec.warns.filter((l) => /was still running at the stop deadline/.test(l))
+      .length,
+    2,
+  );
 });
 
 test('meta.signal aborts at the worker stop, not at taskTimeoutMs', async () => {

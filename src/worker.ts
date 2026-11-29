@@ -25,8 +25,9 @@ import type {
   TaskQueue,
 } from './contracts/taskQueue.ts';
 import type { TaskCoordination } from './coordination.ts';
-import { ResizeSetupError } from './errors.ts';
+import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
+import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import type { ProcessTaskResult } from './processor.ts';
 import {
   getResizer,
@@ -559,6 +560,9 @@ export interface RunWorkerOptions {
   // logged and dropped; and a Resizer registered at start that shares such a task queue must be
   // listed too (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
   resizers?: Resizer[];
+  // Default none; 0 to 2147483647 — bounds a stop: this many ms after `signal` aborts, a task still
+  // running is detached and no queue or lock call is waited for. See README "Stopping a worker".
+  stopGraceMs?: number;
 }
 
 /**
@@ -566,6 +570,20 @@ export interface RunWorkerOptions {
  * has a task queue, so the process consumes nothing (an `error` line says so).
  */
 export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
+  const { stopGraceMs } = opts;
+  if (
+    stopGraceMs !== undefined &&
+    !(
+      Number.isInteger(stopGraceMs) &&
+      stopGraceMs >= 0 &&
+      stopGraceMs <= MAX_TIMER_MS
+    )
+  ) {
+    throw new ResizeConfigError(
+      `resize worker: \`stopGraceMs\` must be a non-negative integer of at most ${MAX_TIMER_MS} (ms), got ${shownValue(stopGraceMs)}`,
+      { code: 'RESIZE_CONFIG_INVALID' },
+    );
+  }
   // `pushed` is no option of this function: a JavaScript caller cannot switch a worker to it.
   const serving = await prepareServing({ ...opts, pushed: false });
   if (!serving) {
@@ -599,9 +617,12 @@ export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
       lanes.flatMap(({ queue, carriers }) =>
         [...carriers].map(async ([carrier, timingSource]) => {
           try {
-            await new Consumer(
-              serving.depsOf(queue, carrier, timingSource),
-            ).run(queue, stop.signal);
+            // stopGraceMs only here, not in depsOf: push delivery shares those deps, and has no
+            // worker stop.
+            await new Consumer({
+              ...serving.depsOf(queue, carrier, timingSource),
+              stopGraceMs,
+            }).run(queue, stop.signal);
           } catch (err) {
             firstFailure ??= { error: err };
             stop.abort();
