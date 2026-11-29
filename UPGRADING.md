@@ -68,10 +68,12 @@ npm i @adaptivestone/framework-module-resize
   `await resizer.storage.delete?.(ref)`. `delete` is optional on `ResizeStorage`, so write the `?.`:
   a strict host fails to compile without it (TS2722). A storage without `delete` keeps the files,
   and the host deletes them with its own client.
-- **To delete a media,** delete the document, then call `deleteMedia({ media })` with the copy you
-  loaded before. While the document exists it throws `RESIZE_MEDIA_STILL_EXISTS` and deletes
-  nothing. It keeps the original unless you pass `originals: 'delete'`. See **Deleting a media**
-  under [Operations](./README.md#operations).
+- **To delete a media,** delete the document with `findOneAndDelete()`, then call
+  `deleteMedia({ media })` with the document it returns (skip the call when it returns `null`), or,
+  where you cannot (another store, a custom `MediaStore`), with the copy you loaded before. While the
+  document exists it throws `RESIZE_MEDIA_STILL_EXISTS` and deletes nothing. It keeps the original
+  unless you pass `originals: 'delete'`. See **Deleting a media** under
+  [Operations](./README.md#operations).
 - **A log filter or alert on the `info` line for replaced rows** must match the shorter line: it no
   longer says "; their files are not deleted", and reads
   `resize: replaced <n> outdated preview(s) of media <id>: storage refs <refs>`.

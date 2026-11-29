@@ -2474,19 +2474,23 @@ for (const ref of refs) await getResizer().storage.delete?.(ref);
 ```
 
 - **Deleting a media:** delete the document first, committed, then call
-  `resizer.deleteMedia({ media, originals? })` with the copy you loaded before. One `loadMedia` must
-  find the media gone: a document still there throws `ResizeMediaError` `RESIZE_MEDIA_STILL_EXISTS`,
-  a load that fails rejects, and either way nothing is deleted. A storage without `delete` throws
-  `RESIZE_STORAGE_DELETE_MISSING`, before any load. It then deletes the files the copy names: this
+  `resizer.deleteMedia({ media, originals? })` with the document as it was deleted, which names
+  every row stored up to the delete: Mongoose's `File.findOneAndDelete({ _id })` returns it, or
+  `null` when there was nothing to delete (then skip the call). A host that cannot (another store, a
+  custom `MediaStore`) passes the copy it loaded before. One `loadMedia` must find the media gone: a
+  document still there throws `ResizeMediaError` `RESIZE_MEDIA_STILL_EXISTS`, a load that fails
+  rejects, and either way nothing is deleted. A storage without `delete` throws
+  `RESIZE_STORAGE_DELETE_MISSING`, before any load. It then deletes the files the media names: this
   Resizer's previews of every pipeline (call it on each Resizer that made previews of the media),
   each distinct ref once, and the original only with `originals: 'delete'`. With the default
   `'retain'`, a preview row that names the original's ref is kept too. It ignores `cleanup`. It
   resolves with `{ deleted, failed }`: a failed delete is returned with its error, never thrown.
   With `cleanup` on, a task still running for the media finds it gone and deletes its own uploads;
-  with `cleanup: false` they stay for a sweep (see [Deleting files](#deleting-files)), as do the
-  files of the rows a task stored after your copy was loaded, which the copy does not name. The
-  copy must come from your own records, since its refs go straight to `storage.delete`. Use
-  `originals: 'delete'` only when no other media names that original (an adopted or a copied one).
+  with `cleanup: false` they stay for a sweep (see [Deleting files](#deleting-files)). With a copy
+  loaded before, the files of the rows a task stored after it was loaded stay for a sweep too, since
+  the copy does not name them. What you pass must come from your own records, since its refs go
+  straight to `storage.delete`. Use `originals: 'delete'` only when no other media names that
+  original (an adopted or a copied one).
 - **Your app's responsibilities:** deleting media documents and calling `deleteMedia()` (above),
   deleting the refs that `invalidate` returns, access checks, the response shape, moving legacy data
   onto the module (the module's part is [`adoptOriginal()`](#adoptoriginal)), and domain image

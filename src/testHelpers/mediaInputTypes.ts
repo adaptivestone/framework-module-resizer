@@ -32,6 +32,11 @@ export async function mediaInputPins(resizer: Resizer): Promise<void> {
     isCatalogCovered(media, sizes, ['webp']);
     hasOriginal(media);
   }
+  // The documented delete: the document findOneAndDelete() returns.
+  const deleted = await File.findOneAndDelete({ _id: 'x' });
+  if (deleted) {
+    await resizer.deleteMedia({ media: deleted });
+  }
   // @ts-expect-error a media is an object
   await resizer.resolve({ media: 'm1', sizes });
   await resizer.uploadOriginal({

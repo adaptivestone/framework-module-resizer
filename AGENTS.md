@@ -339,12 +339,15 @@ const refs = await getResizer().invalidate({ media: fileDoc, pipeline: 'default'
 for (const ref of refs) await getResizer().storage.delete?.(ref); // the next read or prewarm() queues new ones
 ```
 
-Delete a media's files after its document, with the copy you loaded before
-([Operations](./README.md#operations), **Deleting a media**):
+Delete a media's files after its document, with the document `findOneAndDelete()` returns: it holds
+every row stored up to the delete. A host that cannot (another store, a custom `MediaStore`) passes
+the copy it loaded before ([Operations](./README.md#operations), **Deleting a media**):
 
 ```ts
-await File.deleteOne({ _id: fileDoc._id }); // the document first
-const { failed } = await getResizer().deleteMedia({ media: fileDoc }); // originals: 'delete' removes the original too
+const deleted = await File.findOneAndDelete({ _id: fileDoc._id }); // the document first, as stored
+if (deleted) {
+  const { failed } = await getResizer().deleteMedia({ media: deleted }); // originals: 'delete' removes the original too
+}
 ```
 
 Hooks are typed — register at construction (`hooks:`) or later via `getResizer().hook(name, fn)`.
