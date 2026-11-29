@@ -830,10 +830,15 @@ export class Processor {
       pending,
       fresh,
     );
-    // A gone media counts none: its rows were never counted.
+    // A gone media counts none: its rows were never counted. The fresh read is judged as a read
+    // judges it, by its own original's stored dimensions: the original may have been replaced.
     if (refused.size > 0 && fresh !== null) {
       const now = fresh
-        ? catalog.freshIdentities(fresh, scope, originDims)
+        ? catalog.freshIdentities(
+            fresh,
+            scope,
+            storedDims(fresh.original) ?? originDims,
+          )
         : new Set<string>();
       for (const identity of refused) {
         if (!now.has(identity)) {

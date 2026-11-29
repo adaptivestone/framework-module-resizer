@@ -7197,6 +7197,34 @@ describe('cleanup after the persist', () => {
     );
   });
 
+  test("generate() judges a refused variant with the fresh document's dimensions after the original was replaced", async () => {
+    for (const size of [dims, { width: 80, height: 60 }]) {
+      const w = cleanupWorld({ previews: [staleRow()] });
+      // The caller's copy was loaded before another call replaced the original with one of `size`
+      // and stored its fresh 20x20 row: the store refuses this call's replace.
+      const callerCopy = structuredClone(w.doc);
+      w.store.replacePreviews = async () => {
+        const winner = stampFresh(
+          mediaDoc({
+            original: { storageRef: { key: 'uploads/new' }, ...size },
+            previews: [staleRow(variant(), { bucket: 'previews', key: 'x' })],
+          }),
+          { config: base.config },
+        );
+        w.doc.original = winner.original;
+        w.doc.previews = winner.previews;
+        return { stored: [], removed: [] };
+      };
+      const result = await new Processor(w.deps).generate({
+        media: callerCopy,
+        sizes: [{ width: 20, height: 20 }],
+      });
+      // The fresh read shows the variant fresh, whatever the new original's size.
+      assert.deepEqual(result, { created: [], failed: 0 }, `${size.width}`);
+      assert.deepEqual(w.deleted, [w.uploads[0].key]);
+    }
+  });
+
   test('the worker deletes its own upload when the media is gone at the coverage read, and completes as a no-op', async () => {
     const w = cleanupWorld({});
     // The media is deleted during the render: the append stores nothing, and every later read
