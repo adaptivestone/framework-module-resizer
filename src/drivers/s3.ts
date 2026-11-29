@@ -65,7 +65,7 @@ export interface S3StorageOptions {
   region?: string;
   endpoint?: string; // S3-compatible: MinIO / localstack / R2
   forcePathStyle?: boolean;
-  cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: none
+  cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: no header (not no-store)
   // Bring-your-own configured client: a custom credential provider, proxy, retry strategy,
   // or a shared instance. When absent the driver constructs one from
   // region/endpoint/forcePathStyle. (This option is also the injection point exercised by the
@@ -250,15 +250,16 @@ export class S3Storage extends ResizeStorage {
 
   // Upload a NEW object. Route by visibility (NO per-object ACL — public access is a
   // bucket policy). The driver owns the physical bucket; returns the ref to persist.
-  // Every public object this driver uploads (previews, public raster originals, and a host's
-  // own direct uploads) is cacheable for a year and immutable: every key the module writes is
-  // new and random, so an object never changes under its URL. A host that calls `upload`
+  // Every public object this driver uploads (previews, public raster originals, and a host's own
+  // direct uploads) is cacheable for a year and immutable by default: every key the module writes
+  // is new and random, so an object never changes under its URL. A host that calls `upload`
   // directly must give each object a new key, as the contract says. A host that deletes a public
   // object that must disappear sooner purges its CDN, which may keep serving the URL for up to a
   // year; the purge does not reach copies that browsers already hold, which they may keep until
   // they expire. The `cacheControl` option replaces that header (a shorter max-age narrows how long
-  // such copies last), or `false` sends none. Private objects get none either way. The header is
-  // written at upload, so a changed value reaches only objects uploaded after the change.
+  // such copies last), or `false` sends no header (not no-store: caches apply their own rules).
+  // Private objects get none either way. The header is written at upload, so a changed value
+  // reaches only objects uploaded after the change.
   async upload({
     key,
     body,

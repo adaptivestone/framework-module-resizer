@@ -824,6 +824,33 @@ describe('S3Storage.fromConfig', () => {
     }
   });
 
+  test('storage.cacheControl set to undefined is left out: the default header is kept', async (t) => {
+    // For example from an unset environment variable.
+    const sent: Array<{ input: Record<string, unknown> }> = [];
+    t.mock.method(
+      S3Client.prototype,
+      'send',
+      async (command: { input: Record<string, unknown> }) => {
+        sent.push(command);
+        return {};
+      },
+    );
+    const s = S3Storage.fromConfig(
+      {
+        driver: 's3',
+        bucketPublic: 'pub',
+        region: 'eu-west-1',
+        cacheControl: undefined,
+      } as S3StorageConfig,
+      ctx,
+    );
+    await s.upload(args('previews/a.webp', 'public'));
+    assert.equal(
+      sent[0]?.input.CacheControl,
+      'public, max-age=31536000, immutable',
+    );
+  });
+
   test('storage.cacheControl that is neither a non-empty string nor false is RESIZE_CONFIG_INVALID', () => {
     for (const cacheControl of [true, '', 0, null]) {
       assert.throws(

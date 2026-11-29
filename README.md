@@ -941,15 +941,16 @@ from a client's input: within those buckets it would publish previews of someone
 
 Every public object `S3Storage` uploads (previews and public raster originals, and a host's own
 direct uploads) carries `Cache-Control: public, max-age=31536000, immutable`, unless `cacheControl`
-(`storage.cacheControl` in a config) sets another value or is `false`, which sends none. Every key
-the module writes is new, so an object never changes under its URL; if you call `S3Storage.upload`
-yourself, give every upload a new key, as the `ResizeStorage.upload` contract requires (the driver
-does not check). With the default, CDNs and browsers keep these objects up to a year, so purge your
-CDN when one that must disappear sooner is deleted, by you or by the module (browsers that already
-have it may keep it until it expires). A shorter `max-age` narrows how long a URL handed out before
-a delete or a `serveStale: false` change can still be served from caches. The header is written at
-upload, so a new value reaches only objects uploaded after the change: those already stored keep
-theirs. Private objects get no cache header either way.
+(`storage.cacheControl` in a config) sets another value or is `false`, which sends no header (not
+`no-store`: caches then apply their own rules). Every key the module writes is new, so an object
+never changes under its URL; if you call `S3Storage.upload` yourself, give every upload a new key,
+as the `ResizeStorage.upload` contract requires (the driver does not check). With the default, CDNs
+and browsers keep these objects up to a year, so purge your CDN when one that must disappear sooner
+is deleted, by you or by the module (browsers that already have it may keep it until it expires). A
+shorter `max-age` narrows how long a URL handed out before a delete or a `serveStale: false` change
+can still be served from caches. The header is written at upload, so a new value reaches only
+objects uploaded after the change: those already stored keep theirs. Private objects get no cache
+header either way.
 
 `delete(ref)` checks the ref as a read does and sends one `DeleteObject`; a missing key is success.
 The role needs `s3:DeleteObject` on `bucketPublic` for [Deleting files](#deleting-files), and on
@@ -2001,13 +2002,14 @@ export const resizer = new FrameworkResizer({
   receive `original` as stored** under [Freshness](#freshness)); and on a media with previews but no
   original, for which nothing is queued.
 - Hiding is not removal. The old file stays in storage until its replacement is stored (queued by a
-  read or `prewarm()`, or rendered by `generate()`), and a URL handed out earlier keeps working until
-  then. Cleanup then deletes the old file (see [Deleting files](#deleting-files)), never with
-  `cleanup: false` or a storage without `delete`. CDN and browser caches can still serve a URL handed
-  out earlier; a shorter S3 `cacheControl` narrows that (see `S3Storage` under [Drivers](#drivers)).
-  To replace every media now, run `generate()` or `prewarm()` for each. For content that must
-  disappear at once, call `invalidate()` for each media and delete the refs it returns, then purge
-  the CDN, as steps 4 and 5 do.
+  read or `prewarm()`, or rendered by `generate()`), and a URL handed out earlier keeps working
+  until then. Cleanup then deletes the old file (see [Deleting files](#deleting-files)), never with
+  `cleanup: false` or a storage without `delete`. CDN and browser caches can still serve a URL
+  handed out earlier; a shorter S3 `cacheControl` narrows that for previews uploaded after it was
+  set, as the header is written at upload (see `S3Storage` under [Drivers](#drivers)). To replace
+  every media now, run `generate()` or `prewarm()` for each. For content that must disappear at
+  once, call `invalidate()` for each media and delete the refs it returns, then purge the CDN, as
+  steps 4 and 5 do.
 - A process where the pipeline is not registered serves its rows as fresh: register it in every
   process.
 - An eager-only host queues nothing on read: it calls `generate()` for each media, and until then
@@ -2874,7 +2876,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | models fail to load (framework ≥5.1 reports a duplicate framework copy explicitly at boot) | two `@adaptivestone/framework` copies resolve (npm link / nested install) — dedupe to exactly one |
 | previews never appear | the worker process isn't running, or `worker.enabled` is `false` in that process (it logs the `warn` `resize worker disabled — this process consumes no tasks; …`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1) |
 | `resize worker: no Resizer has a task queue (eager-only wiring)` | this process consumes nothing: the same mistake as a disabled worker, with the same result (an `error` line, and the command resolves `false`) — set `queue` and `queues`, or do not run a worker |
-| a deleted preview is still served by the CDN | every public object `S3Storage` uploads is cached for a year (`immutable`): purge the CDN path (browsers that already have it may keep it until it expires) |
+| a deleted preview is still served by the CDN | every public object `S3Storage` uploads is cached for a year by default (`immutable`; see `cacheControl` under `S3Storage` in [Drivers](#drivers)): purge the CDN path (browsers that already have it may keep it until it expires) |
 | first read of a new size is slow to fill | lazy mode working as designed — call `prewarm()` at upload if it matters |
 | `resolve` `output` is `undefined` | no `formatPublicUrls` hook (or it threw) — map `decision` or use `formatPictureUrls` |
 
