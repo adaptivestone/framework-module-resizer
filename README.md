@@ -1661,9 +1661,12 @@ The Resizer puts a guard in front of its sink, and every call goes through it:
   worker stored first in a fresh row, `rendered` a `generate({ persist: false })` variant. A
   variant left out because a row with other signatures holds its identity is `failed` with
   `RESIZE_WORKER_INCOMPLETE`: that row does not cover it, so the task fails and its retry replaces
-  the row. When the persist itself fails, a variant the store kept before the failure (the append
-  before a failed replace, or the part of a failed append that the reloaded media holds) is
-  `stored`; every other variant it held is `failed` with the error's code.
+  the row. A variant whose write the media store refused (a fenced replace, or an appended row left
+  out when the reload that would tell why fails; see **Late writes** under
+  [Deleting files](#deleting-files)) is `failed` with no `code`. When the persist itself fails, a
+  variant the store kept before the failure (the append before a failed replace, or the part of a
+  failed append that the reloaded media holds) is `stored`; every other variant it held is `failed`
+  with the error's code.
 - `format` is a configured format, or a decoder id for uploads. A task variant whose format has no
   encoder settings (an old or foreign payload) is `failed` with `format: 'unconfigured'`, its own
   format in `context.rawFormat`. `queue` is the queue the worker consumes; a task whose payload

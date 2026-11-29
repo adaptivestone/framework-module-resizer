@@ -15,10 +15,11 @@
 // The Consumer needs no change for this, since the handler races its run from outside. What runs on
 // past the return goes on detached, and only if the environment is reused: the process freezes at
 // the return and thaws at the next invocation, so a variant in flight can still store its row then.
-// Its media writes are not fenced, as with a pull worker's timed-out delivery, and the next read
-// judges that row as any other: a row from an older original is stale and is queued again. A record
-// with too little time is not started and gets no visibility call, so it comes back only after the
-// queue's visibility timeout: the queue can drain first, and an alarm has time to fire.
+// Its media replace is fenced like any other: over rows that changed since its task started it
+// writes nothing, and the next read judges what the media holds as any other read, so a row from
+// an older original is stale and is queued again. A record with too little time is not started and
+// gets no visibility call, so it comes back only after the queue's visibility timeout: the queue
+// can drain first, and an alarm has time to fire.
 //
 // Internal, and it may change in any release, apart from the event and handler types that
 // src/lambda.ts re-exports: `createSqsHandler()` there is the public way in.

@@ -267,7 +267,8 @@ aws iam put-role-policy --role-name resize-check --policy-name resize-check --po
   {\"Effect\":\"Allow\",\"Action\":\"sqs:ChangeMessageVisibility\",\"Resource\":\"$QUEUE_ARN\"},
   {\"Effect\":\"Allow\",\"Action\":\"sqs:SendMessage\",\"Resource\":\"$DEAD_ARN\"},
   {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],
-   \"Resource\":[\"arn:aws:s3:::$PUBLIC_BUCKET/*\",\"arn:aws:s3:::$PRIVATE_BUCKET/*\"]}]}"
+   \"Resource\":[\"arn:aws:s3:::$PUBLIC_BUCKET/*\",\"arn:aws:s3:::$PRIVATE_BUCKET/*\"]},
+  {\"Effect\":\"Allow\",\"Action\":\"s3:DeleteObject\",\"Resource\":\"arn:aws:s3:::$PUBLIC_BUCKET/*\"}]}"
 
 # The function, with the queues' URLs. A new role can take a few seconds: repeat if it is refused.
 cat > env.json <<EOF
