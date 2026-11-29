@@ -655,6 +655,57 @@ test('a worker stopped during a step saves the variant in progress and gives the
   assert.equal(row.status, 'pending');
 });
 
+test('meta.signal aborts at the worker stop, not at taskTimeoutMs', async () => {
+  const seen: { signal?: AbortSignal; afterTimeout?: boolean }[] = [];
+  const step: VariantStep = async (r, meta) => {
+    const entry: (typeof seen)[number] = { signal: meta.signal };
+    seen.push(entry);
+    await delay(250); // the first delivery timed out at 100 ms
+    entry.afterTimeout = meta.signal?.aborted;
+    return r;
+  };
+  const { tasks, add } = slowStepWorker(
+    [step],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    {
+      taskTimeoutMs: 100,
+      maxAttempts: 3,
+      retryBackoffMs: { base: 400, max: 400 },
+    },
+  );
+  await add();
+  await workUntil(
+    { logger: silent },
+    () => tasks.rows[0].status === 'completed',
+  );
+  assert.ok(seen[0].signal instanceof AbortSignal);
+  assert.equal(seen[0].afterTimeout, false);
+  assert.equal(seen[0].signal?.aborted, true); // workUntil stopped the worker
+});
+
+test('generate() gives both kinds of step no meta.signal', async () => {
+  let before: unknown = 'unset';
+  let variant: unknown = 'unset';
+  await (
+    await run({
+      beforeSteps: [
+        (r, m) => {
+          before = m.signal;
+          return r;
+        },
+      ],
+      variantSteps: [
+        (r, m) => {
+          variant = m.signal;
+          return r;
+        },
+      ],
+    })
+  ).result;
+  assert.equal(before, undefined);
+  assert.equal(variant, undefined);
+});
+
 /** A 200×100 source with smooth colours, whose columns take their alpha from `alpha`. */
 function transparentSource(alpha: (x: number) => number): Promise<Buffer> {
   const data = Buffer.alloc(200 * 100 * 4);

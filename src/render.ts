@@ -156,6 +156,7 @@ export interface BeforeStepMeta {
   media: MediaLike;
   source: SourceInfo;
   ctx: Record<string, unknown>;
+  signal?: AbortSignal;
 }
 
 /** What a step resolved with, as a one-frame Raster, or a step error naming the problem. */
@@ -395,6 +396,7 @@ export interface EncodeOptions {
   media: MediaLike;
   source: SourceInfo;
   signal?: AbortSignal;
+  stop?: AbortSignal; // the worker's stop: each variantStep's `meta.signal`
 }
 
 export type EncodedVariant = EncodedImage;
@@ -424,6 +426,7 @@ async function runVariantSteps(
           ctx: opts.ctx,
           media: opts.media,
           source: opts.source,
+          signal: opts.stop,
         }),
         'variantStep',
       ),

@@ -637,6 +637,8 @@ interface RenderPendingArgs {
   ctx: Record<string, unknown>;
   persist: boolean;
   signal?: AbortSignal;
+  stop?: AbortSignal; // the worker's stop: the steps' `meta.signal`
+  detached?: AbortSignal; // aborts at the stop deadline
   mode: 'task' | 'eager'; // how the variants are recorded on the metrics sink
   taskId?: string; // the queued task's id, in task mode
 }
@@ -971,7 +973,11 @@ export class Processor {
    */
   async processTask(
     task: LeasedTask,
-    opts: { signal?: AbortSignal } = {},
+    opts: {
+      signal?: AbortSignal;
+      stop?: AbortSignal;
+      detached?: AbortSignal;
+    } = {},
   ): Promise<ProcessTaskResult> {
     const { catalog, logger, media: mediaStore, name } = this.#deps;
     // ctx does NOT cross the queue — the worker's pipeline steps depend on media/source.
@@ -1012,6 +1018,8 @@ export class Processor {
       ctx,
       persist: true,
       signal: opts.signal,
+      stop: opts.stop,
+      detached: opts.detached,
       mode: 'task',
       taskId: task.taskId,
     }).catch(async (err: unknown) => {
@@ -1288,6 +1296,7 @@ export class Processor {
       ctx,
       persist,
       signal,
+      stop,
       mode,
       taskId,
     } = args;
@@ -1526,7 +1535,7 @@ export class Processor {
       let stepping: Promise<Raster> | undefined = runBeforeSteps(
         raster,
         beforeSteps,
-        { media, source: info, ctx },
+        { media, source: info, ctx, signal: stop },
       );
       // While the steps run, runBeforeSteps holds the only reference to the decoded raster, so
       // it is freed as soon as the first step resolves.
@@ -1580,6 +1589,7 @@ export class Processor {
       media,
       source: info,
       signal,
+      stop,
     };
     // Each variant's stored row, by plan; read back in request order after the pool.
     const rows = new Map<VariantPlan, Preview>();

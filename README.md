@@ -442,12 +442,12 @@ preview row's `encodeSig`: bump it when a step's output changes, and the pipelin
 previews are regenerated on their next read, `prewarm()` or `generate()` (see
 [Freshness](#freshness)). It is not validated, and `''` signs differently from an absent version.
 
-A `beforeStep` is `(raster, { media, source, scale, ctx }) => Raster` (or a promise of one). It
-runs once per task, before any resize, on the decoded first frame as a `Raster` (`{ data, info }`:
-raw 8-bit sRGB pixels, upright, with `info.width`, `info.height` and `info.channels`), and resolves
-with one frame of pixels, which replaces the current raster. Steps see pixels, not a library
-object, because the image engine is replaceable. A Sharp-based step stays one line with the
-helpers from the main entry:
+A `beforeStep` is `(raster, { media, source, scale, ctx, signal }) => Raster` (or a promise of one).
+It runs once per task, before any resize, on the decoded first frame as a `Raster`
+(`{ data, info }`: raw 8-bit sRGB pixels, upright, with `info.width`, `info.height` and
+`info.channels`), and resolves with one frame of pixels, which replaces the current raster. Steps
+see pixels, not a library object, because the image engine is replaceable. A Sharp-based step stays
+one line with the helpers from the main entry:
 
 ```ts
 import { rasterToSharp, sharpToRaster } from '@adaptivestone/framework-module-resize';
@@ -470,15 +470,17 @@ is not a one-frame `Raster` (a `Buffer`, a Sharp instance, a raster whose `data`
 match its `info`) fails with `ResizeSetupError` `RESIZE_PIPELINE_STEP_INVALID`, and so does
 `sharpToRaster` given a multi-page image.
 
-A `variantStep` is `(raster, { variant, ctx, media, source }) => Raster` (or a promise of one). It
-runs per variant, after the resize and before the encode, on one frame of that size's pixels, and
-resolves with one frame. Read the preview's size from `raster.info` (`width`, `height`, `channels`).
-The raster is the step's own copy, so the step may write to it, and the formats of one size never
-see each other's marks. A `resize()` in a step resizes the preview, and operations Sharp used to
-apply before its resize (such as `trim()`) apply to the preview. The `encode.flatten` decision reads
-the channels of the last step's result, so transparency a step adds is flattened on a flattened
-format. `media` is the live object, so read it and never write to it: a write reaches the next
-variant and your own document. `MediaLike` has no host fields, so TypeScript needs a cast.
+A `variantStep` is `(raster, { variant, ctx, media, source, signal }) => Raster` (or a promise of
+one). It runs per variant, after the resize and before the encode, on one frame of that size's
+pixels, and resolves with one frame. Read the preview's size from `raster.info` (`width`, `height`,
+`channels`). The raster is the step's own copy, so the step may write to it, and the formats of one
+size never see each other's marks. A `resize()` in a step resizes the preview, and operations Sharp
+used to apply before its resize (such as `trim()`) apply to the preview. The `encode.flatten`
+decision reads the channels of the last step's result, so transparency a step adds is flattened on a
+flattened format. `media` is the live object, so read it and never write to it: a write reaches the
+next variant and your own document. `MediaLike` has no host fields, so TypeScript needs a cast. In a
+worker, `signal` aborts at the stop, never at `taskTimeoutMs` (none in `generate()`): see
+[Stopping a worker](#stopping-a-worker).
 
 ```ts
 variantSteps: [

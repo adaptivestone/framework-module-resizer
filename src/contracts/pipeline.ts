@@ -16,6 +16,11 @@ export type BeforeStep = (
     source: SourceInfo;
     scale: number;
     ctx: Record<string, unknown>;
+    /**
+     * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
+     * `generate()`.
+     */
+    signal?: AbortSignal;
   },
 ) => Raster | Promise<Raster>;
 
@@ -35,6 +40,11 @@ export type VariantStep = (
     media: MediaLike;
     source: SourceInfo;
     ctx: Record<string, unknown>;
+    /**
+     * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
+     * `generate()`.
+     */
+    signal?: AbortSignal;
   },
 ) => Raster | Promise<Raster>;
 

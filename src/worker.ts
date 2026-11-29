@@ -50,7 +50,11 @@ import type { ResizeLogger } from './types.d.ts';
  */
 export async function processTask(
   task: LeasedTask,
-  taskOpts?: { signal: AbortSignal },
+  taskOpts?: {
+    signal: AbortSignal;
+    stop?: AbortSignal;
+    detached?: AbortSignal;
+  },
 ): Promise<ProcessTaskResult> {
   return runTask(getResizer(task.resizer), task, taskOpts);
 }
@@ -59,7 +63,9 @@ export async function processTask(
 async function runTask(
   resizer: Resizer,
   task: LeasedTask,
-  taskOpts: { signal: AbortSignal } | undefined,
+  taskOpts:
+    | { signal: AbortSignal; stop?: AbortSignal; detached?: AbortSignal }
+    | undefined,
 ): Promise<ProcessTaskResult> {
   await resizer.ready();
   return processorOf(resizer).processTask(task, taskOpts);
