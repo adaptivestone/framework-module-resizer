@@ -250,7 +250,8 @@ https://framework.adaptivestone.com/docs/resize#adopting
 
 Read path (DTO builders / controllers). `resolve` NEVER throws and never runs sharp — missing
 variants are enqueued and the decision is returned immediately. A stale stored preview is still
-served, with `stale: true` on its `ReadyEntry`, and its replacement is requested with the missing
+served, with `stale: true` on its `ReadyEntry`, unless its pipeline sets `serveStale: false`, which
+lists the cell in `decision.missing` instead, and its replacement is requested with the missing
 variants; after the `beforeEnqueue` hook the replacements are in `decision.stale`, the rest in
 `decision.missing`. Being listed there does not confirm a task was queued (the gate, a cooldown or a
 queue error can leave it unqueued). See [Freshness](./README.md#freshness):
@@ -363,7 +364,7 @@ A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absen
 and under push delivery. An optional pipeline `version` (string) is part of each preview row's
 `encodeSig`: bump it when a step's output changes, and the pipeline's stored previews are
 regenerated on their next read. Until then the old ones are served, as stale. For a change that must
-hide them (a blur, a redaction), rename the pipeline instead: see
+hide them (a blur, a redaction), set `serveStale: false` on the pipeline, or rename it: see
 [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 
 ```ts

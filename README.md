@@ -437,10 +437,12 @@ created; a config function (the framework adapter passes one) on first use (`rea
 | `cleanup` | `true` | Deletes the preview files the module made that no row names any more, after a fresh read; `false` keeps them, as in 0.4. Also an option of `new Resizer`, `createResizer` and `new FrameworkResizer`, which wins. See [Deleting files](#deleting-files) |
 
 **Pipelines** (`pipelines` of `new Resizer` or `new FrameworkResizer`, fixed at construction) are
-`{ beforeSteps?, variantSteps?, version? }`. `version` is an optional string that is part of every
-preview row's `encodeSig`: bump it when a step's output changes, and the pipeline's stored
-previews are regenerated on their next read, `prewarm()` or `generate()` (see
+`{ beforeSteps?, variantSteps?, version?, serveStale? }`. `version` is an optional string that is
+part of every preview row's `encodeSig`: bump it when a step's output changes, and the pipeline's
+stored previews are regenerated on their next read, `prewarm()` or `generate()` (see
 [Freshness](#freshness)). It is not validated, and `''` signs differently from an absent version.
+`serveStale: false` never serves a stale preview of the pipeline: see
+[Changing what a pipeline removes](#changing-what-a-pipeline-removes).
 
 A `beforeStep` is `(raster, { media, source, scale, ctx, signal }) => Raster` (or a promise of one).
 It runs once per task, before any resize, on the decoded first frame as a `Raster`
@@ -1603,7 +1605,7 @@ The Resizer puts a guard in front of its sink, and every call goes through it:
 | Name | Call | Value | Labels (besides `resizer`) | Context |
 |---|---|---|---|---|
 | `resize.read` | count | 1 per `resolve()` | `pipeline`, `outcome` | `mediaId`, `ready`, `missing`, `stale` |
-| `resize.preview.stale` | count | the stale previews one read found | `pipeline` | `mediaId` |
+| `resize.preview.stale` | count | the stale previews one read found; a pipeline with `serveStale: false` counts its stale cells in the `missing` of `resize.read` instead | `pipeline` | `mediaId` |
 | `resize.upload` | timing | ms of `uploadOriginal()` | `outcome`: `stored` or `rejected`; `format` (stored); `code` (rejected, for a module error) | — |
 | `resize.upload.bytes` | count | the stored original's bytes | `format` | — |
 | `resize.adopt` | timing | ms of `adoptOriginal()` | `outcome`: `adopted` or `rejected`; `format` (adopted); `code` (rejected, for a module error) | — |
@@ -1711,7 +1713,8 @@ export class PromMetrics extends ResizeMetrics {
 Every preview row records two signatures (see **Preview rows** under [Operations](#operations)):
 `origin`, the original it was made from, and `encodeSig`, the settings it was encoded with. A row
 is **fresh** when both equal what the current settings would record now, and **stale** otherwise.
-A stale row is served while its replacement is made; the replacement takes its place in one write.
+A stale row is served while its replacement is made, unless its pipeline sets `serveStale: false`;
+the replacement takes its place in one write.
 
 **What makes a row stale:**
 - a change in the encode inputs of its row: its format's `encode.formats` entry, the
@@ -1734,9 +1737,12 @@ for `beforeEnqueue`, and one task. After the hook, a variant whose stored row wa
 a fresh decision has no `stale` key). `decision.stale` lists the replacements the read asks for,
 as left after the hook: it does not confirm that they were queued (an eager-only Resizer, a task
 queue that cannot be used, `enqueueMissing: false`) or that each old row was served. A stale row
-whose `publicUrl` throws is not served but is still queued: the replacement gets a new ref. A pipeline that is not registered serves every stored
-row as fresh, since nothing can replace it. `prewarm()` reports only fresh rows as `ready`; stale
-ones are required and queued like missing ones.
+whose `publicUrl` throws is not served but is still queued: the replacement gets a new ref. A
+pipeline that is not registered serves every stored row as fresh, since nothing can replace it. A
+pipeline with `serveStale: false` serves no stale row: each such cell is missing (queued through
+`beforeEnqueue`, in `decision.missing`) until its replacement is stored. `prewarm()` reports only
+fresh rows as `ready`, whatever `serveStale` says; stale ones are required and queued like missing
+ones.
 
 **The worker and `generate()`** render the stale variants again and count only fresh rows as done.
 The worker judges freshness by its own settings: a queued variant that is fresh for it is skipped
@@ -1772,7 +1778,8 @@ pipeline versions, or resolve() was given the media without its stored original 
 width, height)". It may fire once after an eager `generate()` filled variants a read had queued.
 
 **An eager-only host** (no task queue) never regenerates on read: its stale rows are served with
-`stale: true` until it calls `generate()` for that media.
+`stale: true` until it calls `generate()` for that media; with `serveStale: false` those cells show
+nothing until then.
 
 **Rolling out a settings change.** The API and the workers must run the same image settings and
 pipeline versions. Change them with every worker at once: deploy all workers together, or drain
@@ -1923,13 +1930,13 @@ A pipeline `version` bump makes every stored preview of the pipeline stale, and 
 served until its replacement is stored. It is served while the task waits, while it is retried, and
 while a dead task's cooldown lasts; on an eager-only host, until the host calls `generate()`. If the
 new pipeline keeps failing, the old image stays served. That is fine for a new look, but not for a
-change that must hide something: a blur, a redaction, a removed watermark.
+change that must hide something: a blur, a redaction, a removed watermark. For such a change, set
+`serveStale: false` on the pipeline (below), or rename it.
 
-For such a change, rename the pipeline instead, for example `avatar` → `avatar-blur`. A preview keeps
-the pipeline it was made in, so the new name never serves an old one: until its new previews are
-stored, they are missing, as for a new upload. Like a version bump, a rename renders every preview
-of the pipeline again: with a worker, as each is read; on an eager-only host, only when `generate()`
-is called (step 2).
+To rename it, for example `avatar` → `avatar-blur`: a preview keeps the pipeline it was made in, so
+the new name never serves an old one. Until its new previews are stored, they are missing, as for a
+new upload. Like a version bump, a rename renders every preview of the pipeline again: with a
+worker, as each is read; on an eager-only host, only when `generate()` is called (step 2).
 
 1. Register the new pipeline beside the old one in `src/resizer.ts`. With a worker, deploy the
    worker before the API.
@@ -1948,30 +1955,31 @@ is called (step 2).
    browsers can keep a copy for a year (`immutable`, see
    [Symptoms without a code](#symptoms-without-a-code)).
 
-To keep the version bump and still hide the old image, drop the stale entries of that pipeline in a
-`formatPublicUrls` tap. Those variants then have no URL until the new previews are stored:
+**`serveStale: false`** keeps the name, and never serves a stale preview of the pipeline:
 
 ```ts
 // src/resizer.ts
 export const resizer = new FrameworkResizer({
-  pipelines: { avatar: { version: '2', variantSteps: [blurFaces] } },
-  hooks: {
-    // Never serve the old render of 'avatar' while its replacement is pending or failing.
-    formatPublicUrls: (decision) => {
-      decision.ready = decision.ready.filter(
-        (entry) => !(entry.stale && (entry.preview.pipeline ?? 'default') === 'avatar'),
-      );
-      return toMyDto(decision); // your response shape
-    },
-  },
+  pipelines: { avatar: { version: '2', serveStale: false, variantSteps: [blurFaces] } },
 });
 ```
 
-The tap gets the `decision` object that `resolve()` returns, so the entries it drops are gone from
-both. It hides a stale preview of that pipeline whatever made it stale (a new original, an
-image-settings change, a row without signatures), so remove the tap once the new previews are
-stored. A tap that throws before it drops them leaves them in `decision`, and a caller that then
-maps `decision` itself (`output` is `undefined` when the only tap throws) serves them.
+- A hidden cell is an ordinary missing cell: `resolve()` queues it through `beforeEnqueue` and lists
+  it in `decision.missing`, while the task waits, is retried or is dead, until the replacement is
+  stored.
+- Every reason to be stale counts, not only the version: an encode change or a new original, too,
+  shows placeholders on that pipeline until each preview renders again.
+- Hiding is not removal. The old file stays in storage until its replacement is stored (queued by a
+  read or `prewarm()`, or rendered by `generate()`), and a URL handed out earlier keeps working until
+  then. Cleanup then deletes the old file (see [Deleting files](#deleting-files)), never with
+  `cleanup: false` or a storage without `delete`. CDN and browser caches can still serve a URL handed
+  out earlier; a shorter S3 `cacheControl` narrows that (see `S3Storage` under [Drivers](#drivers)).
+  To replace every media now, run `generate()` or `prewarm()` for each. For content that must
+  disappear at once, rename the pipeline and delete the old files (steps 4 and 5).
+- A process where the pipeline is not registered serves its rows as fresh: register it in every
+  process.
+- An eager-only host queues nothing on read: it calls `generate()` for each media, and until then
+  those cells show nothing.
 
 ## Push delivery (preview)
 
