@@ -283,7 +283,7 @@ them on first use: call `await resizer.ready()` before that line, or `models.Res
 `verify()` rejects with `RESIZE_MONGO_INDEX_MISSING` until the gate index exists (with Mongoose's
 `autoIndex` on it first waits for the model's own index build).
 
-**The worker.** `runWorker({ signal, queue?, resizers?, logger?, sharp? })` serves the Resizers in
+**The worker.** `runWorker({ signal, queue?, resizers?, logger?, sharp?, stopGraceMs? })` serves the Resizers in
 `resizers`, by default every Resizer constructed in the process when it starts (an empty list
 rejects with `RESIZE_NO_RESIZER`). The list is resolved once, at start: a Resizer constructed later
 is not served. `queue` is one name or a list (default `'default'`): `queue: ['default', 'bulk']`
@@ -327,10 +327,10 @@ worker awaits them in order, before its next task, up to `taskTimeoutMs`. Once i
 waits at most 5 s after the later of the stop and the task's end, so a stop adds at most 5 s per
 consume loop after the running task ends. Past either bound it logs one `warn` and goes on, and a
 tap still running keeps running beside the next task. A preview observer (`onPreviewGenerated`,
-`onPreviewReplaced`) runs inside its task, so it counts against `taskTimeoutMs`, during a stop too:
-one that outlasts it costs the attempt (`RESIZE_TASK_TIMEOUT`), and at `maxAttempts: 1` the task is
-dead, though its rows are stored. `generate()` sets no bound: a tap that never settles means
-`generate()` never returns.
+`onPreviewReplaced`) runs inside its task, so it counts against `taskTimeoutMs`: one that outlasts it
+costs the attempt (`RESIZE_TASK_TIMEOUT`; a timeout after a stop gives the task back instead), and at
+`maxAttempts: 1` the task is dead, though its rows are stored. `generate()` sets no bound: a tap that
+never settles means `generate()` never returns.
 When a task's handler ends, the worker first waits for a lease renewal still in flight, on every
 task queue (a gating one too), within the same `min(leaseMs, 30000)` ms its gate calls get: a
 renewal that then answers `false` means the lease was lost, so there is no completion, failure or
@@ -582,7 +582,7 @@ are `defaultQueueOptions` in `…/config/resize.js`:
 | `retryBackoffMs` | `{ base: 5000, max: 300000 }` | Retry delay |
 | `maxAttempts` | `5` | Every lease counts, including reclaimed ones |
 | `idlePollMs` | `1000` | Polling interval of an idle worker (a claim that waited counts toward it); each poll is one indexed query on Mongo. The claim index does not hold the Resizer, so a claim reads past every due task of a Resizer that no worker on the queue serves: give a Resizer that has no worker its own queue. Claim errors back off from it up to 10× |
-| `taskTimeoutMs` | `600000` | A longer task is failed |
+| `taskTimeoutMs` | `600000` | A longer task is failed (given back when a stop came first) |
 
 `leaseMs`, `idlePollMs` and `taskTimeoutMs` can be at most `2147483647` (about 24.8 days), the
 longest a timer can wait: a larger value is `RESIZE_CONFIG_QUEUE_LEASE_INVALID` or
@@ -641,11 +641,12 @@ and the worker use. They are read only from that file: in another file, or in th
   `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1. An entry
   set to `undefined` is not defined: set one to `undefined` in an environment file to remove it there (a
   Resizer that still names it gets `RESIZE_CONFIG_QUEUE_UNKNOWN`).
-- `worker`: `{ enabled, sharpConcurrency, sharpCache }` for the `ResizeWorker` command
+- `worker`: `{ enabled, sharpConcurrency, sharpCache, stopGraceMs }` for the `ResizeWorker` command
   (`defaultWorkerOptions` from `…/framework.js`: `false`, `1`, `false`). Every key is optional and a
   missing one takes its default, so an environment file may set only `worker: { enabled: true }`; a
   wrong type, or an unknown key (a misspelled `sharpConcurency`, say), is `RESIZE_CONFIG_INVALID`
-  naming the key. `enabled` allows the command to run.
+  naming the key. `enabled` allows the command to run. `stopGraceMs` (no default) bounds a stop: see
+  [Stopping a worker](#stopping-a-worker).
 - `coordination`: `{ gateTtlMs, cooldownMs }` for every Resizer of the process (missing values take
   `defaultCoordination`); see [Coordination](#coordination). `new FrameworkResizer({ coordination })`
   sets one Resizer's instead.
@@ -1203,7 +1204,8 @@ is queued, and that owner travels with the task. `MongoLockStore` keeps the owne
     only while the token still holds (`false` = lease lost). With `'dead'`, `opts.cooldownMs`
     (`FailOptions`) is how long a queue with `gatesByTask` keeps the dead task as the gate (the
     core always passes it; absent counts as 0). A queue without `gatesByTask` ignores it. Once
-    `renew` reports the lease lost, the core makes no further call for that delivery.
+    `renew` reports the lease lost, the core makes no further call for that delivery, and none for
+    a delivery still running at the stop deadline (`stopGraceMs`).
   - Optionally `release(task)`: give a claimed task back unprocessed (`false` = lease lost). It
     becomes claimable at once, and the delivery should not count as an attempt; a backend that
     cannot take a delivery back may still count it (`MongoTaskQueue` takes the attempt back;
@@ -1833,13 +1835,14 @@ join the caller's transaction, a deleted file does not come back when it aborts,
 and its rows do.
 
 **Inside the task.** Deletes run one at a time, awaited, inside the task or the `generate()` call: a
-delete that hangs holds the task, which can then end with `RESIZE_TASK_TIMEOUT`. A failed delete
-never fails the task. It is logged as a `warn` ("could not delete the preview file …; it stays in
-storage"), and `generate()` returns its ref in `GenerateResult.undeleted` (set only when there is
-one). When `generate()` throws `ResizeGenerateError` after the cleanup ran, a failed delete is only
-in the log. `onPreviewReplaced` fires for each removed row after the deletes, also when the read
-failed. A response or a cached page built before the replace names the old URL, which then fails (a
-CDN can still serve its copy, see `S3Storage` under [Drivers](#drivers)).
+delete that hangs holds the task, which can then end with `RESIZE_TASK_TIMEOUT`. A task detached at
+a worker's stop deadline starts no delete after it (see [Stopping a worker](#stopping-a-worker)). A
+failed delete never fails the task. It is logged as a `warn` ("could not delete the preview file …;
+it stays in storage"), and `generate()` returns its ref in `GenerateResult.undeleted` (set only when
+there is one). When `generate()` throws `ResizeGenerateError` after the cleanup ran, a failed delete
+is only in the log. `onPreviewReplaced` fires for each removed row after the deletes, also when the
+read failed. A response or a cached page built before the replace names the old URL, which then
+fails (a CDN can still serve its copy, see `S3Storage` under [Drivers](#drivers)).
 
 `GenerateResult.replaced` lists the storage refs of the rows the write of `generate()` removed (set
 only when there are some), deleted or not. A ref a new row of that write or the original holds is
@@ -2468,11 +2471,14 @@ Then:
 
 1. Each consume loop stops claiming. A task claimed just as the stop came goes back to the queue
    without running.
-2. The task in progress starts no new variant. The variants already in progress finish, and their
-   rows are stored. The task then goes back to the queue, and the next worker makes the rest. A task
-   whose variants were all done completes as usual.
-3. All of this stays within the task's `taskTimeoutMs`, counted from the task's start. A task that
-   reaches it fails with `RESIZE_TASK_TIMEOUT`, and that counts as an attempt.
+2. The task in progress starts no new variant. A task whose variants were all done completes as
+   usual. Otherwise the variants already in progress finish, their rows are stored, and the task
+   goes back to the queue for the next worker to make the rest, unless `stopGraceMs` cuts the stop
+   short (see below).
+3. The worker waits for the task up to its `taskTimeoutMs`, counted from the task's start. A timeout
+   that comes after the stop gives the task back all the same (its variants in progress run on). One
+   that came before the stop still fails the task with `RESIZE_TASK_TIMEOUT`, and that counts as an
+   attempt.
 4. The observers of a task that ended (`afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`) get
    at most 5 s from the later of the stop and the task's end.
 5. The worker flushes the metrics of the Resizers it serves, waiting at most 5 s, and returns.
@@ -2489,21 +2495,45 @@ not count as an attempt on Mongo. On SQS it does, because SQS counts every recei
   after its last variant. A sweep finds such files (see [Deleting files](#deleting-files)). Rows it
   recorded are kept, and the next delivery finds them fresh.
 
-**The stop timeout.** Give the worker's container a stop timeout of at least `taskTimeoutMs` +
-`min(leaseMs, 30 s)` + 10 s (10 min 40 s with the defaults):
+**Bounding the stop.** Without `stopGraceMs` (the default), a stop waits for the task up to
+`taskTimeoutMs`, as above, and no setting bounds a queue write that hangs (complete, fail or give
+back): the task is then recovered as after a SIGKILL, once its lease runs out.
+
+With `stopGraceMs` (`worker.stopGraceMs` in `src/config/resize.ts`, or `runWorker({ stopGraceMs })`:
+an integer of ms, 0 to 2147483647), one deadline, the stop + `stopGraceMs`, bounds every wait after
+the stop: the claim, the lease renewals and gate calls, and complete, fail and give-back. A queue
+call unanswered by then is left to its lease. It is not cancelled, so a complete, fail or give-back
+may still land later, with no task event, observer call or `resize.task` outcome.
+- A task whose work ends before the deadline ends as above: completed, or given back.
+- A task still running at the deadline is detached, with the `warn` `resize worker: task … was still
+  running at the stop deadline (stopGraceMs … ms) — detached: …`. It starts no new upload, media
+  write or delete, and the worker makes no further call for it: its claim waits out its lease (up to
+  `leaseMs`), and the delivery counts as an attempt. Files it uploaded but did not record stay in
+  storage, as after a SIGKILL, named in the `warn` `resize worker: the task of media … was detached
+  at the stop deadline; … uploaded preview(s) are not recorded: storage refs …`. With `cleanup` on,
+  files it had not deleted by then, such as those of the rows it replaced, stay too, named in the
+  `warn` `… file(s) are not deleted: storage refs …`, and `onPreviewReplaced` still gets those rows.
+- `runWorker()` returns by the deadline + 5 s (observers) + 5 s (flush). Process exit is the host's:
+  detached work can keep Node running, and the framework command only awaits `runWorker()`.
+- A step that honours `meta.signal`, which aborts at the stop, lets its task end in time and be
+  given back instead of detached. The signal does not abort at `taskTimeoutMs`. It lives as long as
+  the worker: remove a listener a step adds to it when the step ends.
+- Cost: a short grace costs one attempt per detached task per deploy, which at a low `maxAttempts`
+  can dead-letter it. SQS counts every receive, a give-back too.
+
+**The stop timeout.** With `stopGraceMs`, give the worker's container a stop timeout of at least
+`stopGraceMs` + 10 s (the observers and the flush), plus a margin. Without it, give it at least
+`taskTimeoutMs` + `min(leaseMs, 30 s)` + 10 s (10 min 40 s with the defaults):
 - `min(leaseMs, 30 s)` is for the lease renewals and gate calls at the task's end. They usually take
   milliseconds. When one hangs, the worker waits for them up to that long in all (see
   [Coordination](#coordination)).
 - 10 s is for the observers and the flush.
 
 The defaults of most platforms are far shorter (Docker 10 s, Kubernetes 30 s), and the default
-`taskTimeoutMs` is 10 minutes. Lower `taskTimeoutMs` to a little above what your slowest task needs,
-which also bounds the stop, or accept the SIGKILL cost above. Most stops take much less: the worker
-waits for the work in progress, not for the whole task.
-
-No setting covers a database or queue that hangs on a task's last queue write (complete, fail or
-give back): that write has no time limit. The task is then recovered as after the SIGKILL above:
-its lease runs out, and another worker claims it.
+`taskTimeoutMs` is 10 minutes. Set `stopGraceMs` so the stop fits your platform's, lower
+`taskTimeoutMs` to a little above what your slowest task needs, which also bounds the stop, or
+accept the SIGKILL cost above. Most stops take much less: the worker waits for the work in progress,
+not for the whole task.
 
 ### Waiting for a task in tests and monitors
 
@@ -2637,7 +2667,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_CONFIG` | `false` | The default code of a `ResizeConfigError` whose throw names none: a host or driver error. Fix the config. |
 | `RESIZE_CONFIG_COORDINATION_INVALID` | — | From `verify()` or at worker start (reads serve stored previews and queue nothing; `prewarm()` reports it): `coordination` is not an object, or a value in it is not a positive safe integer (ms; `0` is rejected too, so the cooldown cannot be turned off) — fix the key the message names, or the whole section when the message shows its value (`coordination` in `src/config/resize.ts`, the only file it is read from since it is process-wide, or the `coordination` option) |
 | `RESIZE_CONFIG_FORMATS_INVALID` | — | `formats` in the config is not a list, is empty, holds an id that is blank or not a string, or holds an id with no `encode.formats` entry (`formats [...] have no encode.formats entry`): make it a non-empty list of ids the defaults hold, such as `jpeg`, or add `encode.formats.<id>` for another id (`{}` for the engine's defaults, except `heif` and `heic`: `heic: {}` passes `verify()`, then every render fails, and `heic: { compression: 'av1' }` writes). A per-call format with no entry is `RESIZE_FORMAT_NOT_CONFIGURED`, not this code. A `jpg` id needs its own `encode.formats.jpg`, and `encode.flatten.formats` must name it or transparent pixels turn black; naming it there changes its signature, so its previews regenerate |
-| `RESIZE_CONFIG_INVALID` | `false` | The config is malformed, and the message names the part: a config (or config file) that is not an object, a `storage` section without a driver name, an empty or whitespace-only `rootDir` or `privateRootDir` of local storage (also from `new LocalFsStorage()`, at construction: `''` would resolve to the working directory, and `'.'` says that on purpose; `publicBaseUrl: ''` stays valid), a `storage` or `queues` driver name the Resizer does not have (not `'local'` / `'s3'` or `'database'` / `'sqs'`, nor a name in its `drivers`; checked when the Resizer first reads that section, so for a config file on first use or in `verify()`, and a disabled worker never checks it: it logs a `warn`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1), a `database` section of `createResizer` without driver `'mongo'` (or a registered one), a `'mongo'` `database` section whose `connection` is not a Mongoose connection (`mongoose` itself is refused: pass `mongoose.connection`) or whose `mediaModel` has no `findById` and `findOneAndUpdate` functions, a `'database'` queue in a `createResizer` config without a `database` section, a `queues` map that is not an object of names, a `queues` entry with a blank name or without a `driver`, an SQS entry without `queueUrl`, two SQS entries with the same `queueUrl`, a `queue` that is neither a queue name nor `false`, a process-wide section (`queues`, `worker`, `coordination`) outside `src/config/resize.ts` (in another file, or in the `config` option), a `worker` section that is not an object or whose `enabled` (boolean), `sharpConcurrency` (positive integer) or `sharpCache` (boolean) has the wrong type (each key is optional and defaults), an unknown `worker` key (e.g. a misspelled `sharpConcurency`), an `engine` or `decoders` key in a config (each is an option, in code), or image settings of the wrong type (`upload.verify`, `maxSize`, `animated`, `encode.formats`, `encode.flatten`, `encode.sharpen`, `limits`, `concurrency`; `limits.processingTimeoutSeconds` above 3600 too, the longest Sharp accepts), a `cleanup` that is not a boolean (as a config key, or as the option of `new Resizer`, `createResizer` or `new FrameworkResizer`, which throws at construction), or a `stopBeforeTimeoutMs` of `createSqsHandler()` below its least — fix what the message names. A config file fails on first use or `verify()`; a config object passed in code, at construction (a config function: at first use), except an unregistered `queues` or `database` driver name in it and what a driver checks in its own section (the `'mongo'` `connection` and `mediaModel`, say), which are reported on first use or `verify()` (an unregistered `storage` driver in it throws at construction) |
+| `RESIZE_CONFIG_INVALID` | `false` | The config is malformed, and the message names the part: a config (or config file) that is not an object, a `storage` section without a driver name, an empty or whitespace-only `rootDir` or `privateRootDir` of local storage (also from `new LocalFsStorage()`, at construction: `''` would resolve to the working directory, and `'.'` says that on purpose; `publicBaseUrl: ''` stays valid), a `storage` or `queues` driver name the Resizer does not have (not `'local'` / `'s3'` or `'database'` / `'sqs'`, nor a name in its `drivers`; checked when the Resizer first reads that section, so for a config file on first use or in `verify()`, and a disabled worker never checks it: it logs a `warn`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1), a `database` section of `createResizer` without driver `'mongo'` (or a registered one), a `'mongo'` `database` section whose `connection` is not a Mongoose connection (`mongoose` itself is refused: pass `mongoose.connection`) or whose `mediaModel` has no `findById` and `findOneAndUpdate` functions, a `'database'` queue in a `createResizer` config without a `database` section, a `queues` map that is not an object of names, a `queues` entry with a blank name or without a `driver`, an SQS entry without `queueUrl`, two SQS entries with the same `queueUrl`, a `queue` that is neither a queue name nor `false`, a process-wide section (`queues`, `worker`, `coordination`) outside `src/config/resize.ts` (in another file, or in the `config` option), a `worker` section that is not an object or whose `enabled` (boolean), `sharpConcurrency` (positive integer) or `sharpCache` (boolean) has the wrong type (each key is optional and defaults), a `worker.stopGraceMs` (or `runWorker`'s `stopGraceMs`) that is not a non-negative integer of at most 2147483647, an unknown `worker` key (e.g. a misspelled `sharpConcurency`), an `engine` or `decoders` key in a config (each is an option, in code), or image settings of the wrong type (`upload.verify`, `maxSize`, `animated`, `encode.formats`, `encode.flatten`, `encode.sharpen`, `limits`, `concurrency`; `limits.processingTimeoutSeconds` above 3600 too, the longest Sharp accepts), a `cleanup` that is not a boolean (as a config key, or as the option of `new Resizer`, `createResizer` or `new FrameworkResizer`, which throws at construction), or a `stopBeforeTimeoutMs` of `createSqsHandler()` below its least — fix what the message names. A config file fails on first use or `verify()`; a config object passed in code, at construction (a config function: at first use), except an unregistered `queues` or `database` driver name in it and what a driver checks in its own section (the `'mongo'` `connection` and `mediaModel`, say), which are reported on first use or `verify()` (an unregistered `storage` driver in it throws at construction) |
 | `RESIZE_CONFIG_MEDIA_MODEL_MISSING` | — | ``resize config: `mediaModelName` is required``: set it in the host `src/config/resize.ts` (or the `configName` file named in the message). It is thrown when the file is read, so every call fails, `uploadOriginal()` too |
 | `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` | — | `mediaModelName` does not match a registered host model. `FrameworkMediaStore` looks the model up on each use, so `verify()` (which a worker runs at start) and the first call that reads or writes the media model throw it, such as `generate()` or `invalidate()`. `uploadOriginal()` does not use the model and still succeeds — fix the name in the config file the message names |
 | `RESIZE_CONFIG_QUEUE_INVALID` | — | The queue timing is invalid (`leaseMs`, `idlePollMs` and `taskTimeoutMs` can be at most 2147483647, the longest a timer can wait) — fix the key the message names (in `queues.<name>` of `src/config/resize.ts` or of a `createResizer` config, or the task queue's `timing` / `getTiming`; for a builder route of a `RoutingTaskQueue`, the router's `getTiming` option). A config file fails on first use with the rest of the file. A task queue's own timing is checked per queue name: `verify()` rejects for the Resizer's own queue, worker start for each queue it consumes, and each call on the name fails it (`prewarm()` reports `RESIZE_ENQUEUE_INTERNAL_ERROR`, not retryable; `resolve()` logs it once per queue name, on the first read of that queue, and serves stored previews). It is no longer logged when the Resizer starts |
@@ -2778,6 +2808,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | Sharp's `timeout: …% complete` as the cause of a `variant … failed` warning | a `rasterToSharp` chain in a `variantStep` ran past `limits.processingTimeoutSeconds`, and only that variant failed. A slow resize or encode gets the same text, so the warning does not say which. On a worker the task then retries and, after `maxAttempts`, is dead-lettered into the cooldown (`coordination.cooldownMs`) — for a step: make it cheaper, or give the chain its own `.timeout({ seconds })` (`0` turns it off); for a resize or encode: raise the limit |
 | `resize worker: task … is dead (…)` at `error` | the task was dead-lettered; the line holds the code, the reason (`last attempt`, `not retryable`, `delivered more often than maxAttempts`) and the cause — fix the cause first, then the next read after `coordination.cooldownMs` queues the media again. The line is one line; the error goes to your logger as the second argument, and what it prints is your logger's. A logger that formats its first argument itself (pino, or a wrapper around `console.error`) can still treat a `%` in a cause as a placeholder, and Winston, the framework's logger included, leaves the error out of an entry whose line holds a sequence such as `%c3` or `%s` |
 | the warning `resize worker: the … observers of task … did not settle within … ms` | a task observer (`afterTaskComplete`, `onTaskFailed` or `onTaskDeadLettered`) was still running after `taskTimeoutMs`, or, once the worker was stopping, 5 s after the later of the stop and the task's end (the line says which). The task's state stands, the worker goes on, and the tap keeps running beside the next task — fix the tap |
+| the warning `resize worker: task … was still running at the stop deadline …` | the task's work outlasted `stopGraceMs` after a stop: the task was detached, so the delivery counts as an attempt and its claim waits out its lease. The `warn` lines `… uploaded preview(s) are not recorded: storage refs …` and `… file(s) are not deleted: storage refs …` that may follow name the files it left in storage (see [Stopping a worker](#stopping-a-worker)) — raise `stopGraceMs`, honour `meta.signal` in slow steps, or lower the work per task |
 | a preview URL fails while a read calls that preview ready, neither stale nor missing | its file was deleted, usually by a sweep without the age rule: a read never checks storage, so nothing renders it again — call `invalidate()` on that media, and the next read or `prewarm()` queues its previews again. Then fix the sweep: list objects first, read rows after, and delete only objects older than a day and more than twice `taskTimeoutMs` |
 | a variant stays missing for ~10 min after its task was dead-lettered | `coordination.cooldownMs` (default 600000): the dead task holds the gate of its media, pipeline and queue until the cooldown ends, so reads queue nothing and `prewarm()` reports `RESIZE_TASK_IN_FLIGHT` (SQS: `RESIZE_ENQUEUE_LOCK_CONTENDED`) — fix the cause in the logs first |
 | `TS2305` or `TS2724` on `FrameworkStorageConfig`, `FrameworkLocalStorageConfig` or `FrameworkS3StorageConfig` (TypeScript may suggest `FrameworkWorkerConfig`, which is another type) | these aliases are removed — import `StorageConfig`, `LocalStorageConfig` or `S3StorageConfig`, the same types under their core names, from the same entry |
