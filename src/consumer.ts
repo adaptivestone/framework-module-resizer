@@ -447,14 +447,17 @@ export class Consumer {
     // Race the handler against taskTimeoutMs: one hung I/O call must not wedge the worker (the
     // heartbeat would keep renewing it forever). The handler's rejection is always handled, so a
     // detached handler that settles after a timeout never becomes an unhandled rejection.
-    let handlerError: unknown;
-    let ok = false;
-    let rendered: unknown;
+    let handlerOk = false;
+    let handlerRejection: unknown;
+    let handlerRendered: unknown;
     let timedOut = false;
+    // The stop had come when the timeout fired: the timeout only ended the wait for a stopped task.
+    let stoppedFirst = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
         timedOut = true;
+        stoppedFirst = signal.aborted;
         resolve();
       }, taskTimeoutMs);
     });
@@ -462,11 +465,12 @@ export class Consumer {
       await Promise.race([
         handle(toLeasedTask(task), { signal: taskController.signal }).then(
           (result) => {
-            ok = true;
-            rendered = (result as { rendered?: unknown } | undefined)?.rendered;
+            handlerOk = true;
+            handlerRendered = (result as { rendered?: unknown } | undefined)
+              ?.rendered;
           },
           (err) => {
-            handlerError = err;
+            handlerRejection = err;
           },
         ),
         timeout,
@@ -478,6 +482,11 @@ export class Consumer {
       clearInterval(heartbeat);
       signal.removeEventListener('abort', onShutdown);
     }
+    // The outcome is read once, as the race ended: a handler that settles after a timeout must not
+    // change the branch below.
+    const ok = handlerOk;
+    const handlerError = handlerRejection;
+    const rendered = handlerRendered;
     ended = true;
     if (timedOut) {
       // Abort at once: the handler must not wait behind a pending gate call. A timed-out handler
@@ -523,7 +532,7 @@ export class Consumer {
     await this.#within(gateCalls, gateDeadline);
     settled = true;
 
-    if (timedOut) {
+    if (timedOut && !stoppedFirst) {
       await this.#finish(
         task,
         coordination,
@@ -559,8 +568,10 @@ export class Consumer {
         );
       }
     } else if (signal.aborted && !notRetryable(handlerError)) {
-      // Stopped by the shutdown, not by its own failure: not an attempt. A non-retryable error
-      // still dead-letters: the task proved it can never succeed before the shutdown stopped it.
+      // Stopped by the shutdown, not by its own failure: not an attempt. A stop that came before
+      // the task's timeout is a give-back too: the timeout only ended the wait for a stopped task.
+      // A non-retryable error still dead-letters: the task proved it can never succeed before the
+      // shutdown stopped it.
       await this.#giveBackAtShutdown(task, coordination, {
         gateDeadline,
         run,
