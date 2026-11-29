@@ -7197,22 +7197,33 @@ describe('cleanup after the persist', () => {
     );
   });
 
-  test("generate() judges a refused variant with the fresh document's dimensions after the original was replaced", async () => {
+  /**
+   * Another call replaced the original of `w` with one of `size` and stored its fresh 20x20 row:
+   * the media store now holds only that.
+   */
+  function replacedByWinner(
+    w: ReturnType<typeof cleanupWorld>,
+    size: { width: number; height: number },
+  ): void {
+    const winner = stampFresh(
+      mediaDoc({
+        original: { storageRef: { key: 'uploads/new' }, ...size },
+        previews: [staleRow(variant(), { bucket: 'previews', key: 'x' })],
+      }),
+      { config: base.config },
+    );
+    w.doc.original = winner.original;
+    w.doc.previews = winner.previews;
+  }
+
+  test("generate() judges a refused or left-out variant with the fresh document's dimensions after the original was replaced", async () => {
     for (const size of [dims, { width: 80, height: 60 }]) {
+      // The replace: the caller's copy, loaded before, holds a stale 20x20 row, and the store
+      // refuses the replace.
       const w = cleanupWorld({ previews: [staleRow()] });
-      // The caller's copy was loaded before another call replaced the original with one of `size`
-      // and stored its fresh 20x20 row: the store refuses this call's replace.
       const callerCopy = structuredClone(w.doc);
       w.store.replacePreviews = async () => {
-        const winner = stampFresh(
-          mediaDoc({
-            original: { storageRef: { key: 'uploads/new' }, ...size },
-            previews: [staleRow(variant(), { bucket: 'previews', key: 'x' })],
-          }),
-          { config: base.config },
-        );
-        w.doc.original = winner.original;
-        w.doc.previews = winner.previews;
+        replacedByWinner(w, size);
         return { stored: [], removed: [] };
       };
       const result = await new Processor(w.deps).generate({
@@ -7222,6 +7233,45 @@ describe('cleanup after the persist', () => {
       // The fresh read shows the variant fresh, whatever the new original's size.
       assert.deepEqual(result, { created: [], failed: 0 }, `${size.width}`);
       assert.deepEqual(w.deleted, [w.uploads[0].key]);
+
+      // The append: the caller's copy, loaded before, holds no row of 20x20, and the store leaves
+      // the append out, since the winner's row holds the identity.
+      const a = cleanupWorld({});
+      const appendCopy = structuredClone(a.doc);
+      replacedByWinner(a, size);
+      const appended = await new Processor(a.deps).generate({
+        media: appendCopy,
+        sizes: [{ width: 20, height: 20 }],
+      });
+      assert.deepEqual(appended, { created: [], failed: 0 }, `${size.width}`);
+      assert.deepEqual(a.deleted, [a.uploads[0].key]);
+      assert.ok(
+        a.logs.warn.some((args) =>
+          /already stored by another worker/.test(String(args[0])),
+        ),
+      );
+    }
+  });
+
+  test("the worker's coverage judges the fresh read with its original's dimensions after the original was replaced", async () => {
+    for (const size of [dims, { width: 80, height: 60 }]) {
+      // The original is replaced and the winner's row stored while this task renders, so its
+      // replace is refused (or its append left out).
+      const w = cleanupWorld({ previews: [staleRow()] });
+      w.store.replacePreviews = async () => {
+        replacedByWinner(w, size);
+        return { stored: [], removed: [] };
+      };
+      await new Processor(w.deps).processTask(task({ previews: [variant()] }));
+      assert.deepEqual(w.deleted, [w.uploads[0].key], `${size.width}`);
+
+      const a = cleanupWorld({});
+      a.store.appendPreviews = async () => {
+        replacedByWinner(a, size);
+        return [];
+      };
+      await new Processor(a.deps).processTask(task({ previews: [variant()] }));
+      assert.deepEqual(a.deleted, [a.uploads[0].key], `${size.width}`);
     }
   });
 

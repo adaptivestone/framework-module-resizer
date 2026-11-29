@@ -17,6 +17,7 @@
 import type { Catalog } from './catalog.ts';
 import type { MediaStore, ReplacedPreviews } from './contracts/media.ts';
 import { ResizeGenerateError, ResizeSetupError } from './errors.ts';
+import { storedDims } from './freshness.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import {
   canonicalizeFilterValue,
@@ -591,7 +592,13 @@ export class PreviewRecorder {
         refused.push(...leftOut.map(identity));
       } else {
         const recorded = catalog.storedIdentities(reloaded, scope);
-        const fresh = catalog.freshIdentities(reloaded, scope, originDims);
+        // Judged as a read judges it, by the reloaded original's stored dimensions when it has
+        // them: the original may have been replaced since the render started.
+        const fresh = catalog.freshIdentities(
+          reloaded,
+          scope,
+          storedDims(reloaded.original) ?? originDims,
+        );
         const duplicates = leftOut.filter((p) => fresh.has(identity(p)));
         const others = leftOut.filter(
           (p) => !fresh.has(identity(p)) && recorded.has(identity(p)),

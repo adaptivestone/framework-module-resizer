@@ -831,7 +831,8 @@ export class Processor {
       fresh,
     );
     // A gone media counts none: its rows were never counted. The fresh read is judged as a read
-    // judges it, by its own original's stored dimensions: the original may have been replaced.
+    // judges it, by its own original's stored dimensions when it has them (the original may have
+    // been replaced), else by the dimensions this call signed with.
     if (refused.size > 0 && fresh !== null) {
       const now = fresh
         ? catalog.freshIdentities(
@@ -1131,7 +1132,8 @@ export class Processor {
     }
     // After a refused write (or an append the store left out unexplained) the stored rows may have
     // changed under this task, so only that read counts: the rows at task start and those this
-    // delivery stored may be gone.
+    // delivery stored may be gone. It is judged as a read judges it, by the read original's stored
+    // dimensions when it has them: the original may have been replaced.
     const covered = catalog.freshIdentities(
       {
         original: refreshed.original,
@@ -1145,7 +1147,7 @@ export class Processor {
               ],
       },
       scope,
-      originDims,
+      storedDims(refreshed.original) ?? originDims,
     );
     const missing = requested.filter(
       (preview) => !covered.has(catalog.identity(scope, preview)),
