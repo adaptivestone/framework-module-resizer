@@ -1,8 +1,117 @@
 # Upgrading `@adaptivestone/framework-module-resize`
 
 Read the section for the version you are on, and every section above it, in order from the bottom up:
-a host on 0.2.x reads both. This file says what a host may have to do. Every change is in the
+a host on 0.2.x reads all three. This file says what a host may have to do. Every change is in the
 [changelog](./CHANGELOG.md).
+
+## From 0.4.x to 0.5.0
+
+Stored previews do not regenerate on this upgrade, and nothing migrates. Deploy the API and the
+workers together.
+
+### Before you run `npm i`
+
+**Grant `s3:DeleteObject`** on `bucketPublic` to every role that runs the API (`generate()`,
+`deleteMedia()`), a worker or the push delivery function, and on `bucketPrivate` too if you call
+`deleteMedia({ originals: 'delete' })`. Cleanup is on by default, and without the grant each delete
+fails: it is logged as a `warn` ("could not delete the preview file …; it stays in storage"), the
+file stays, `generate()` returns its ref in `undeleted`, and `deleteMedia()` returns it in `failed`.
+Nothing else fails. See `S3Storage` under [Drivers](./README.md#drivers).
+
+**A host that copies `previews` between documents**, or adopts a preview as another media's
+original, sets `cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
+sees one media only, so the module would delete a file another document still names. See
+[Deleting files](./README.md#deleting-files).
+
+**A custom storage driver implements `delete` only if every upload returns a ref no other upload
+returns.** A driver that names files by their bytes must not implement it. Without `delete`, cleanup
+stays off for that storage, `verify()` warns once, and `deleteMedia()` throws
+`RESIZE_STORAGE_DELETE_MISSING`. See the `ResizeStorage` contract under
+[Drivers](./README.md#drivers).
+
+Then upgrade, and go through the rest of this list:
+
+```bash
+npm i @adaptivestone/framework-module-resize
+```
+
+### Files the module deletes
+
+- **Remove a tap that deletes `row.storageRef`.** `onPreviewReplaced` now fires after the cleanup,
+  so such a tap deletes a file that is already gone: harmless through `storage.delete`, where a
+  missing object is success, but useless. The same goes for code that deletes the refs of
+  `GenerateResult.replaced`. Keep them only with `cleanup: false` or a storage without `delete`.
+- **Keep a sweep**, with its age rule, for the files a crash, a failed delete, a failed fresh read
+  or a task detached at a stop deadline leaves: see **A sweep** under
+  [Deleting files](./README.md#deleting-files).
+- **`invalidate()` is unchanged.** For a live media, delete each ref it returns with
+  `await resizer.storage.delete?.(ref)`. `delete` is optional on `ResizeStorage`, so write the `?.`:
+  a strict host fails to compile without it (TS2722). A storage without `delete` keeps the files,
+  and the host deletes them with its own client.
+- **To delete a media,** delete the document, then call `deleteMedia({ media })` with the copy you
+  loaded before. While the document exists it throws `RESIZE_MEDIA_STILL_EXISTS` and deletes
+  nothing. It keeps the original unless you pass `originals: 'delete'`. See **Deleting a media**
+  under [Operations](./README.md#operations).
+- **A log filter or alert on the `info` line for replaced rows** must match the shorter line: it no
+  longer ends "; their files are not deleted", and reads
+  `resize: replaced <n> outdated preview(s) of media <id>: storage refs <refs>`.
+- **`generate()` counts a variant the media store refused in `failed`** (a late replace, or an
+  appended row left out when the reload that would tell why fails), unless its fresh read shows the
+  variant fresh. So it can throw `ResizeGenerateError` where 0.4 returned: an upload handler that
+  already catches `ResizeError` needs no change.
+- **Three host rules:**
+  - keep the media model's reads on the primary (Mongoose's default) in every process that runs the
+    module: a lagging secondary can let the cleanup delete a file a row still names;
+  - call `deleteMedia()`, and `generate()` for a media that already has previews, outside a
+    database transaction: a deleted file does not come back when the transaction aborts;
+  - never adopt a preview's own file as an original: copy it to a new key and adopt the copy.
+
+### Late writes
+
+- **`MongoMediaStore` refuses a late replace:** one over rows whose `origin` or `encodeSig` changed
+  since its render started (for `generate()`, since the copy the caller passed) writes nothing, and
+  logs a `warn` ("resize: the media store refused to replace …"). No host change. A custom
+  `MediaStore` may honour `replacePreviews`' new `opts.expected`; one that ignores it keeps 0.4
+  behaviour. See **Late writes** under [Deleting files](./README.md#deleting-files).
+- **A custom model-shaped `MongoMediaModel`** gets `strictQuery: false` in the options of
+  `replacePreviews` (which `invalidate()` uses) and of every append write, where only the dimension
+  write had it. With `expected` (every replace of the worker and `generate()`), the replace's filter
+  also holds `$nor`, `$elemMatch` and `$nin` on `previews` beside `_id`. Accept them; a Mongoose
+  model needs nothing. See **`mongoParts`** under [Drivers](./README.md#drivers).
+
+### Stopping a worker
+
+- **A task stopped before its timeout is now given back**, with or without `stopGraceMs`: one whose
+  `taskTimeoutMs` runs out after the stop no longer fails with `RESIZE_TASK_TIMEOUT`, which counted
+  an attempt. On Mongo, `release` takes the attempt back; SQS counts every receive, a give-back
+  too.
+- **`worker.stopGraceMs` is opt-in** (`runWorker({ stopGraceMs })` without the framework): unset,
+  nothing else changes. It takes 0 to 2147483647 (`RESIZE_CONFIG_INVALID` otherwise, from the config
+  file and from `runWorker()`); `0` detaches whatever still runs at once. A task still running at
+  the deadline is detached and keeps its counted attempt, so size it with `maxAttempts` in mind. A
+  detached task fires no task observer and counts no `resize.task` outcome; a call already in
+  progress then still finishes. The deadline bounds a started worker: a stop during its start checks
+  waits for them. Give the container a stop timeout of at least `stopGraceMs` + 10 s. See
+  [Stopping a worker](./README.md#stopping-a-worker).
+- **A step may honour `meta.signal`.** `meta.signal` aborts only at a worker stop; it is `undefined`
+  in `generate()` and under push delivery.
+
+### New, optional
+
+- **`serveStale: false`** on a pipeline replaces the 0.4.1 `formatPublicUrls` tap that dropped stale
+  entries: remove that tap. See
+  [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
+- **`accept`** on `uploadOriginal()` narrows the upload rules for one call: see
+  [Stored originals](./README.md#stored-originals-svg-and-namespace). **S3 `cacheControl`** sets
+  the `Cache-Control` of public objects, for objects uploaded after the change: see `S3Storage`
+  under [Drivers](./README.md#drivers).
+- **`MediaInput`:** `resolve`, `prewarm`, `generate`, `invalidate`, `deleteMedia` and
+  `isCatalogCovered` take a hydrated or lean document. Drop `as MediaLike` casts, which still
+  compile. The `media` of `ResolveOpts`, `PrewarmOpts`, `GenerateOpts` and `InvalidateOpts` is now a
+  `MediaInput`, so code that reads `opts.media` from these types as a `MediaLike` (a wrapper typed
+  `(opts: ResolveOpts)` that reads `opts.media.original?.width` as `number | undefined`, say) stops
+  compiling: narrow the value, or keep a `MediaLike` variable of its own. See
+  [Without the framework](./README.md#without-the-framework).
 
 ## From 0.3.x to 0.4.0
 
