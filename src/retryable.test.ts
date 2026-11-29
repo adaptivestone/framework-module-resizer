@@ -141,6 +141,15 @@ const generate = async (input = {}, parts = {}) => {
     ...input,
   });
 };
+// deleteMedia() of media m, whose document the load finds or not, on a storage with or without
+// delete().
+const deleteMedia = (stored: MediaLike | null, withDelete = true) =>
+  new Resizer({
+    name: `r${++names}`,
+    logger: silentLogger,
+    storage: memoryStorage({ withDelete }).storage,
+    media: fakeMedia({ load: async () => stored }),
+  }).deleteMedia({ media: { id: 'm' } });
 // fs: a root with a symlink out of it. s3: a client that answers nothing.
 const root = await mkdtemp(join(tmpdir(), 'retryable-'));
 const outside = await mkdtemp(join(tmpdir(), 'retryable-out-'));
@@ -442,6 +451,16 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     () => upload(png, { config: { limits: { sourcePixels: 1 } } }),
   ],
   [
+    'RESIZE_ORIGINAL_TOO_SMALL',
+    false,
+    () =>
+      uploader(createDecoderSet()).upload({
+        body: png,
+        visibility: 'private',
+        accept: { minWidth: 65 },
+      }),
+  ],
+  [
     'RESIZE_ORIGINAL_DAMAGED',
     false,
     () => upload(cutJpeg, { config: { upload: { verify: 'decode' } } }),
@@ -486,6 +505,16 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
       }),
   ],
   [
+    'RESIZE_UPLOAD_ACCEPT_INVALID',
+    false,
+    () =>
+      uploader(createDecoderSet()).upload({
+        body: png,
+        visibility: 'private',
+        accept: { formats: ['jpg'] },
+      }),
+  ],
+  [
     'RESIZE_ORIGINAL_DOWNLOAD_FAILED',
     true,
     () =>
@@ -502,6 +531,10 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     true,
     () => upload(png, { storage: { upload: async () => null } }),
   ],
+  // deleteMedia(), outside the task path. true: a call after the document is deleted succeeds;
+  // false: the same storage never gains delete().
+  ['RESIZE_MEDIA_STILL_EXISTS', true, () => deleteMedia({ id: 'm' })],
+  ['RESIZE_STORAGE_DELETE_MISSING', false, () => deleteMedia(null, false)],
 ];
 for (const [code, retryable, trigger] of rows) {
   test(`${code} is retryable: ${retryable}`, async () => {

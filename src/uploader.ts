@@ -221,6 +221,73 @@ async function identifyOriginal(
   };
 }
 
+/** The narrowing rules of one upload's `accept`, each one set. */
+interface AcceptRules {
+  formats?: OriginalFormat[];
+  maxBytes?: number;
+  minWidth?: number;
+  minHeight?: number;
+}
+
+/**
+ * The rules one upload's `accept` adds within `upload.*`, with each key left out or null dropped.
+ * An `accept` that could widen the config, or that is malformed, is a wrong call, not a wrong file:
+ * a setup error, thrown before the bytes are read. An unknown key, or an object that is not plain
+ * (a Map, a class instance), is refused too: a misspelt rule must not narrow nothing in silence.
+ */
+function acceptRules(accept: unknown, config: ResizeConfig): AcceptRules {
+  if (accept === null || accept === undefined) {
+    return {};
+  }
+  const invalid = (message: string): ResizeSetupError =>
+    new ResizeSetupError(`resize uploadOriginal: ${message}`, {
+      code: 'RESIZE_UPLOAD_ACCEPT_INVALID',
+      retryable: false,
+    });
+  const proto =
+    typeof accept === 'object' ? Object.getPrototypeOf(accept) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
+    throw invalid('accept must be a plain object');
+  }
+  const known = ['formats', 'maxBytes', 'minWidth', 'minHeight'];
+  const unknown = Object.keys(accept).find((key) => !known.includes(key));
+  if (unknown !== undefined) {
+    throw invalid(
+      `accept has an unknown key '${unknown}': use formats, maxBytes, minWidth or minHeight`,
+    );
+  }
+  const given = accept as Record<string, unknown>;
+  const rules: AcceptRules = {};
+  const { formats } = given;
+  if (formats !== null && formats !== undefined) {
+    if (
+      !Array.isArray(formats) ||
+      formats.length === 0 ||
+      formats.some((id) => typeof id !== 'string')
+    ) {
+      throw invalid('accept.formats must be a non-empty list of format ids');
+    }
+    const unlisted = formats.find((id) => !config.upload.formats.includes(id));
+    if (unlisted !== undefined) {
+      throw invalid(
+        `accept.formats holds '${unlisted}', which upload.formats does not list`,
+      );
+    }
+    rules.formats = formats;
+  }
+  for (const key of ['maxBytes', 'minWidth', 'minHeight'] as const) {
+    const n = given[key];
+    if (n === null || n === undefined) {
+      continue;
+    }
+    if (!(Number.isSafeInteger(n) && (n as number) > 0)) {
+      throw invalid(`accept.${key} must be a positive safe integer`);
+    }
+    rules[key] = n as number;
+  }
+  return rules;
+}
+
 export interface UploaderDeps {
   storage: ResizeStorage;
   decoders: DecoderSet;
@@ -289,13 +356,21 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_VISIBILITY_INVALID' },
       );
     }
+    const config = this.#config;
+    const accept = acceptRules(opts.accept, config);
     const body = asBuffer(opts.body);
     if (body.byteLength === 0) {
       throw new ResizeOriginalError('resize uploadOriginal: body is empty', {
         code: 'RESIZE_ORIGINAL_EMPTY',
       });
     }
-    const config = this.#config;
+    // First, so the message names the call's own limit rather than the config's.
+    if (accept.maxBytes !== undefined && body.byteLength > accept.maxBytes) {
+      throw new ResizeOriginalError(
+        `resize uploadOriginal: body exceeds accept.maxBytes (${accept.maxBytes})`,
+        { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
+      );
+    }
     if (body.byteLength > config.upload.maxBytes) {
       throw new ResizeOriginalError(
         `resize uploadOriginal: body exceeds upload.maxBytes (${config.upload.maxBytes})`,
@@ -318,6 +393,25 @@ export class Uploader {
         `resize uploadOriginal: format ${measured.format} is disabled by upload.formats`,
         { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
       );
+    }
+    if (accept.formats && !accept.formats.includes(measured.format)) {
+      throw new ResizeOriginalError(
+        `resize uploadOriginal: format ${measured.format} is not in accept.formats`,
+        { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
+      );
+    }
+    // The rounded upright size the Original records, so a refusal matches the stored dimensions.
+    for (const [key, side] of [
+      ['minWidth', measured.width],
+      ['minHeight', measured.height],
+    ] as const) {
+      const least = accept[key];
+      if (least !== undefined && side < least) {
+        throw new ResizeOriginalError(
+          `resize uploadOriginal: image ${measured.width}x${measured.height} is under accept.${key} (${least})`,
+          { code: 'RESIZE_ORIGINAL_TOO_SMALL' },
+        );
+      }
     }
     if (opts.visibility === 'public') {
       this.#checkPublic(measured, 'uploadOriginal');

@@ -581,6 +581,75 @@ test("a task's signal does not stop a variant's steps or its encode: only the en
   assert.deepEqual(signals, [controller.signal]);
 });
 
+test('the step metas carry the stop signal: it aborts at the stop, not when the task signal aborts at a timeout', async () => {
+  const task = new AbortController();
+  const stop = new AbortController();
+  let before: AbortSignal | undefined;
+  let variant: AbortSignal | undefined;
+  await runBeforeSteps(
+    solid(20, 10, [1, 2, 3]),
+    [
+      (r, m) => {
+        before = m.signal;
+        return r;
+      },
+    ],
+    {
+      media: { id: 'm1' },
+      source: encodeOptions().source,
+      ctx: {},
+      signal: stop.signal,
+    },
+  );
+  await encodeVariant(
+    solid(20, 10, [1, 2, 3]),
+    variantPlan(sizePlan(20, 10), 'webp'),
+    {
+      ...encodeOptions([
+        (r, m) => {
+          variant = m.signal;
+          return r;
+        },
+      ]),
+      signal: task.signal,
+      stop: stop.signal,
+    },
+  );
+  assert.equal(before, stop.signal);
+  assert.equal(variant, stop.signal);
+  task.abort();
+  assert.equal(variant?.aborted, false);
+  stop.abort();
+  assert.equal(variant?.aborted, true);
+});
+
+test('without a stop signal a step meta has none', async () => {
+  let before: unknown = 'unset';
+  let variant: unknown = 'unset';
+  await runBeforeSteps(
+    solid(20, 10, [1, 2, 3]),
+    [
+      (r, m) => {
+        before = m.signal;
+        return r;
+      },
+    ],
+    { media: { id: 'm1' }, source: encodeOptions().source, ctx: {} },
+  );
+  await encodeVariant(
+    solid(20, 10, [1, 2, 3]),
+    variantPlan(sizePlan(20, 10), 'webp'),
+    encodeOptions([
+      (r, m) => {
+        variant = m.signal;
+        return r;
+      },
+    ]),
+  );
+  assert.equal(before, undefined);
+  assert.equal(variant, undefined);
+});
+
 /** Marks straight [200, 100, 50, 51] premultiplied, as [40, 20, 10, 51]: `resize` may do that. */
 function premultiplyingEngine(resultInfo: Partial<RasterInfo> = {}) {
   const encodes: Raster[] = [];

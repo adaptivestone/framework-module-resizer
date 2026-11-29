@@ -32,6 +32,7 @@ import {
   fakeMedia,
   MemoryTaskQueue,
   memoryLocks,
+  memoryStorage,
   PlainTaskQueue,
   recordingMetrics,
 } from './testHelpers/fakes.ts';
@@ -561,6 +562,7 @@ describe('ports', () => {
       logger,
       storage,
       media: fakeMedia(),
+      cleanup: false,
       config: makeImageConfig({
         upload: { maxBytes: 11 },
         limits: { sourceBytes: 10 },
@@ -579,6 +581,7 @@ describe('ports', () => {
       logger,
       storage,
       media: fakeMedia(),
+      cleanup: false,
       config: makeImageConfig({
         upload: { maxBytes: 10 },
         limits: { sourceBytes: 10 },
@@ -588,9 +591,86 @@ describe('ports', () => {
     assert.deepEqual(warnings, []);
     resetResizerForTests();
 
-    const defaults = new Resizer({ logger, storage, media: fakeMedia() });
+    const defaults = new Resizer({
+      logger,
+      storage,
+      media: fakeMedia(),
+      cleanup: false,
+    });
     await defaults.verify();
     assert.deepEqual(warnings, []);
+  });
+
+  test('verify() warns once when cleanup is on and the storage has no delete', async () => {
+    const warnings: unknown[] = [];
+    const logger = { ...silent, warn: (line: unknown) => warnings.push(line) };
+    const noDelete = (opts: Partial<ResizerOptions> = {}) =>
+      new Resizer({
+        logger,
+        storage: memoryStorage().storage,
+        media: fakeMedia(),
+        ...opts,
+      });
+
+    const on = noDelete();
+    await on.verify();
+    await on.verify();
+    assert.equal(warnings.length, 1);
+    const [line] = warnings;
+    assert.match(String(line), /has no delete/);
+    assert.match(String(line), /cleanup: false/);
+    resetResizerForTests();
+
+    warnings.length = 0;
+    await noDelete({ cleanup: false }).verify();
+    resetResizerForTests();
+    await noDelete({
+      config: { ...makeImageConfig(), cleanup: false },
+    }).verify();
+    resetResizerForTests();
+    assert.deepEqual(warnings, []);
+
+    await noDelete({
+      cleanup: true,
+      config: { ...makeImageConfig(), cleanup: false },
+    }).verify();
+    assert.equal(warnings.length, 1);
+    resetResizerForTests();
+
+    warnings.length = 0;
+    await noDelete({
+      storage: memoryStorage({ withDelete: true }).storage,
+    }).verify();
+    assert.deepEqual(warnings, []);
+  });
+
+  test('a cleanup that is not a boolean is RESIZE_CONFIG_INVALID, as an option and as a config key', () => {
+    const invalidCleanup = (e: unknown) =>
+      e instanceof ResizeConfigError &&
+      e.code === 'RESIZE_CONFIG_INVALID' &&
+      /`cleanup` must be true or false/.test(e.message);
+    assert.throws(
+      () =>
+        new Resizer({
+          logger: silent,
+          storage,
+          media: fakeMedia(),
+          cleanup: 'false' as never,
+        }),
+      invalidCleanup,
+    );
+    assert.throws(
+      () =>
+        new Resizer({
+          logger: silent,
+          storage,
+          media: fakeMedia(),
+          config: { ...makeImageConfig(), cleanup: 1 as never },
+        }),
+      invalidCleanup,
+    );
+    // Neither claimed the name.
+    assert.deepEqual(listResizers(), []);
   });
 
   test('verify() rejects a media store without replacePreviews', async () => {

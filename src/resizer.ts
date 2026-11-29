@@ -7,6 +7,7 @@
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
+import { deleteRefs, hasDelete, refKey } from './cleanup.ts';
 import defaultResizeConfig, { defaultCoordination } from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
@@ -25,12 +26,17 @@ import {
 import { createDecoderSet, type DecoderSet } from './decoderSet.ts';
 import { Dispatcher } from './dispatcher.ts';
 import { createEngine, verifyEngine } from './engineCheck.ts';
-import { ResizeSetupError } from './errors.ts';
+import {
+  ResizeConfigError,
+  ResizeMediaError,
+  ResizeSetupError,
+} from './errors.ts';
 import { firstTime, logNeverThrow, messageText } from './helpers/log.ts';
 import { HookBus } from './hooks.ts';
+import { previewScope, requireMediaId } from './images.ts';
 import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { requireReplacePreviews } from './previewRecorder.ts';
+import { describeRef, requireReplacePreviews } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
 import { prewarmFailure, Reader } from './reader.ts';
 import { Registry } from './registry.ts';
@@ -44,6 +50,8 @@ import type {
   GenerateResult,
   InvalidateOpts,
   LazyPart,
+  MediaInput,
+  MediaLike,
   Original,
   PrewarmOpts,
   PrewarmResult,
@@ -98,6 +106,9 @@ export interface ResizerOptions {
   engine?: ImageEngine; // resizes and encodes; default SharpEngine. Pass it in every process that renders or calls verify(). Not part of encodeSig.
   // Initial taps — each name infers its typed signature (single fn or array); hook() adds more.
   hooks?: HookTaps;
+  // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
+  // `cleanup`, else true); `false` keeps 0.4 behaviour.
+  cleanup?: boolean;
 }
 
 // Constructed Resizers by name (see src/registry.ts).
@@ -234,6 +245,10 @@ export class Resizer {
   #coordination: Coordination | undefined;
   // The Dispatcher was built or its failure changed after the Reader was built.
   #readerStale = false;
+  // The `cleanup` option, which wins over the config's; and whether verify() has warned that
+  // cleanup is on over a storage without delete.
+  readonly #cleanupOption: boolean | undefined;
+  #warnedNoDelete = false;
 
   static {
     // processorOf(), tasksPartOf(), taskCoordinationOf(), verifyServicesOf(), verifyRouteOf() and
@@ -301,6 +316,12 @@ export class Resizer {
         { code: 'RESIZE_METRICS_INVALID', retryable: false },
       );
     }
+    if (opts.cleanup !== undefined && typeof opts.cleanup !== 'boolean') {
+      throw new ResizeConfigError('resize: `cleanup` must be true or false', {
+        code: 'RESIZE_CONFIG_INVALID',
+      });
+    }
+    this.#cleanupOption = opts.cleanup;
     // Validate before registering, so a bad config never claims the name and a corrected
     // retry succeeds.
     const config = opts.config ?? defaultResizeConfig;
@@ -511,6 +532,7 @@ export class Resizer {
           logger: this.logger,
           name: this.name,
           metrics: this.#boundMetrics,
+          cleanup: this.#cleanup(),
         }),
       };
       this.onServicesBuilt();
@@ -628,6 +650,14 @@ export class Resizer {
   }
 
   /**
+   * Whether this Resizer deletes the files its writes leave unreferenced: the option, else the
+   * config's `cleanup`, else true.
+   */
+  #cleanup(): boolean {
+    return this.#cleanupOption ?? this.config.cleanup ?? true;
+  }
+
+  /**
    * Optional startup check: load the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
    * task queue without gatesByTask that is not a router); run the media store's verify() and check
@@ -642,7 +672,8 @@ export class Resizer {
    * that rejects for a task queue that cannot be used (the read path degrades instead). The worker
    * runs the same checks for the queue names it consumes. It also logs a warning when
    * `upload.maxBytes` is above `limits.sourceBytes`: the stricter limit wins, since a task could
-   * never read a larger stored file, so the host's larger number silently does nothing.
+   * never read a larger stored file, so the host's larger number silently does nothing. Once per
+   * Resizer, it warns when `cleanup` is on and the storage has no `delete(ref)`.
    */
   async verify(): Promise<void> {
     await this.#verifyServices(undefined);
@@ -650,6 +681,12 @@ export class Resizer {
     if (upload.maxBytes > limits.sourceBytes) {
       this.logger.warn(
         `resize: upload.maxBytes (${upload.maxBytes}) is above limits.sourceBytes (${limits.sourceBytes}), so uploadOriginal() refuses a larger body with RESIZE_ORIGINAL_TOO_LARGE — raise limits.sourceBytes to accept it, or lower upload.maxBytes`,
+      );
+    }
+    if (!this.#warnedNoDelete && this.#cleanup() && !hasDelete(this.storage)) {
+      this.#warnedNoDelete = true;
+      this.logger.warn(
+        'resize: the storage has no delete(ref), so the preview files that writes replace or leave unrecorded are not deleted — add delete() to the storage driver (only if every upload() returns a new ref), or set cleanup: false',
       );
     }
     if (this.tasks) {
@@ -819,6 +856,88 @@ export class Resizer {
    */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
     return (await this.#services()).processor.invalidate(opts);
+  }
+
+  /**
+   * Only for a media whose document the host already deleted: delete the files `media` (the
+   * document `findOneAndDelete()` returned, or a copy the host loaded before) names, this Resizer's
+   * previews of every pipeline, each distinct ref once, and the original only with
+   * `originals: 'delete'` (otherwise a preview row that names the original's ref is kept, and so is
+   * one that cannot be compared with it, named in one warning). It ignores `cleanup`. One
+   * loadMedia must find the document gone: a document still there is RESIZE_MEDIA_STILL_EXISTS, a
+   * load that rejects rejects, and either way nothing is deleted. A storage without `delete(ref)`
+   * is RESIZE_STORAGE_DELETE_MISSING, before any load. A delete that rejects is returned in
+   * `failed`, never thrown. With `cleanup` on, a task still running for the media finds it gone and
+   * deletes its own uploads.
+   */
+  async deleteMedia(opts: {
+    media: MediaInput;
+    originals?: 'retain' | 'delete';
+  }): Promise<{
+    deleted: StorageRef[];
+    failed: { ref: StorageRef; error: unknown }[];
+  }> {
+    await this.#services();
+    const storage = this.storage;
+    if (!hasDelete(storage)) {
+      throw new ResizeSetupError(
+        'resize: deleteMedia() needs a storage with delete(ref) — add delete() to the storage driver, or delete the files yourself',
+        { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
+      );
+    }
+    // MediaInput as MediaLike: every reader treats null as absent (see Reader.resolve).
+    const media = opts.media as MediaLike;
+    const mediaId = requireMediaId(media);
+    if (await this.media.loadMedia(mediaId)) {
+      throw new ResizeMediaError(
+        `resize: deleteMedia() found media ${mediaId} still in the media store, so nothing was deleted — delete the document first, then call deleteMedia() with the copy you loaded before; for a media that stays, use invalidate()`,
+        { code: 'RESIZE_MEDIA_STILL_EXISTS', mediaId },
+      );
+    }
+    // A lean copy can hold `previews: null`, a `null` row or `original: null`.
+    const original = media.original?.storageRef;
+    const retainOriginal = opts.originals !== 'delete' && original != null;
+    const originalKey = original != null ? refKey(original) : undefined;
+    const refs: StorageRef[] = [];
+    const doubtful: StorageRef[] = [];
+    const doubtfulKeys = new Set<string>();
+    for (const row of media.previews ?? []) {
+      const ref = row?.storageRef;
+      if (ref == null || previewScope(row).resizer !== this.name) {
+        continue;
+      }
+      // A retained original is never deleted through a row that names it: a ref equal to it by
+      // `refKey` is kept, and so is any ref when either cannot be encoded (kept on doubt).
+      if (retainOriginal) {
+        const key = refKey(ref);
+        if (key === undefined || originalKey === undefined) {
+          // Each file once: rows can share a ref (one that cannot be encoded counts as its own).
+          if (key === undefined) {
+            doubtful.push(ref);
+          } else if (!doubtfulKeys.has(key)) {
+            doubtfulKeys.add(key);
+            doubtful.push(ref);
+          }
+          continue;
+        }
+        if (key === originalKey) {
+          continue;
+        }
+      }
+      refs.push(ref);
+    }
+    if (doubtful.length > 0) {
+      logNeverThrow(
+        this.logger,
+        `resize deleteMedia: ${doubtful.length} preview file(s) of media ${mediaId} are kept because their storage ref or the original's cannot be read, so they may be the original: storage refs ${doubtful.map((ref) => describeRef({ storageRef: ref })).join(', ')}`,
+        undefined,
+        'warn',
+      );
+    }
+    if (opts.originals === 'delete' && original != null) {
+      refs.push(original);
+    }
+    return deleteRefs(storage, refs);
   }
 
   /** Store an untouched, byte-sniffed original. Does not create media or queue work. */

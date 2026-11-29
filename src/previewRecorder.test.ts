@@ -180,7 +180,7 @@ test('record() appends new rows, then replaces the rows in replacing, and return
   assert.equal(logs.info.length, 1);
   assert.equal(
     logs.info[0][0],
-    'resize: replaced 1 outdated preview(s) of media m1; their files are not deleted: storage refs {"key":"old.jpg"}',
+    'resize: replaced 1 outdated preview(s) of media m1: storage refs {"key":"old.jpg"}',
   );
   assert.deepEqual(logs.warn, []);
   assert.deepEqual(logs.error, []);
@@ -295,6 +295,7 @@ test('a replace that stores and removes nothing means the media is gone: one war
     stored: [],
     alreadyStored: [],
     blocked: [],
+    refused: [],
     removed: [],
   });
   assert.equal(logs.warn.length, 1);
@@ -303,6 +304,227 @@ test('a replace that stores and removes nothing means the media is gone: one war
     'resize: media m1 no longer exists; 1 uploaded preview(s) are not recorded: storage refs {"key":"new.jpg"}',
   );
   assert.deepEqual(logs.info, []);
+});
+
+test('a replace that stores and removes nothing while the media exists was refused: its identities, one warning, no gone line', async () => {
+  const media = fakeMedia({
+    load: async () => ({ id: 'm1', original, previews: [] }),
+    replacePreviews: async () => ({ stored: [], removed: [] }),
+  });
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const result = await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+  });
+  assert.deepEqual(result, {
+    stored: [],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
+  assert.match(String(logs.warn[0][0]), /new\.jpg/);
+  assert.doesNotMatch(String(logs.warn[0][0]), /could not be reloaded/);
+  const lines = [...logs.info, ...logs.warn, ...logs.error];
+  assert.ok(!lines.some((l) => /no longer exists/.test(String(l[0]))));
+});
+
+test('a refused replace whose reload fails is still refused, and logged as unchecked', async () => {
+  const media = fakeMedia({
+    load: async () => {
+      throw new Error('db down');
+    },
+    replacePreviews: async () => ({ stored: [], removed: [] }),
+  });
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const result = await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+  });
+  assert.deepEqual(result, {
+    stored: [],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
+  assert.match(String(logs.warn[0][0]), /could not be reloaded to check/);
+  assert.match(String(logs.warn[0][0]), /new\.jpg/);
+});
+
+test('one record() whose append is stored and whose replace is refused reports each in its own list', async () => {
+  const rows = new Map<string, Preview[]>([['m1', []]]);
+  const media = fakeMedia({
+    previews: rows,
+    load: async () => ({ id: 'm1', original, previews: rows.get('m1') ?? [] }),
+    replacePreviews: async () => ({ stored: [], removed: [] }),
+  });
+  const { recorder, logs } = recorderOver(media);
+  const appended = preview('40x40', 'mine.jpg');
+  const replacement = preview('20x20', 'new.jpg');
+  const result = await recorder.record('m1', scope, [appended, replacement], {
+    replacing: new Set([replacement.identity as string]),
+  });
+  assert.deepEqual(result, {
+    stored: [appended],
+    alreadyStored: [],
+    blocked: [],
+    refused: [replacement.identity],
+    removed: [],
+  });
+  assert.deepEqual(rows.get('m1'), [appended]);
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /refused to replace 1 preview row/);
+  assert.doesNotMatch(String(logs.warn[0][0]), /mine\.jpg/);
+  assert.deepEqual(logs.error, []);
+});
+
+test('record() passes opts.expected to replacePreviews', async () => {
+  const old = preview('20x20', 'old.jpg');
+  const calls: unknown[][] = [];
+  const media = fakeMedia({
+    replacePreviews: async (...args: unknown[]) => {
+      calls.push(args);
+      return { stored: args[2] as Preview[], removed: [old] };
+    },
+  });
+  const { recorder } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const expected = [old];
+  await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+    expected,
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][3], { expected });
+  assert.equal((calls[0][3] as { expected: Preview[] }).expected, expected);
+  // Without `expected`, the store is called with three arguments, as before.
+  await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+  });
+  assert.equal(calls[1].length, 3);
+  // An empty `expected` (no row at the start of the render) still fences.
+  await recorder.record('m1', scope, [replacement], {
+    replacing: new Set([replacement.identity as string]),
+    expected: [],
+  });
+  assert.deepEqual(calls[2][3], { expected: [] });
+});
+
+test('record() makes no write once detached has aborted, and logs the rows it did not write', async () => {
+  const old = preview('20x20', 'old.jpg');
+  const rows = new Map([['m1', [old]]]);
+  const { media, calls } = recordingStore(rows);
+  const detached = new AbortController();
+  const append = media.appendPreviews.bind(media);
+  // The stop deadline passes while the append runs.
+  media.appendPreviews = async (...args) => {
+    const out = await append(...args);
+    detached.abort();
+    return out;
+  };
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const added = preview('40x40', 'added.jpg');
+  const result = await recorder.record('m1', scope, [replacement, added], {
+    replacing: new Set([replacement.identity as string]),
+    detached: detached.signal,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.write),
+    ['append'],
+  );
+  assert.deepEqual(result.stored, [added]);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  assert.deepEqual(
+    logs.warn.map((a) => a[0]),
+    [
+      'resize worker: the task of media m1 was detached at the stop deadline; 1 uploaded preview(s) are not recorded: storage refs {"key":"new.jpg"}',
+    ],
+  );
+});
+
+test('record() with detached already aborted writes nothing', async () => {
+  const old = preview('20x20', 'old.jpg');
+  const rows = new Map([['m1', [old]]]);
+  const { media, calls } = recordingStore(rows);
+  const { recorder, logs } = recorderOver(media);
+  const replacement = preview('20x20', 'new.jpg');
+  const added = preview('40x40', 'added.jpg');
+  const result = await recorder.record('m1', scope, [replacement, added], {
+    replacing: new Set([replacement.identity as string]),
+    detached: AbortSignal.abort(),
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(result.stored, []);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  // The appends and the replacements: no upload goes unnamed.
+  assert.deepEqual(
+    logs.warn.map((a) => a[0]),
+    [
+      'resize worker: the task of media m1 was detached at the stop deadline; 2 uploaded preview(s) are not recorded: storage refs {"key":"added.jpg"}, {"key":"new.jpg"}',
+    ],
+  );
+});
+
+test('a detached record() under a logger whose warn throws still fails as incomplete, and the line goes to the console', async (t) => {
+  const { media, calls } = recordingStore(new Map());
+  const consoleWarn = t.mock.method(console, 'warn', () => {});
+  const recorder = new PreviewRecorder({
+    catalog: new Catalog({ config }),
+    media,
+    logger: {
+      info() {},
+      warn() {
+        throw new TypeError('the logger broke');
+      },
+      error() {},
+    },
+  });
+  const result = await recorder.record(
+    'm1',
+    scope,
+    [preview('40x40', 'added.jpg')],
+    { detached: AbortSignal.abort() },
+  );
+  assert.deepEqual(calls, []);
+  const error = result.failure?.error as { code?: string };
+  assert.equal(error.code, 'RESIZE_WORKER_INCOMPLETE');
+  assert.deepEqual(
+    consoleWarn.mock.calls.map((c) => c.arguments),
+    [
+      [
+        'resize worker: the task of media m1 was detached at the stop deadline; 1 uploaded preview(s) are not recorded: storage refs {"key":"added.jpg"}',
+      ],
+    ],
+  );
+});
+
+test('a left-out append whose reload fails is refused, neither already stored nor blocked', async () => {
+  const media = fakeMedia({
+    load: async () => {
+      throw new Error('db down');
+    },
+    appendPreviews: async () => [],
+  });
+  const { recorder, logs } = recorderOver(media);
+  const mine = preview('20x20', 'mine.jpg');
+  const result = await recorder.record('m1', scope, [mine]);
+  assert.equal(result.failure, undefined);
+  assert.deepEqual(result.stored, []);
+  assert.deepEqual(result.alreadyStored, []);
+  assert.deepEqual(result.blocked, []);
+  assert.deepEqual(result.refused, [mine.identity]);
+  assert.equal(logs.warn.length, 1);
+  assert.match(String(logs.warn[0][0]), /could not be reloaded to tell why/);
+  assert.match(String(logs.warn[0][0]), /mine\.jpg/);
+  assert.deepEqual(logs.error, []);
 });
 
 test('no replaced line when nothing was removed', async () => {

@@ -8,11 +8,13 @@ import defaultResizeConfig from '../config/resize.ts';
 import { resetResizerForTests } from '../resizer.ts';
 import {
   fakeMedia,
+  MemoryTaskQueue,
   memoryLocks,
   observedQueue,
   sigtermOnceClaimed,
 } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
+import type { FrameworkWorkerConfig } from '../types.d.ts';
 import { defaultWorkerOptions } from './defaults.ts';
 import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
@@ -20,14 +22,17 @@ import { runResizeWorker } from './worker.ts';
 const DISABLED =
   'resize worker disabled — this process consumes no tasks; set worker: { enabled: true } in src/config/resize.ts (or its resize.<NODE_ENV>.ts override) to run it';
 
-const installApp = (enabled: boolean) => {
+const installApp = (
+  enabled: boolean,
+  worker: Partial<FrameworkWorkerConfig> = {},
+) => {
   const warns: string[] = [];
   const errors: string[] = [];
   setAppInstance({
     getConfig: () => ({
       ...defaultResizeConfig,
       mediaModelName: 'File',
-      worker: { ...defaultWorkerOptions, enabled },
+      worker: { ...defaultWorkerOptions, enabled, ...worker },
     }),
     getModel: () => undefined,
     logger: {
@@ -154,6 +159,26 @@ describe('runResizeWorker', () => {
     });
     await runResizeWorker({ queue: queues });
     assert.deepEqual([...new Set(claimedQueues)].sort(), ['bulk', 'default']);
+  });
+
+  test('runResizeWorker passes worker.stopGraceMs: a claim that never answers ends the run at the deadline', {
+    timeout: 10_000,
+  }, async () => {
+    installApp(true, { stopGraceMs: 100 });
+    const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 1 } });
+    tasks.claim = () => {
+      process.emit('SIGTERM');
+      return new Promise<never>(() => {});
+    };
+    new FrameworkResizer({
+      storage: stubStorage,
+      media: fakeMedia(),
+      locks: memoryLocks(),
+      tasks,
+    });
+    const started = performance.now();
+    assert.equal(await runResizeWorker(), true);
+    assert.ok(performance.now() - started < 2000);
   });
 
   test('names the command fix when the worker process built no Resizer', async () => {

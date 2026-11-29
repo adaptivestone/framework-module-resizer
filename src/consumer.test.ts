@@ -5,6 +5,7 @@
 // when a task fails, a host logger that throws, and a task observer that never settles.
 import assert from 'node:assert/strict';
 import { describe, type TestContext, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { format } from 'node:util';
 import {
   backoffMs,
@@ -135,7 +136,12 @@ async function runUntil(
   done: () => boolean,
   opts: Pick<
     ConsumeOptions,
-    'logger' | 'resizers' | 'coordinationOf' | 'metricsOf' | 'onEvent'
+    | 'logger'
+    | 'resizers'
+    | 'coordinationOf'
+    | 'metricsOf'
+    | 'onEvent'
+    | 'stopGraceMs'
   > = {},
 ) {
   const events: { event: TaskEvent; task: LeasedTask; error?: unknown }[] = [];
@@ -183,6 +189,21 @@ async function runUntil(
     }
   }
   return events;
+}
+
+/** clockLocks whose extend never settles; acquire and release answer. */
+function hangingExtend() {
+  const base = clockLocks();
+  let extends_ = 0;
+  const locks: LockStore = {
+    acquire: base.acquire,
+    extend: () => {
+      extends_ += 1;
+      return new Promise<boolean>(() => {});
+    },
+    release: base.release,
+  };
+  return { base, locks, extends: () => extends_ };
 }
 
 describe('Consumer', () => {
@@ -819,12 +840,53 @@ describe('Consumer shutdown', () => {
     assert.equal(tasks.rows[0].attempts, 0);
   });
 
-  test('a task that times out during shutdown still fails as a timeout', async () => {
+  test('a stop before the timeout gives the task back: no event, the attempt not counted', async () => {
     const tasks = new ReleasingTaskQueue({
       timing: { ...fastTiming, taskTimeoutMs: 30 },
     });
     await tasks.add(newTask());
-    const events = await shutDownMidTask(tasks, () => new Promise(() => {}));
+    const stop = new AbortController();
+    const events: TaskEvent[] = [];
+    await consume(tasks, {
+      queue: 'default',
+      signal: stop.signal,
+      // The deploy lands as the task starts, long before its timeout; the handler never settles.
+      handle: () => {
+        stop.abort();
+        return new Promise<void>(() => {});
+      },
+      onEvent: (event) => {
+        events.push(event);
+      },
+      logger: silent,
+    });
+    assert.deepEqual(events, []);
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.equal(tasks.rows[0].status, 'pending');
+    assert.equal(tasks.rows[0].attempts, 0);
+    assert.equal(tasks.rows[0].error, undefined);
+  });
+
+  test('a timeout before the stop still fails as a timeout', async () => {
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, taskTimeoutMs: 30 },
+    });
+    await tasks.add(newTask());
+    const stop = new AbortController();
+    const events: { event: TaskEvent; error?: unknown }[] = [];
+    await consume(tasks, {
+      queue: 'default',
+      signal: stop.signal,
+      // The timeout aborts the task signal; the deploy lands right after it, before the task's end.
+      handle: (_task, { signal }) =>
+        new Promise<void>(() => {
+          signal.addEventListener('abort', () => stop.abort(), { once: true });
+        }),
+      onEvent: (event, _task, error) => {
+        events.push({ event, error });
+      },
+      logger: silent,
+    });
     assert.deepEqual(
       events.map((e) => e.event),
       ['failed'],
@@ -834,6 +896,40 @@ describe('Consumer shutdown', () => {
       'RESIZE_TASK_TIMEOUT',
     );
     assert.deepEqual(tasks.releaseCalls, []);
+    assert.equal(tasks.rows[0].attempts, 1);
+  });
+
+  test('a handler that settles after a stop-first timeout does not change the give-back', async () => {
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, leaseMs: 100, taskTimeoutMs: 80 },
+    });
+    // A renewal sent at 50 ms answers at 140 ms: the task's end (the timeout, at 80 ms) waits for
+    // it, and the handler settles meanwhile, at 110 ms.
+    const renew = tasks.renew.bind(tasks);
+    tasks.renew = async (task, leaseMs) => {
+      const held = await renew(task, leaseMs);
+      await new Promise((r) => setTimeout(r, 90));
+      return held;
+    };
+    await tasks.add(newTask());
+    const stop = new AbortController();
+    const events: TaskEvent[] = [];
+    await consume(tasks, {
+      queue: 'default',
+      signal: stop.signal,
+      handle: async () => {
+        stop.abort();
+        await new Promise((r) => setTimeout(r, 110));
+      },
+      onEvent: (event) => {
+        events.push(event);
+      },
+      logger: silent,
+    });
+    assert.deepEqual(events, []);
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.equal(tasks.rows[0].status, 'pending');
+    assert.equal(tasks.rows[0].attempts, 0);
   });
 
   test('a task whose lease was lost before the shutdown is neither released nor failed', async () => {
@@ -881,6 +977,394 @@ describe('Consumer shutdown', () => {
     assert.deepEqual(failCalls, []);
     assert.deepEqual(events, []);
     assert.equal(tasks.rows[0].token, 'another-worker');
+  });
+});
+
+describe('stopGraceMs: one deadline after the stop', () => {
+  type HandleOpts = Parameters<ConsumerDeps['handle']>[1];
+
+  /**
+   * Run the loop until `ready()` holds (5 s at most), then stop it and wait for it to return.
+   * `opts` go to the Consumer. Resolves with the ms from the stop to the return, the events, and
+   * the error, warn and info lines.
+   */
+  async function stopWhen(
+    tasks: MemoryTaskQueue | PlainTaskQueue,
+    ready: () => boolean,
+    opts: Pick<ConsumeOptions, 'handle' | 'stopGraceMs' | 'coordinationOf'>,
+  ) {
+    const events: TaskEvent[] = [];
+    const lines = {
+      error: [] as string[],
+      warn: [] as string[],
+      info: [] as string[],
+    };
+    const stop = new AbortController();
+    const loop = consume(tasks, {
+      queue: 'default',
+      signal: stop.signal,
+      onEvent: (event) => {
+        events.push(event);
+      },
+      logger: {
+        error: (line: unknown) => {
+          lines.error.push(String(line));
+        },
+        warn: (line: unknown) => {
+          lines.warn.push(String(line));
+        },
+        info: (line: unknown) => {
+          lines.info.push(String(line));
+        },
+      },
+      ...opts,
+    });
+    const until = performance.now() + 5000;
+    try {
+      while (!ready()) {
+        assert.ok(performance.now() < until, 'the loop never got ready');
+        await delay(2);
+      }
+    } catch (err) {
+      // A failed wait still stops the loop, so the test file can exit; the assertion is the error.
+      stop.abort();
+      await loop.catch(() => {});
+      throw err;
+    }
+    const stoppedAt = performance.now();
+    stop.abort();
+    await loop;
+    return {
+      tookMs: Math.round(performance.now() - stoppedAt),
+      events,
+      errors: lines.error,
+      warns: lines.warn,
+      infos: lines.info,
+    };
+  }
+
+  test('a handler that settles in the grace is given back, its attempts unchanged', async () => {
+    const tasks = new ReleasingTaskQueue({ timing: fastTiming });
+    await tasks.add(newTask());
+    let started = false;
+    const { events } = await stopWhen(tasks, () => started, {
+      stopGraceMs: 1000,
+      // Its last variant ends 50 ms after the stop, well inside the grace.
+      handle: async (task, opts) => {
+        started = true;
+        try {
+          await stoppedByShutdown(task, opts);
+        } finally {
+          await delay(50);
+        }
+      },
+    });
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.equal(tasks.rows[0].status, 'pending');
+    assert.equal(tasks.rows[0].attempts, 0);
+    assert.deepEqual(events, []);
+  });
+
+  test('without stopGraceMs a handler gets the stop signal, and its detached signal never aborts', async () => {
+    const tasks = new ReleasingTaskQueue({ timing: fastTiming });
+    await tasks.add(newTask());
+    const seen: HandleOpts[] = [];
+    await shutDownMidTask(tasks, (task, opts) => {
+      seen.push(opts);
+      return stoppedByShutdown(task, opts);
+    });
+    assert.equal(seen[0].stop?.aborted, true);
+    assert.equal(seen[0].detached?.aborted, false);
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+  });
+
+  test('a handler that ignores the stop is detached at the deadline: no queue, gate or renewal call and no event, then or later', async () => {
+    // A 100 ms heartbeat: renewals and gate extends go on while the grace runs.
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, leaseMs: 200 },
+    });
+    await tasks.add({ ...newTask(), gateOwner: 'g1' });
+    const locks = clockLocks();
+    const seen: HandleOpts[] = [];
+    const late: string[] = [];
+    // Every call the worker could make for the task, recorded from the stop deadline on: in the
+    // detach itself, as the loop returns, and later.
+    const watch = (target: object, prefix: string, names: string[]) => {
+      for (const name of names) {
+        const real = Reflect.get(target, name) as (...a: unknown[]) => unknown;
+        Object.assign(target, {
+          [name]: (...args: unknown[]) => {
+            if (seen[0]?.detached?.aborted) {
+              late.push(`${prefix}.${name}`);
+            }
+            return real.apply(target, args);
+          },
+        });
+      }
+    };
+    watch(tasks, 'tasks', ['renew', 'complete', 'fail', 'release']);
+    watch(locks, 'locks', ['extend', 'acquire', 'release']);
+    const finish = Promise.withResolvers<void>();
+    const { tookMs, events, warns } = await stopWhen(
+      tasks,
+      () => seen.length > 0,
+      {
+        stopGraceMs: 150,
+        handle: (_task, opts) => {
+          seen.push(opts);
+          return finish.promise;
+        },
+        coordinationOf: () => ({ cooldownMs: 0, gateTtlMs: 600_000, locks }),
+      },
+    );
+    assert.ok(tookMs < 150 + 350, `run() resolved ${tookMs} ms after the stop`);
+    assert.equal(seen[0].stop?.aborted, true);
+    assert.equal(seen[0].detached?.aborted, true);
+    finish.resolve(); // the detached work ends after the deadline
+    await delay(300); // longer than a heartbeat
+    assert.deepEqual(late, []);
+    assert.deepEqual(events, []);
+    assert.equal(tasks.rows[0].status, 'processing');
+    assert.equal(tasks.rows[0].attempts, 1);
+    assert.match(
+      warns.join('\n'),
+      /task task-1 was still running at the stop deadline \(stopGraceMs 150 ms\) — detached/,
+    );
+  });
+
+  // What the task does so that its end makes the call that hangs, and that call's name in the line.
+  const hungCalls = {
+    claim: { what: 'claiming a task', handle: stoppedByShutdown },
+    complete: {
+      what: 'completing task task-1',
+      handle: (_task: LeasedTask, { signal }: { signal: AbortSignal }) =>
+        new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        }),
+    },
+    // Not retryable: the task ends with fail('dead'), not a give-back.
+    fail: {
+      what: 'failing task task-1',
+      handle: (_task: LeasedTask, { signal }: { signal: AbortSignal }) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () =>
+              reject(
+                new ResizeMediaError('resize: unusable source', {
+                  code: 'RESIZE_ANY',
+                  retryable: false,
+                }),
+              ),
+            { once: true },
+          );
+        }),
+    },
+    release: { what: 'giving task task-1 back', handle: stoppedByShutdown },
+  };
+  for (const hung of ['claim', 'complete', 'fail', 'release'] as const) {
+    test(`a ${hung} that never answers ends the loop at the deadline, with no event`, {
+      timeout: 5000,
+    }, async () => {
+      const tasks = new ReleasingTaskQueue({ timing: fastTiming });
+      await tasks.add(newTask());
+      let called = false;
+      let started = false;
+      Object.assign(tasks, {
+        [hung]: () => {
+          called = true;
+          return new Promise<never>(() => {});
+        },
+      });
+      const { what, handle } = hungCalls[hung];
+      const { tookMs, events, warns } = await stopWhen(
+        tasks,
+        // The claim hangs before any task starts: the stop comes once it was called.
+        () => (hung === 'claim' ? called : started),
+        {
+          stopGraceMs: 100,
+          handle: (task, opts) => {
+            started = true;
+            return handle(task, opts);
+          },
+        },
+      );
+      assert.ok(
+        tookMs < 100 + 400,
+        `run() resolved ${tookMs} ms after the stop`,
+      );
+      assert.deepEqual(events, []);
+      assert.match(
+        warns.join('\n'),
+        /had not answered at the stop deadline \(stopGraceMs 100 ms\) — left to its lease/,
+      );
+      assert.ok(
+        warns.includes(
+          `resize worker: ${what} had not answered at the stop deadline (stopGraceMs 100 ms) — left to its lease`,
+        ),
+        warns.join('\n'),
+      );
+    });
+  }
+
+  test('a lock store that never answers holds a stopped task for the grace, not the gate bound', {
+    timeout: 5000,
+  }, async () => {
+    // The gate bound is min(leaseMs, 30 s): 5000 ms here.
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, leaseMs: 5000 },
+    });
+    await tasks.add({ ...newTask(), gateOwner: 'g1' });
+    const { locks } = hangingExtend();
+    let startedAt = 0;
+    const { tookMs, errors, warns, infos } = await stopWhen(
+      tasks,
+      // The deploy arrives 50 ms after the start, while the start extend hangs.
+      () => startedAt > 0 && performance.now() - startedAt >= 50,
+      {
+        stopGraceMs: 100,
+        handle: (task, opts) => {
+          startedAt = performance.now();
+          return stoppedByShutdown(task, opts);
+        },
+        coordinationOf: () => ({
+          cooldownMs: 30_000,
+          gateTtlMs: 600_000,
+          locks,
+        }),
+      },
+    );
+    assert.ok(tookMs < 100 + 400, `run() resolved ${tookMs} ms after the stop`);
+    // Sent after the cut: an answer already there wins.
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.match(
+      infos.join('\n'),
+      /resize worker: shutdown — task task-1 is back in the queue/,
+    );
+    assert.doesNotMatch(
+      warns.join('\n'),
+      /giving task task-1 back had not answered/,
+    );
+    // The cut, not the gate bound, ended the wait for the hanging extends: a warn, as the other
+    // stop deadline lines, not an error (the gate bound's own line is an error).
+    assert.ok(
+      warns.includes(
+        'resize worker: extending the gate lock of task task-1 had not answered at the stop deadline (stopGraceMs 100 ms) — the call goes on without the worker',
+      ),
+      warns.join('\n'),
+    );
+    assert.deepEqual(errors, []);
+  });
+
+  test('a renewal that never answers holds a stopped task for the grace, not the gate bound', {
+    timeout: 5000,
+  }, async () => {
+    // A 1000 ms heartbeat, and a gate bound of 2000 ms.
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, leaseMs: 2000, taskTimeoutMs: 10_000 },
+    });
+    await tasks.add(newTask());
+    let renewed = false;
+    tasks.renew = () => {
+      renewed = true;
+      return new Promise<boolean>(() => {});
+    };
+    const { tookMs, warns } = await stopWhen(tasks, () => renewed, {
+      stopGraceMs: 100,
+      handle: stoppedByShutdown,
+    });
+    assert.ok(tookMs < 100 + 400, `run() resolved ${tookMs} ms after the stop`);
+    assert.ok(
+      warns.includes(
+        'resize worker: the lease renewal of task task-1 had not answered at the stop deadline (stopGraceMs 100 ms) — the task ends without its answer',
+      ),
+      warns.join('\n'),
+    );
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+  });
+
+  test('stopGraceMs 0: an answer already there still lands', async () => {
+    const tasks = new ReleasingTaskQueue({ timing: fastTiming });
+    await tasks.add(newTask());
+    let started = false;
+    await stopWhen(tasks, () => started, {
+      stopGraceMs: 0,
+      handle: (task, opts) => {
+        started = true;
+        return stoppedByShutdown(task, opts);
+      },
+    });
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.equal(tasks.rows[0].status, 'pending');
+  });
+
+  test('a queue call cut at the deadline that rejects later is no unhandled rejection', async (t) => {
+    const unhandled: unknown[] = [];
+    const push = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', push);
+    t.after(() => {
+      process.off('unhandledRejection', push);
+    });
+    const tasks = new ReleasingTaskQueue({ timing: fastTiming });
+    await tasks.add(newTask());
+    tasks.complete = async () => {
+      await delay(200);
+      throw new Error('the database went away');
+    };
+    let started = false;
+    const { warns, errors } = await stopWhen(tasks, () => started, {
+      stopGraceMs: 50,
+      handle: (_task, { signal }) => {
+        started = true;
+        return new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    });
+    await delay(300);
+    assert.deepEqual(unhandled, []);
+    // The deadline cut the call: its later rejection is not waited for, nor logged as a failure.
+    assert.ok(
+      warns.includes(
+        'resize worker: completing task task-1 had not answered at the stop deadline (stopGraceMs 50 ms) — left to its lease',
+      ),
+      warns.join('\n'),
+    );
+    assert.deepEqual(errors, []);
+  });
+
+  test('the detached signal still aborts at the deadline after run() returned', async () => {
+    const tasks = new ReleasingTaskQueue({
+      timing: { ...fastTiming, taskTimeoutMs: 30 },
+    });
+    await tasks.add(newTask());
+    const stop = new AbortController();
+    const seen: HandleOpts[] = [];
+    // Unref'd timers are not listed: the deadline's timer must not keep a stopped worker alive.
+    const liveTimers = () =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Timeout')
+        .length;
+    const timersBefore = liveTimers();
+    // The stop lands as the task starts and the handler never settles: the timeout (30 ms) ends
+    // the wait and gives the task back, long before the deadline (300 ms).
+    await consume(tasks, {
+      queue: 'default',
+      signal: stop.signal,
+      stopGraceMs: 300,
+      handle: (_task, opts) => {
+        seen.push(opts);
+        stop.abort();
+        return new Promise<void>(() => {});
+      },
+      logger: silent,
+    });
+    assert.equal(liveTimers(), timersBefore);
+    assert.deepEqual(tasks.releaseCalls, ['task-1']);
+    assert.equal(seen[0].detached?.aborted, false);
+    await delay(400);
+    assert.equal(seen[0].detached?.aborted, true);
   });
 });
 
@@ -1731,21 +2215,6 @@ describe('a lock store that never answers', () => {
     retryBackoffMs: { base: 60_000, max: 60_000 },
   };
 
-  /** clockLocks whose extend never settles; acquire and release answer. */
-  function hangingExtend() {
-    const base = clockLocks();
-    let extends_ = 0;
-    const locks: LockStore = {
-      acquire: base.acquire,
-      extend: () => {
-        extends_ += 1;
-        return new Promise<boolean>(() => {});
-      },
-      release: base.release,
-    };
-    return { base, locks, extends: () => extends_ };
-  }
-
   test('each task completes about one bound after its handler, and the loop keeps consuming', async () => {
     const { base, locks, extends: extendCount } = hangingExtend();
     const tasks = new PlainTaskQueue({ timing: hangingTiming });
@@ -2403,6 +2872,100 @@ describe('a late answer never undoes the end of a task', () => {
       /lost its lease — left to its next delivery/,
     );
   });
+
+  for (const by of ['the gate bound', 'the stop deadline'] as const) {
+    test(`a renewal that reports the lease lost right after ${by} ended the wait for it: no completion, no gate release and no event`, {
+      timeout: 5000,
+    }, async () => {
+      const base = clockLocks();
+      const lockCalls: string[] = [];
+      const locks: LockStore = {
+        acquire: (lockKey, owner, ttlMs) => {
+          lockCalls.push('acquire');
+          return base.acquire(lockKey, owner, ttlMs);
+        },
+        extend: (lockKey, owner, ttlMs) => {
+          lockCalls.push('extend');
+          return base.extend(lockKey, owner, ttlMs);
+        },
+        release: (lockKey, owner) => {
+          lockCalls.push('release');
+          return base.release(lockKey, owner);
+        },
+      };
+      const tasks = new PlainTaskQueue({ timing: lateTiming });
+      assert.equal(await base.acquire(key, 'g1', 600_000), true);
+      await tasks.add({ ...newTask(), gateOwner: 'g1' });
+      // The first renewal is in flight when the handler ends. The worker stops waiting for it at
+      // the gate bound (200 ms), or at the stop deadline; right then it reports the lease lost,
+      // while the task's end waits for its gate calls.
+      let renewSent!: () => void;
+      const sent = new Promise<void>((resolve) => {
+        renewSent = resolve;
+      });
+      let answerRenew!: (held: boolean) => void;
+      tasks.renew = () => {
+        renewSent();
+        return new Promise<boolean>((resolve) => {
+          answerRenew = resolve;
+        });
+      };
+      const completeCalls: string[] = [];
+      const realComplete = tasks.complete.bind(tasks);
+      tasks.complete = async (task: ClaimedTask) => {
+        completeCalls.push(task.taskId);
+        return realComplete(task);
+      };
+      const warned: string[] = [];
+      const lost = () =>
+        warned.some((line) =>
+          /task task-1 lost its lease — left to its next delivery/.test(line),
+        );
+      let renewing = false;
+      const events = await runUntil(
+        tasks,
+        async (_task, { signal }) => {
+          await sent;
+          if (by === 'the stop deadline') {
+            // The stop comes while the renewal is in flight; the handler ends with it.
+            renewing = true;
+            await new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+          }
+        },
+        by === 'the stop deadline'
+          ? () => renewing
+          : () => lost() || completeCalls.length > 0,
+        {
+          ...(by === 'the stop deadline' ? { stopGraceMs: 50 } : {}),
+          coordinationOf: () => ({
+            cooldownMs: 30_000,
+            gateTtlMs: 600_000,
+            locks,
+          }),
+          logger: {
+            ...silent,
+            warn: (line: unknown) => {
+              warned.push(String(line));
+              if (
+                /the lease renewal of task task-1 (had not answered at the stop deadline|did not answer within)/.test(
+                  String(line),
+                )
+              ) {
+                answerRenew(false);
+              }
+            },
+          },
+        },
+      );
+      assert.deepEqual(completeCalls, []);
+      assert.deepEqual(lockCalls, ['extend'], 'only the extend at the start');
+      assert.deepEqual(events, []);
+      assert.equal(tasks.rows[0].status, 'processing');
+      assert.ok(lost(), warned.join('\n'));
+    });
+  }
 });
 
 describe('the dead-letter cooldown on a task queue with gatesByTask', () => {
@@ -3614,9 +4177,11 @@ describe('a task observer that never settles', () => {
     const stopMessage = `the worker is stopping, and waits ${OBSERVER_STOP_GRACE_MS} ms at most`;
 
     /**
-     * A delivery that ends with `event`, `handlerMs` after its handler stops the loop. A retryable
-     * failure after a stop goes back to the queue with no event, so `failed` takes a task timeout,
-     * which also bounds its observers.
+     * A delivery that stops the loop, then ends with `event` `handlerMs` after it started. A
+     * retryable failure after a stop goes back to the queue with no event, and so does a task the
+     * stop reached before its timeout, so `failed` is a task timeout (`handlerMs`) that comes
+     * first: its handler never settles, and stops the loop from its own signal's abort listener,
+     * at the timeout, right before the task ends. The timeout also bounds its observers.
      */
     const stoppedBeforeItsEnd = (
       event: TaskEvent,
@@ -3631,10 +4196,13 @@ describe('a task observer that never settles', () => {
             : { ...longTask, taskTimeoutMs },
       }),
       handle: async (task, opts) => {
-        stop.abort();
         if (event === 'failed') {
+          opts.signal.addEventListener('abort', () => stop.abort(), {
+            once: true,
+          });
           return never();
         }
+        stop.abort();
         await pause(handlerMs);
         await leadsTo[event](task, opts);
       },
@@ -3707,31 +4275,34 @@ describe('a task observer that never settles', () => {
         assert.ok(lines[0].includes(stopMessage), lines[0]);
       });
 
-      test(`${event}: a stop more than the grace before the task ends: a tap with one call and a write is delivered`, async () => {
-        const stop = new AbortController();
-        const warnings: string[] = [];
-        let wrote = false;
-        const { tasks, handle } = stoppedBeforeItsEnd(
-          event,
-          stop,
-          OBSERVER_STOP_GRACE_MS + 100,
-        );
-        await tasks.add(newTask());
-        await consume(tasks, {
-          queue: 'default',
-          signal: stop.signal,
-          handle,
-          onEvent: async (seen) => {
-            if (seen === event) {
-              await pause(50);
-              wrote = true;
-            }
-          },
-          logger: warnsInto(warnings),
+      // Not for `failed`: its stop comes at its timeout, right before its end (stoppedBeforeItsEnd).
+      if (event !== 'failed') {
+        test(`${event}: a stop more than the grace before the task ends: a tap with one call and a write is delivered`, async () => {
+          const stop = new AbortController();
+          const warnings: string[] = [];
+          let wrote = false;
+          const { tasks, handle } = stoppedBeforeItsEnd(
+            event,
+            stop,
+            OBSERVER_STOP_GRACE_MS + 100,
+          );
+          await tasks.add(newTask());
+          await consume(tasks, {
+            queue: 'default',
+            signal: stop.signal,
+            handle,
+            onEvent: async (seen) => {
+              if (seen === event) {
+                await pause(50);
+                wrote = true;
+              }
+            },
+            logger: warnsInto(warnings),
+          });
+          assert.equal(wrote, true);
+          assert.deepEqual(observerLines(warnings), []);
         });
-        assert.equal(wrote, true);
-        assert.deepEqual(observerLines(warnings), []);
-      });
+      }
 
       test(`${event}: a wait that taskTimeoutMs ended after a stop names taskTimeoutMs, not the stop`, async () => {
         const stop = new AbortController();

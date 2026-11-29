@@ -1,8 +1,12 @@
 // MongoMediaStore against a real MongoDB: one stored preview row per preview identity, however
-// many workers render it, rows swapped by identity in one write, the preview metadata a row
-// records, the startup check for a media model without those fields, and the `model` / `getModel`
-// options.
+// many workers render it, rows swapped by identity in one write (refused over rows whose
+// signatures changed since the task started), the preview metadata a row records, the startup
+// check for a media model without those fields, the `model` / `getModel` options, and
+// deleteMedia() while a worker uploads.
 import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { types } from 'node:util';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -20,6 +24,7 @@ import {
 import { makeImageConfig } from '../../testHelpers/resizeConfig.ts';
 import { workUntil } from '../../testHelpers/work.ts';
 import type { MediaLike, Preview, ResizeLogger } from '../../types.d.ts';
+import { LocalFsStorage } from '../fs.ts';
 import { MongoMediaStore, type MongoMediaStoreOptions } from './index.ts';
 import { resizeMediaSchemaFragment } from './mediaFragment.ts';
 
@@ -68,14 +73,19 @@ const OutdatedMedia = () => {
   );
 };
 
-// A media model whose `previews` path is declared as given (registered once per name).
-const mediaModelWith = (name: string, previews: unknown) =>
+// A media model whose `previews` path is declared as given, with the given schema options
+// (registered once per name).
+const mediaModelWith = (
+  name: string,
+  previews: unknown,
+  options: Record<string, unknown> = {},
+) =>
   connection.models[name] ??
   connection.model(
     name,
     new mongoose.Schema(
       { original: resizeMediaSchemaFragment.original, previews } as never,
-      { minimize: false },
+      { minimize: false, ...options },
     ),
   );
 
@@ -83,16 +93,22 @@ function mediaStore(): MongoMediaStore {
   return new MongoMediaStore({ model: Media() });
 }
 
-async function newMedia(previews: Preview[] = []): Promise<string> {
-  const doc = await Media().create({
+async function newMedia(
+  previews: Preview[] = [],
+  model: ReturnType<typeof mediaModelWith> = Media(),
+): Promise<string> {
+  const doc = await model.create({
     original: { storageRef: { path: 'o.png' }, format: 'png' },
     previews,
   });
   return String(doc._id);
 }
 
-async function storedPreviews(mediaId: string): Promise<Preview[]> {
-  const doc = (await Media().findById(mediaId).lean()) as {
+async function storedPreviews(
+  mediaId: string,
+  model: ReturnType<typeof mediaModelWith> = Media(),
+): Promise<Preview[]> {
+  const doc = (await model.findById(mediaId).lean()) as {
     previews?: Preview[];
   } | null;
   return doc?.previews ?? [];
@@ -1018,6 +1034,99 @@ describe('MongoMediaStore: a replaced row stores an _id exactly when an appended
   });
 });
 
+describe('a null element in previews (an $unset on an array index leaves one) is skipped', () => {
+  const sizes = [
+    { width: 10, height: 10 },
+    { width: 20, height: 20 },
+  ];
+
+  /** A media with a fresh 10x10 and 20x20, then its first row unset to null; and its Resizer. */
+  async function withNullRow() {
+    const errors: unknown[][] = [];
+    const { storage } = memoryStorage();
+    const r = new Resizer({
+      config: makeImageConfig({ formats: ['webp'] }),
+      logger: {
+        info: () => {},
+        warn: () => {},
+        error: (...args: unknown[]) => void errors.push(args),
+      },
+      storage,
+      media: mediaStore(),
+    });
+    const png = await sharp({
+      create: { width: 64, height: 48, channels: 3, background: '#c00' },
+    })
+      .png()
+      .toBuffer();
+    const original = await r.uploadOriginal({
+      body: png,
+      visibility: 'private',
+    });
+    const id = String((await Media().create({ original }))._id);
+    await r.generate({
+      media: (await Media().findById(id).lean()) as unknown as MediaLike,
+      sizes,
+    });
+    await Media().collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(id) },
+      { $unset: { 'previews.0': 1 } } as never,
+    );
+    const lean = async () =>
+      (await Media().findById(id).lean()) as unknown as MediaLike;
+    const media = await lean();
+    assert.equal(media.previews?.[0], null, 'sanity check: the null element');
+    const good = media.previews?.[1] as Preview;
+    return { r, id, errors, lean, media, good };
+  }
+
+  test('resolve() serves the other row and logs no error', async () => {
+    const { r, errors, media, good } = await withNullRow();
+
+    const { decision } = await r.resolve({
+      media,
+      sizes,
+      enqueueMissing: false,
+    });
+
+    assert.deepEqual(
+      decision.ready.map((entry) => entry.sizeKey),
+      [good.sizeKey],
+    );
+    assert.equal(decision.missing.length, 1);
+    assert.deepEqual(errors, []);
+  });
+
+  test('generate() renders the variant of the null element and keeps the element', async () => {
+    const { r, id, media, good } = await withNullRow();
+
+    const result = await r.generate({ media, sizes });
+
+    assert.equal(result.failed, 0);
+    assert.equal(result.created.length, 1);
+    assert.notEqual(result.created[0].sizeKey, good.sizeKey);
+    assert.deepEqual(
+      (await storedPreviews(id)).map((row) => row?.sizeKey ?? null),
+      [null, good.sizeKey, result.created[0].sizeKey],
+    );
+    // The caller's copy holds what the store holds.
+    assert.deepEqual(
+      (media.previews ?? []).map((row) => row?.sizeKey ?? null),
+      [null, good.sizeKey, result.created[0].sizeKey],
+    );
+  });
+
+  test('invalidate() returns the ref of the other row only, and the null element stays', async () => {
+    const { r, id, media, good } = await withNullRow();
+
+    const refs = await r.invalidate({ media });
+
+    assert.deepEqual(refs, [good.storageRef]);
+    assert.deepEqual(await storedPreviews(id), [null]);
+    assert.deepEqual(media.previews, [null]);
+  });
+});
+
 // The paths under `value` that hold null (an undefined written through an update pipeline would).
 function nullPaths(value: unknown, path = ''): string[] {
   if (value === null) {
@@ -1376,6 +1485,360 @@ describe('MongoMediaStore.replacePreviews: swap rows by identity in one write', 
       [ID_A],
     );
   });
+});
+
+describe('MongoMediaStore.replacePreviews: a replace over changed rows is refused', () => {
+  // A preview row carrying the signatures it was rendered with, when given.
+  function signed(
+    identity: string | undefined,
+    path: string,
+    origin?: string,
+    encodeSig?: string,
+  ): Preview {
+    return {
+      ...preview(identity, path),
+      ...(origin === undefined ? {} : { origin }),
+      ...(encodeSig === undefined ? {} : { encodeSig }),
+    };
+  }
+  const refs = (rows: Preview[]) => rows.map((row) => row.storageRef);
+
+  test('a late replace over rows with other signatures writes nothing', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a1', 'o1', 'e1')]);
+    // A newer worker replaced the row the late one saw at its task start.
+    await store.replacePreviews(id, [ID_A], [signed(ID_A, 'a2', 'o2', 'e2')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A],
+        [signed(ID_A, 'a3', 'o1', 'e1')],
+        { expected: [signed(ID_A, 'a1', 'o1', 'e1')] },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+  });
+
+  test('rows that still carry the seen pairs are replaced, and other identities are untouched', async () => {
+    const store = mediaStore();
+    const id = await newMedia([
+      signed(ID_A, 'a1', 'o1', 'e1'),
+      signed(ID_B, 'b1'),
+    ]);
+
+    const result = await store.replacePreviews(
+      id,
+      [ID_A],
+      [signed(ID_A, 'a3', 'o1', 'e1')],
+      { expected: [signed(ID_A, 'a1', 'o1', 'e1')] },
+    );
+
+    assert.deepEqual(refs(result.removed), [{ path: 'a1.webp' }]);
+    assert.deepEqual(refs(result.stored), [{ path: 'a3.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [
+      { path: 'b1.webp' },
+      { path: 'a3.webp' },
+    ]);
+  });
+
+  test('a changed origin alone refuses the write', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a2', 'o2', 'e1')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A],
+        [signed(ID_A, 'a3', 'o1', 'e1')],
+        { expected: [signed(ID_A, 'a1', 'o1', 'e1')] },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+  });
+
+  test("a pair made of two seen pairs' halves refuses the write", async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a9', 'o1', 'e2')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A],
+        [signed(ID_A, 'a3', 'o1', 'e1')],
+        {
+          expected: [
+            signed(ID_A, 'a1', 'o1', 'e1'),
+            signed(ID_A, 'a2', 'o2', 'e2'),
+          ],
+        },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a9.webp' }]);
+  });
+
+  test('a write that removes two identities, one of them changed, is refused whole', async () => {
+    const store = mediaStore();
+    const id = await newMedia([
+      signed(ID_A, 'a1', 'o1', 'e1'),
+      signed(ID_B, 'b2', 'o2', 'e1'),
+    ]);
+
+    assert.deepEqual(
+      await store.replacePreviews(
+        id,
+        [ID_A, ID_B],
+        [signed(ID_A, 'a3', 'o1', 'e1'), signed(ID_B, 'b3', 'o1', 'e1')],
+        {
+          expected: [
+            signed(ID_A, 'a1', 'o1', 'e1'),
+            signed(ID_B, 'b1', 'o1', 'e1'),
+          ],
+        },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [
+      { path: 'a1.webp' },
+      { path: 'b2.webp' },
+    ]);
+  });
+
+  test('an identity that comes only from the rows is fenced too', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a2', 'o2', 'e2')]);
+
+    assert.deepEqual(
+      await store.replacePreviews(id, [], [signed(ID_A, 'a3', 'o1', 'e1')], {
+        expected: [signed(ID_A, 'a1', 'o1', 'e1')],
+      }),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+  });
+
+  test('a null row in expected is outside the fence, as a row without an identity is', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a1', 'o1', 'e1')]);
+
+    const result = await store.replacePreviews(
+      id,
+      [ID_A],
+      [signed(ID_A, 'a3', 'o1', 'e1')],
+      {
+        expected: [null as unknown as Preview, signed(ID_A, 'a1', 'o1', 'e1')],
+      },
+    );
+
+    assert.deepEqual(refs(result.removed), [{ path: 'a1.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a3.webp' }]);
+  });
+
+  test('a legacy row without signatures matches as null', async () => {
+    const store = mediaStore();
+    const legacy = signed(ID_A, 'legacy');
+    const id = await newMedia([legacy]);
+
+    const result = await store.replacePreviews(
+      id,
+      [ID_A],
+      [signed(ID_A, 'a2', 'o1', 'e1')],
+      { expected: [legacy] },
+    );
+
+    assert.deepEqual(refs(result.removed), [{ path: 'legacy.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a2.webp' }]);
+
+    const other = await newMedia([legacy]);
+    assert.deepEqual(
+      await store.replacePreviews(
+        other,
+        [ID_A],
+        [signed(ID_A, 'a2', 'o1', 'e1')],
+        { expected: [signed(ID_A, 'x', 'o1', 'e1')] },
+      ),
+      { stored: [], removed: [] },
+    );
+    assert.deepEqual(refs(await storedPreviews(other)), [
+      { path: 'legacy.webp' },
+    ]);
+  });
+
+  test('one changed row of two in an identity refuses the write', async () => {
+    const store = mediaStore();
+    const first = signed(ID_A, 'a1', 'o1', 'e1');
+    const second = signed(ID_A, 'a2', 'o1', 'e1');
+    const id = await newMedia([first, second]);
+    await Media().collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(id) },
+      { $set: { 'previews.1.encodeSig': 'e9' } },
+    );
+    const next = signed(ID_A, 'a3', 'o1', 'e1');
+
+    assert.deepEqual(
+      await store.replacePreviews(id, [ID_A], [next], {
+        expected: [first, second],
+      }),
+      { stored: [], removed: [] },
+    );
+    const rows = await storedPreviews(id);
+    assert.deepEqual(refs(rows), [{ path: 'a1.webp' }, { path: 'a2.webp' }]);
+    assert.equal(rows[1].encodeSig, 'e9');
+
+    const result = await store.replacePreviews(id, [ID_A], [next], {
+      expected: [first, second, signed(ID_A, 'a2', 'o1', 'e9')],
+    });
+    assert.deepEqual(refs(result.removed), [
+      { path: 'a1.webp' },
+      { path: 'a2.webp' },
+    ]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'a3.webp' }]);
+  });
+
+  test('an identity with no row at task start: applied while none exists, refused once one does', async () => {
+    const store = mediaStore();
+    // Matched as a string, never read as a field path.
+    const odd = '$resizer:default:16x16:webp:';
+    const id = await newMedia([signed(ID_B, 'b1')]);
+    const replace = () =>
+      store.replacePreviews(id, [odd], [signed(odd, 'n1')], {
+        expected: [signed(ID_B, 'b1')],
+      });
+
+    assert.deepEqual(refs((await replace()).stored), [{ path: 'n1.webp' }]);
+    const rows = await storedPreviews(id);
+    assert.deepEqual(refs(rows), [{ path: 'b1.webp' }, { path: 'n1.webp' }]);
+
+    assert.deepEqual(await replace(), { stored: [], removed: [] });
+    assert.deepEqual(await storedPreviews(id), rows);
+  });
+
+  test('without expected the replace is unconditional, and a replace that targets no identity still writes', async () => {
+    const store = mediaStore();
+    const id = await newMedia([signed(ID_A, 'a1', 'o1', 'e1')]);
+    await store.replacePreviews(id, [ID_A], [signed(ID_A, 'a2', 'o2', 'e2')]);
+
+    // invalidate()'s call: no expected.
+    const result = await store.replacePreviews(id, [ID_A], []);
+    assert.deepEqual(refs(result.removed), [{ path: 'a2.webp' }]);
+    assert.deepEqual(await storedPreviews(id), []);
+
+    // No targeted identity, so no fence: MongoDB refuses an empty $nor.
+    const untargeted = await store.replacePreviews(
+      id,
+      [],
+      [preview(undefined, 'x')],
+      { expected: [] },
+    );
+    assert.deepEqual(refs(untargeted.stored), [{ path: 'x.webp' }]);
+    assert.deepEqual(refs(await storedPreviews(id)), [{ path: 'x.webp' }]);
+  });
+
+  // Mongoose casts what `$elemMatch` holds by the shape of `previews`, and under `strictQuery` (a
+  // framework host's global default) it drops the paths it does not know, or throws. The fence,
+  // and the identity filter of an append, must reach MongoDB whole on each shape the store
+  // supports: declared rows (the fragment), loose rows that declare neither signature, loose rows
+  // that declare no identity either, an array of Mixed, a plain array and a Mixed path. The setting
+  // is given where it governs that cast: on loose rows, their own schema.
+  const rowFields = resizeMediaSchemaFragment.previews[0];
+  for (const [shape, previews] of [
+    ['the fragment', () => [rowFields]],
+    [
+      'loose rows',
+      (strictQuery) => [
+        new mongoose.Schema(
+          { identity: String, sizeKey: String },
+          { strict: false, strictQuery },
+        ),
+      ],
+    ],
+    [
+      'loose rows without identity',
+      (strictQuery) => [
+        new mongoose.Schema(
+          { sizeKey: String },
+          { strict: false, strictQuery },
+        ),
+      ],
+    ],
+    ['an array of Mixed', () => [{ type: 'Mixed' }]],
+    ['a plain array', () => []],
+    ['a Mixed path', () => ({ type: 'Mixed' })],
+  ] as [string, (strictQuery: true | 'throw') => unknown][]) {
+    for (const strictQuery of [true, 'throw'] as const) {
+      const shapeModel = () =>
+        mediaModelWith(
+          `Fence${shape.replaceAll(/[^A-Za-z]/g, '')}${strictQuery === true ? 'Strict' : 'Throw'}`,
+          previews(strictQuery),
+          { strictQuery },
+        );
+
+      test(`${shape}, strictQuery ${strictQuery}: an append of a stored identity stores nothing`, async () => {
+        const model = shapeModel();
+        const store = new MongoMediaStore({ model });
+        const id = await newMedia([], model);
+        const first = signed(ID_A, 'a1', 'o1', 'e1');
+
+        assert.deepEqual(await store.appendPreviews(id, [first]), [first]);
+        assert.deepEqual(
+          await store.appendPreviews(id, [signed(ID_A, 'a2', 'o1', 'e1')]),
+          [],
+        );
+        assert.deepEqual(refs(await storedPreviews(id, model)), [
+          { path: 'a1.webp' },
+        ]);
+      });
+
+      test(`${shape}, strictQuery ${strictQuery}: an unchanged row is replaced, a changed one is refused, and a legacy row matches as null`, async () => {
+        const model = shapeModel();
+        const store = new MongoMediaStore({ model });
+        const next = signed(ID_A, 'a3', 'o1', 'e1');
+
+        const unchanged = await newMedia(
+          [signed(ID_A, 'a1', 'o1', 'e1')],
+          model,
+        );
+        const applied = await store.replacePreviews(unchanged, [ID_A], [next], {
+          expected: [signed(ID_A, 'a1', 'o1', 'e1')],
+        });
+        assert.deepEqual(refs(applied.removed), [{ path: 'a1.webp' }]);
+        assert.deepEqual(refs(await storedPreviews(unchanged, model)), [
+          { path: 'a3.webp' },
+        ]);
+
+        const changed = await newMedia([signed(ID_A, 'a2', 'o2', 'e2')], model);
+        assert.deepEqual(
+          await store.replacePreviews(changed, [ID_A], [next], {
+            expected: [signed(ID_A, 'a1', 'o1', 'e1')],
+          }),
+          { stored: [], removed: [] },
+        );
+        assert.deepEqual(refs(await storedPreviews(changed, model)), [
+          { path: 'a2.webp' },
+        ]);
+
+        const legacy = signed(ID_A, 'legacy');
+        const kept = await newMedia([legacy], model);
+        assert.deepEqual(
+          await store.replacePreviews(kept, [ID_A], [next], {
+            expected: [signed(ID_A, 'x', 'o1', 'e1')],
+          }),
+          { stored: [], removed: [] },
+        );
+        const replaced = await newMedia([legacy], model);
+        const result = await store.replacePreviews(replaced, [ID_A], [next], {
+          expected: [legacy],
+        });
+        assert.deepEqual(refs(result.removed), [{ path: 'legacy.webp' }]);
+        assert.deepEqual(refs(await storedPreviews(replaced, model)), [
+          { path: 'a3.webp' },
+        ]);
+      });
+    }
+  }
 });
 
 describe('MongoMediaStore.verify(): the media model must store preview identities', () => {
@@ -2507,6 +2970,106 @@ describe('a ref compared through BSON, on a driver that names files by their byt
     assert.equal(
       (after.storageRef as { key: string }).key,
       (fired[0].storageRef as { key: string }).key,
+    );
+  });
+});
+
+// The spec's end-to-end case: the host deletes the document and calls deleteMedia() with the copy it
+// loaded before, while a worker is uploading a preview of the same media. deleteMedia() deletes the
+// files the copy names; the task finds the media gone at its write and deletes its own upload.
+describe('deleteMedia() while a worker uploads', () => {
+  test('the document deleted while a worker uploads: after idle only the original is on disk', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'resize-delete-media-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const publicRoot = join(root, 'public');
+    const storage = new LocalFsStorage({
+      rootDir: publicRoot,
+      publicBaseUrl: '/m',
+    });
+    // Once armed, the next public upload first runs the hook.
+    let hook: (() => Promise<void>) | undefined;
+    const upload = storage.upload.bind(storage);
+    storage.upload = async (args) => {
+      if (hook && args.visibility === 'public') {
+        const run = hook;
+        hook = undefined;
+        await run();
+      }
+      return upload(args);
+    };
+    // Every file under the temp root (the public root and the private one beside it), as paths
+    // relative to it.
+    const filesOnDisk = async () =>
+      (await readdir(root, { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(root, join(entry.parentPath, entry.name)))
+        .sort();
+    const logger: ResizeLogger = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    const tasks = new MemoryTaskQueue({
+      timing: { idlePollMs: 5, retryBackoffMs: { base: 5, max: 5 } },
+    });
+    const store = mediaStore();
+    const r = new Resizer({
+      config: makeImageConfig({ formats: ['webp'] }),
+      logger,
+      storage,
+      media: store,
+      tasks,
+    });
+    const png = await sharp({
+      create: {
+        width: 64,
+        height: 48,
+        channels: 3,
+        background: { r: 0, g: 120, b: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const original = await r.uploadOriginal({
+      body: png,
+      visibility: 'private',
+    });
+    const id = String((await Media().create({ original }))._id);
+    await r.generate({
+      media: (await store.loadMedia(id)) as MediaLike,
+      sizes: [{ width: 16, height: 16 }],
+    });
+    const originalFile = join(
+      'public-private',
+      (original.storageRef as { path: string }).path,
+    );
+    const onDisk = await filesOnDisk();
+    assert.equal(onDisk.length, 2, 'sanity check: the original and a preview');
+    assert.ok(onDisk.includes(originalFile), 'sanity check: the original');
+    const copy = (await Media().findById(id).lean()) as unknown as MediaLike;
+    let removed: Awaited<ReturnType<Resizer['deleteMedia']>> | undefined;
+    hook = async () => {
+      await Media().deleteOne({ _id: id });
+      removed = await r.deleteMedia({ media: copy });
+    };
+
+    await r.resolve({ media: copy, sizes: [{ width: 32, height: 32 }] });
+    await workUntil({ logger, resizers: [r] }, () =>
+      tasks.rows.every(
+        (row) => row.status === 'completed' || row.status === 'dead',
+      ),
+    );
+
+    assert.deepEqual(removed, {
+      deleted: [copy.previews?.[0]?.storageRef],
+      failed: [],
+    });
+    assert.deepEqual(await filesOnDisk(), [originalFile]);
+    await storage.download(original.storageRef);
+    // One delivery: the upload after the hook succeeded, and the task deleted it itself.
+    assert.deepEqual(
+      tasks.rows.map((row) => [row.status, row.attempts]),
+      [['completed', 1]],
     );
   });
 });

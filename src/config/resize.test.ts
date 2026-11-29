@@ -524,6 +524,33 @@ describe('config split: core validation vs framework loading', () => {
     }
   });
 
+  test('worker.stopGraceMs is kept when set and absent when not; a negative, fractional, too large or string value is RESIZE_CONFIG_INVALID', () => {
+    assert.equal(
+      resolveProcessConfig({ worker: { stopGraceMs: 2000 } }).worker
+        .stopGraceMs,
+      2000,
+    );
+    assert.equal(
+      resolveProcessConfig({ worker: { stopGraceMs: 0 } }).worker.stopGraceMs,
+      0,
+    );
+    assert.equal(
+      Object.hasOwn(resolveProcessConfig({ worker: {} }).worker, 'stopGraceMs'),
+      false,
+    );
+    for (const stopGraceMs of [-1, 1.5, 2_147_483_648, '2000']) {
+      assert.throws(
+        () => resolveProcessConfig({ worker: { stopGraceMs } }),
+        configError(
+          'RESIZE_CONFIG_INVALID',
+          '`worker.stopGraceMs`',
+          `src/config/resize.ts ${OVERRIDE}`,
+        ),
+        String(stopGraceMs),
+      );
+    }
+  });
+
   test('queues, worker or coordination in another file, or in an explicit config, is RESIZE_CONFIG_INVALID naming the key and the override', () => {
     for (const [key, value] of [
       ['queues', { default: { driver: 'database' } }],

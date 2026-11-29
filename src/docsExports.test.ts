@@ -174,6 +174,7 @@ const TASK_PATH = [
   'helpers/raster.ts',
   'plan.ts',
   'previewRecorder.ts',
+  'cleanup.ts',
   'catalog.ts',
   'freshness.ts',
   'images.ts',
@@ -332,7 +333,7 @@ const PUSH_LEAD = [
   '4. **Redrive `maxReceiveCount` = `maxAttempts` + 2** (7 for the default 5). Too low, and SQS moves the message itself, with no module line, hook or cooldown.',
   "5. **A visibility timeout at least 6 × the function timeout**, which is AWS's rule. Set `coordination.gateTtlMs` at or above it.",
   "6. **A `deadLetterQueueUrl` in the queue's entry.** Without one a dead task is deleted at its last delivery.",
-  '7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, and S3 get and put.',
+  '7. **The IAM permissions `AWSLambdaSQSQueueExecutionRole` lacks:** `sqs:ChangeMessageVisibility` on the queue, `sqs:SendMessage` on the dead-letter queue, S3 get and put, and `s3:DeleteObject` on `bucketPublic` unless `cleanup: false` (see `S3Storage` under [Drivers](#drivers)).',
   '8. **`MaximumConcurrency` on the trigger, rather than low reserved concurrency.** Reserved concurrency throttles, and a throttled receive may count as an attempt.',
 ];
 
@@ -458,13 +459,58 @@ test('UPGRADING.md names every 0.4.0 trap, and what comes before npm i comes fir
     'verify() comes first',
   );
   assert.equal(
-    text.slice(0, from).includes('npm i '),
+    text.slice(0, text.indexOf('\n## From ')).includes('npm i '),
     false,
     'no install in the head',
   );
 });
 
-test('the README top and the 0.4.0 changelog send a host to UPGRADING.md before npm i', () => {
+test('UPGRADING.md names every 0.5.0 break, and what comes before npm i comes first', () => {
+  const text = read('UPGRADING.md');
+  const from = text.indexOf('## From 0.4.x to 0.5.0');
+  const to = text.indexOf('## From 0.3.x to 0.4.0');
+  assert.ok(from >= 0 && to > from, 'UPGRADING.md sections not found');
+  const section = text.slice(from, to).replace(/\s+/g, ' ');
+  for (const needle of [
+    's3:DeleteObject',
+    'cleanup: false',
+    'copies `previews`',
+    'deleteMedia',
+    'RESIZE_MEDIA_STILL_EXISTS',
+    'storage.delete?.(',
+    'keeps the files',
+    'invalidate()',
+    'onPreviewReplaced',
+    'undeleted',
+    'their files are not deleted',
+    'ResizeGenerateError',
+    'expected',
+    'stopGraceMs',
+    '2147483647',
+    'given back',
+    'keeps its counted attempt',
+    'meta.signal',
+    'serveStale',
+    'formatPublicUrls',
+    '`accept`',
+    'cacheControl',
+    'MediaInput',
+    'as MediaLike',
+  ]) {
+    assert.ok(section.includes(needle), needle);
+  }
+  const install = section.indexOf('npm i @adaptivestone/');
+  assert.ok(
+    install > section.indexOf('s3:DeleteObject'),
+    'the IAM grant comes first',
+  );
+  assert.ok(
+    install > section.indexOf('cleanup: false'),
+    'cleanup: false comes first',
+  );
+});
+
+test('the README top and the 0.5.0 and 0.4.0 changelogs send a host to UPGRADING.md before npm i', () => {
   // UPGRADING.md reaches node_modules only through the npm i it warns about, so npmjs.com's README
   // points at it by its GitHub URL. The changelog ships beside it, so it links relatively, and the
   // GitHub Release body (the changelog section) gets the tag's URL from RELEASE.md's command.
@@ -482,13 +528,18 @@ test('the README top and the 0.4.0 changelog send a host to UPGRADING.md before 
     ),
     'the README top, above its first section',
   );
-  const opening = /^# 0\.4\.0\n\n([\s\S]*?)\n\n/m.exec(read('CHANGELOG.md'));
-  assert.ok(opening, 'CHANGELOG.md has a # 0.4.0 section');
-  assert.match(
-    opening[1].replace(/\s+/g, ' '),
-    pointer('\\./UPGRADING\\.md'),
-    'the first paragraph of # 0.4.0',
-  );
+  for (const version of ['0.5.0', '0.4.0']) {
+    const opening = new RegExp(
+      `^# ${version.replaceAll('.', '\\.')}\\n\\n([\\s\\S]*?)\\n\\n`,
+      'm',
+    ).exec(read('CHANGELOG.md'));
+    assert.ok(opening, `CHANGELOG.md has a # ${version} section`);
+    assert.match(
+      opening[1].replace(/\s+/g, ' '),
+      pointer('\\./UPGRADING\\.md'),
+      `the first paragraph of # ${version}`,
+    );
+  }
   const release = read('RELEASE.md');
   for (const tag of ['vX.Y.Z', 'vX.Y.0-rc.N']) {
     assert.ok(

@@ -63,6 +63,15 @@ export interface UploadOriginalOpts {
   body: Buffer | Uint8Array;
   visibility: 'public' | 'private';
   namespace?: string;
+  // What this call accepts, within upload.*: it narrows and never widens. A key left out, or null,
+  // narrows nothing. Malformed (an unknown key or an object that is not plain included), or a format
+  // upload.formats does not list: RESIZE_UPLOAD_ACCEPT_INVALID, before the bytes are read.
+  accept?: {
+    formats?: OriginalFormat[] | null; // a non-empty list; each id in upload.formats
+    maxBytes?: number | null; // a positive safe integer; above upload.maxBytes it changes nothing
+    minWidth?: number | null; // a positive safe integer: the upright width the returned Original records
+    minHeight?: number | null; // the same, for the height; an SVG's measured size counts too
+  } | null;
 }
 
 export interface AdoptOriginalOpts {
@@ -117,6 +126,29 @@ export interface MediaLike {
   previews?: Preview[];
 }
 
+/**
+ * A media as a database hands it back: a hydrated or lean Mongoose document of a schema that spreads
+ * resizeMediaSchemaFragment passes as it is. Any field may be absent or null, and `filters` is what a
+ * Mixed path reads as. resolve, prewarm, generate, invalidate, deleteMedia and isCatalogCovered take
+ * it; a MediaLike is one. A null `previews` reads as no rows, but store `[]` or leave the field out,
+ * never null: MongoMediaStore appends with `$push`, which MongoDB refuses on null.
+ * generate() and invalidate() update the object passed, `readonly` notwithstanding: generate() may
+ * replace its `previews` and set the original's width and height, and invalidate() splices the rows
+ * it removed out of `previews`.
+ */
+export interface MediaInput {
+  id?: string | null;
+  _id?: { toString(): string } | null;
+  original?: { [K in keyof Original]?: Original[K] | null } | null;
+  previews?:
+    | readonly ({
+        [K in Exclude<keyof Preview, 'filters'>]?: Preview[K] | null;
+      } & {
+        filters?: unknown;
+      })[]
+    | null;
+}
+
 // fit:true → the uncropped variant bounded by config.maxSize (size key "fit").
 // width/height present → a cropped (cover) variant. filters → keyed alternate rendering.
 export interface SizeInput {
@@ -146,7 +178,8 @@ export interface ReadyEntry {
    * Set only when the stored preview is stale: made from another original, or with other image
    * settings or pipeline version, or it cannot be proven fresh (written before previews recorded
    * their signatures, or its media has no stored dimensions or no original). It is still served,
-   * and its replacement is requested like a missing variant (see `ReadDecision.stale`).
+   * unless its pipeline sets `serveStale: false`, and its replacement is requested like a missing
+   * variant (see `ReadDecision.stale`).
    */
   stale?: true;
 }
@@ -159,7 +192,8 @@ export interface ReadDecision {
    * `missing`. Like `missing`, they are requested, and queued only when the read queues (not
    * with `enqueueMissing: false`, without an original, or without a usable task queue), so it does
    * not confirm a queued task; nor that the stale preview was served (a cell whose `publicUrl`
-   * threw is not). Set only when there is one, so a fresh decision has no `stale` key.
+   * threw is not). Set only when there is one, so a fresh decision has no `stale` key. A pipeline
+   * with `serveStale: false` lists its stale cells in `missing`, never here.
    */
   stale?: MissingPreview[];
 }
@@ -244,7 +278,7 @@ export interface PictureUrls {
 export type LazyPart<T> = () => T | Promise<T>;
 
 export interface ResolveOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -254,7 +288,7 @@ export interface ResolveOpts {
 }
 
 export interface PrewarmOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -264,7 +298,7 @@ export interface PrewarmOpts {
 
 // Options for eager `generate`.
 export interface GenerateOpts {
-  media: MediaLike;
+  media: MediaInput;
   sizes: SizeInput[];
   pipeline?: string; // selects a registered pipeline; default 'default'
   formats?: PreviewFormat[]; // default = config.formats
@@ -281,14 +315,17 @@ export interface GenerateResult {
   // The storage refs of the stored rows the write that stored `created` removed (one write): the
   // outdated rows, or a row of the same identity another worker stored meanwhile. Set only when
   // there are any, so never with `persist: false`. A ref a new row of that write or the original
-  // holds is left out, because that file is in use. Their files are not deleted: that is the host's
-  // job.
+  // holds is left out, because that file is in use. With cleanup on and a storage with delete(),
+  // the module deleted those files, except those in `undeleted` or kept on doubt.
   replaced?: StorageRef[];
+  // The refs the cleanup could not delete (each logged); set only when there are any. See README
+  // Deleting files.
+  undeleted?: StorageRef[];
 }
 
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.
 export interface InvalidateOpts {
-  media: MediaLike;
+  media: MediaInput;
   pipeline?: string; // only its rows; default: every pipeline of this Resizer
 }
 
@@ -340,6 +377,8 @@ export interface ResizeConfig {
   // Variants processed in parallel per queued task or generate() call. Default 4; keep
   // concurrency × the worker's Sharp concurrency ≈ CPU cores.
   concurrency: number;
+
+  cleanup?: boolean; // default true; see README Deleting files
 }
 
 // Queue timing: a task queue's timing (MongoTaskQueue / SqsTaskQueue `timing`; in a framework host,
@@ -350,7 +389,7 @@ export interface QueueTimingOptions {
   retryBackoffMs: { base: number; max: number }; // default { base: 5000, max: 300000 }
   maxAttempts: number; // default 5 — deliveries before dead-letter (every lease counts, incl. reclaims)
   idlePollMs: number; // default 1000, at most 2147483647 — sleep after an empty poll
-  taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed
+  taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed (given back when a worker stop came first)
 }
 
 // How a Resizer with a task queue coordinates its queued work, in ms
@@ -372,6 +411,10 @@ export interface FrameworkWorkerConfig {
   enabled: boolean; // default false — permits `npm run cli ResizeWorker` to run
   sharpConcurrency: number; // default 1 — sharp.concurrency()
   sharpCache: boolean; // default false — sharp.cache()
+  // No default (no deadline); 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a
+  // task still running is detached and no queue or lock call is waited for, so 0 detaches a running
+  // task at once. See README "Stopping a worker".
+  stopGraceMs?: number;
 }
 
 // Where a Resizer keeps files: the config's `storage` section (createResizer's config, or a
@@ -391,6 +434,7 @@ export interface S3StorageConfig {
   region?: string;
   endpoint?: string; // S3-compatible: MinIO / localstack / R2
   forcePathStyle?: boolean;
+  cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: no header (not no-store)
 }
 export type StorageConfig = LocalStorageConfig | S3StorageConfig;
 

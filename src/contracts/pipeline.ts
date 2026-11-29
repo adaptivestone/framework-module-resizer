@@ -16,6 +16,11 @@ export type BeforeStep = (
     source: SourceInfo;
     scale: number;
     ctx: Record<string, unknown>;
+    /**
+     * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
+     * `generate()` and under push delivery.
+     */
+    signal?: AbortSignal;
   },
 ) => Raster | Promise<Raster>;
 
@@ -35,6 +40,11 @@ export type VariantStep = (
     media: MediaLike;
     source: SourceInfo;
     ctx: Record<string, unknown>;
+    /**
+     * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
+     * `generate()` and under push delivery.
+     */
+    signal?: AbortSignal;
   },
 ) => Raster | Promise<Raster>;
 
@@ -46,4 +56,11 @@ export interface Pipeline {
    * this pipeline are regenerated on their next read.
    */
   version?: string;
+  /**
+   * `false`: a stale stored preview of this pipeline is never served. Its cell is missing until the
+   * read finds a fresh row for it: queued through `beforeEnqueue` and listed in `decision.missing`.
+   * A row stale for any reason is hidden (another original, other image settings, another
+   * `version`, or a row the read cannot prove fresh). Default `true`; only `false` hides.
+   */
+  serveStale?: boolean;
 }

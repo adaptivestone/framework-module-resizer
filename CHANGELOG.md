@@ -1,3 +1,131 @@
+# 0.5.0
+
+Before you upgrade, read [`UPGRADING.md`](./UPGRADING.md): it lists what to change before you run
+`npm i`.
+
+**Breaking changes**
+
+- **Cleanup is on by default.** The worker and `generate()` delete the preview files their own
+  writes leave unreferenced: the files of the rows a replace removed, and their own uploads the
+  media store did not store (the media is gone, another worker's row holds the identity, the
+  replace was refused, or the store left the row out). A file is deleted only after a write the
+  store acknowledged, and only when a fresh `loadMedia` then shows the media gone, or no preview
+  row and not the original naming its ref (refs compare in their stored form, without a top-level
+  `namespace`). A failed read, or a write that threw, keeps the files and logs their refs. S3 needs
+  `s3:DeleteObject` on `bucketPublic`: a delete that fails is logged as a `warn` ("could not
+  delete the preview file …; it stays in storage"), the file stays, and `generate()` returns its
+  ref in `undeleted`. A replaced file is deleted as soon as its replacement is stored, so a page or
+  a response built before then names a URL that fails. A host that copies `previews` between
+  documents, runs a second database that names the same files (a staging copy of production on its
+  bucket, say), or delays its deletes for its cache time, sets `cleanup: false` (a config key, and
+  an option of `new Resizer`, `createResizer` and `new FrameworkResizer`), which deletes nothing, as
+  in 0.4; so does a storage without `delete`. See [Deleting files](./README.md#deleting-files).
+- **`MongoMediaStore` refuses a late replace.** The replace of the worker and `generate()` is fenced
+  on the media's rows when its render started (for `generate()`, the rows of the `media` the caller
+  passed): when a stored row of a replaced identity carries an `origin` and `encodeSig` pair not seen
+  then, or a row exists of an identity that had none, it writes nothing. The module reloads the
+  media to tell that from a gone media, logs a `warn` ("resize: the media store refused to replace
+  …"), and, with cleanup on, deletes the uploads. A newer row with the same signatures can still be
+  replaced, by an equal render, and `invalidate()` is not fenced. See **Late writes** under
+  [Deleting files](./README.md#deleting-files).
+- **A stop before the timeout is a give-back.** A task whose `taskTimeoutMs` runs out after a
+  worker stop is given back, where 0.4 failed it with `RESIZE_TASK_TIMEOUT` and counted an attempt.
+  On Mongo, `release` takes the attempt back; SQS counts every receive, a give-back too. With
+  `stopGraceMs`, a task detached at the deadline keeps its counted attempt. See
+  [Stopping a worker](./README.md#stopping-a-worker).
+
+Nothing regenerates or migrates, and custom drivers keep compiling, except a storage driver whose
+own `delete` method is not assignable to `delete(ref: StorageRef): Promise<void>` (see UPGRADING):
+every new contract member is optional.
+
+- **Reversed from 0.4.0:** deleting storage objects is no longer only the host's job. The module
+  deletes the preview files it made once no row names them; originals stay the host's unless it
+  calls `deleteMedia({ originals: 'delete' })`.
+
+**Changed**
+
+- The `info` line for replaced rows no longer says "; their files are not deleted": it reads
+  `resize: replaced <n> outdated preview(s) of media <id>: storage refs <refs>`. A filter or alert on
+  the old text must match the shorter line.
+- `generate()` counts a variant the media store refused in `failed`, unless its fresh read shows the
+  variant fresh; a gone media counts none, and a failed read counts all. It fences on the copy of
+  the media the caller passed, so a copy that went stale after a lost race gets its replace
+  refused. When every variant is refused and none reads fresh, it throws `ResizeGenerateError` where
+  0.4 returned. To tell, it reads the media once after its write, with `cleanup: false` too (with
+  cleanup on, it also reads when it has files to delete).
+- After a refused replace, a worker task's coverage comes from the fresh read alone, so a read that
+  lags fails the task once more, and the retry renders again.
+- An appended row the media store left out, when the reload that would tell why fails, is now
+  `failed`, not `duplicate`: the `warn` "resize: the media store left out … preview(s) for media …,
+  and the media could not be reloaded to tell why" names its upload. Coverage then comes from the
+  fresh read, so the task retries only if that read does not show the variant. In `generate()` it
+  counts in `failed` like a refused variant.
+- In metrics, a refused variant (a refused replace, or such a left-out row) is a `resize.variant` of
+  outcome `failed` with no `code`.
+- `generate()` logs a new `warn`, "resize generate: could not reload media … after its write", when
+  its fresh read fails, and then deletes nothing.
+- `onPreviewReplaced` now fires after the cleanup, which follows the fresh read when one is made
+  (always in the worker), also when that read fails. 0.4 fired it right after the write.
+- A custom model-shaped `MongoMediaModel` gets `strictQuery: false` in the options of
+  `replacePreviews` (which `invalidate()` uses) and of every append write, where only the dimension
+  write had it, and, with `expected`, `$nor`, `$elemMatch` and `$nin` on `previews` beside `_id` in
+  the replace's filter. A Mongoose model accepts them as it is.
+- Three host rules, now documented: keep the media model's reads on the primary (Mongoose's default)
+  in every process that runs the module; call `deleteMedia()`, and `generate()` for a media that
+  already has previews, outside a database transaction; never adopt a preview's own file as an
+  original, but copy it to a new key and adopt the copy.
+- `worker.stopGraceMs` and `runWorker({ stopGraceMs })` take 0 to 2147483647; anything else is
+  `RESIZE_CONFIG_INVALID`. `0` detaches whatever still runs at once. A complete, fail or give-back
+  unanswered at the deadline is left to its lease, and may still land later, with no task event,
+  observer call or `resize.task` outcome. The deadline bounds a started worker, not its start
+  checks: a stop during them waits for them, with no task claimed.
+- A task detached at the deadline gets no terminal call: no task observer fires, and no
+  `resize.task` outcome is counted for it. A call already in progress then is not cancelled: an
+  upload finishes, and so does an `appendPreviews`, which on `MongoMediaStore` stores the rest of its
+  rows.
+- `meta.signal` aborts only at a worker stop; it is `undefined` in `generate()` and under push
+  delivery.
+- A renewal that reports the lease lost while the task's end waits for its gate calls now leaves the
+  task to its next delivery (`resize worker: task … lost its lease — left to its next delivery`), as
+  one that reported it earlier did, where 0.4 went on to complete, fail or give it back.
+- The `media` of `ResolveOpts`, `PrewarmOpts`, `GenerateOpts` and `InvalidateOpts` is now a
+  `MediaInput`, so host code that reads `opts.media` from these types as a `MediaLike` stops
+  compiling: narrow the value, or keep a `MediaLike` variable of its own.
+- A `null` element in `previews` is skipped: it made `resolve()` serve nothing and `generate()` /
+  `invalidate()` throw.
+
+**New**
+
+- `resizer.deleteMedia({ media, originals? })` deletes the files of a media whose document is gone,
+  with the new codes `RESIZE_MEDIA_STILL_EXISTS` and `RESIZE_STORAGE_DELETE_MISSING`: see **Deleting
+  a media** under [Operations](./README.md#operations).
+- `ResizeStorage.delete(ref)`, optional, on `LocalFsStorage` and `S3Storage`:
+  [Drivers](./README.md#drivers).
+- `GenerateResult.undeleted`, the refs the cleanup could not delete:
+  [Deleting files](./README.md#deleting-files).
+- `MediaStore.replacePreviews(…, { expected })`, the fence: [Drivers](./README.md#drivers).
+- `worker.stopGraceMs` and `runWorker({ stopGraceMs })` bound a stop:
+  [Stopping a worker](./README.md#stopping-a-worker).
+- `meta.signal` in `beforeSteps` and `variantSteps`, the worker's stop:
+  [Stopping a worker](./README.md#stopping-a-worker).
+- `serveStale: false` on a pipeline never serves a stale preview, and any other value than a boolean
+  throws `RESIZE_CONFIG_INVALID` at construction:
+  [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
+- `uploadOriginal({ accept })` narrows the upload rules for one call, with the new codes
+  `RESIZE_ORIGINAL_TOO_SMALL` and `RESIZE_UPLOAD_ACCEPT_INVALID`:
+  [Stored originals](./README.md#stored-originals-svg-and-namespace).
+- S3 `cacheControl` sets the `Cache-Control` of public objects, or sends none with `false`:
+  [Drivers](./README.md#drivers).
+- `MediaInput`: `resolve`, `prewarm`, `generate`, `invalidate`, `deleteMedia` and
+  `isCatalogCovered` take a hydrated or lean document with no cast:
+  [Without the framework](./README.md#without-the-framework).
+
+**Known issues**
+
+- A dead task runs again after each cooldown whatever its error, `retryable: false` included.
+- `MongoMediaStore` does not support a global Mongoose `sanitizeFilter: true` on the media model's
+  connection: it stores no new preview, as in 0.4.1.
+
 # 0.4.1
 
 Docs and tests only: no shipped behaviour changes, and nothing to change before you upgrade. The

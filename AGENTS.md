@@ -87,7 +87,7 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Nothing is read from the framework until first use, so this file can be imported statically
    anywhere, even before `Server.init()`. Options win over the config: `storage`, `media`, `locks`,
    `tasks` (`false` = eager only), `coordination`, `logger`, `events`, `config`, `configName`,
-   `queueName`, `name`, `decoders`, `engine`, `drivers`, `metrics`; see
+   `queueName`, `name`, `decoders`, `engine`, `drivers`, `metrics`, `cleanup`; see
    [Drivers](./README.md#drivers). `decoders` and `engine` are passed in code in every process that
    renders or calls `verify()`. With `queues` on several backends, `resizer.tasks` is a
    `RoutingTaskQueue`: ask `carrierOf(resizer.tasks, name)` for a name's backend, and do not test
@@ -126,10 +126,10 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Set `mediaModelName: 'File'` (your host media model's name). It holds the Resizer's own sections:
    - `storage`: `{ driver: 'local', rootDir, publicBaseUrl, privateRootDir? }` or
      `{ driver: 's3', bucketPublic, bucketPrivate?, publicBaseUrl?, region?, endpoint?,
-     forcePathStyle? }` (credentials from the AWS chain). Local: the framework serves no static
-     files, so serve exactly `rootDir`, never a parent, as below: `privateRootDir` sits beside it by
-     default, and the module cannot detect that. The scaffold takes `publicBaseUrl` from
-     `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment;
+     forcePathStyle?, cacheControl? }` (credentials from the AWS chain). Local: the framework
+     serves no static files, so serve exactly `rootDir`, never a parent, as below: `privateRootDir`
+     sits beside it by default, and the module cannot detect that. The scaffold takes
+     `publicBaseUrl` from `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment;
    - `queue`: the name of a `queues` entry, or `false` = eager only.
 
    and the PROCESS-WIDE sections, read only from `src/config/resize.ts`:
@@ -137,8 +137,8 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
      `{ driver: 'sqs', queueUrl, deadLetterQueueUrl?, waitTimeSeconds?, region?, endpoint?, …timing }`,
      where timing is any of `leaseMs`, `retryBackoffMs`, `maxAttempts`, `idlePollMs`, `taskTimeoutMs`;
    - `coordination`: `{ gateTtlMs, cooldownMs }` (each `600000` by default);
-   - `worker`: the worker process's `enabled` switch and Sharp tuning (`worker: { enabled: true }` is
-     enough).
+   - `worker`: the worker process's `enabled` switch, Sharp tuning and `stopGraceMs`, the bound on a
+     stop ([Stopping a worker](./README.md#stopping-a-worker)); `worker: { enabled: true }` is enough.
 
    Variant parallelism is the top-level `concurrency`. A second Resizer reads its own file:
    `new FrameworkResizer({ name: 'listings', configName: 'resizeListings' })`, which holds only that
@@ -177,9 +177,8 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    Keep `minimize: false` on the media schema (already the Framework `BaseModel` default; direct
    Mongoose users pass `{ minimize: false }` to `new Schema`), or empty objects in `storageRef` values
    can disappear on save. A hand-written schema has its fields listed under
-   `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` in [Error codes](./README.md#error-codes). With strict types,
-   pass a loaded document as `media: doc as MediaLike` (`import type { MediaLike }`), or type the
-   model's `original`/`previews` paths with `Original`/`Preview` (framework hosts: `TsTypeOverride`).
+   `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` in [Error codes](./README.md#error-codes). A loaded document,
+   hydrated or lean, passes as `media` with no cast (`MediaInput`).
 
 7. Prepare queue infrastructure outside the resizer runtime. The `ResizeTask` model declares its
    indexes (the framework's `Lock` model too, used only beside a task queue without `gatesByTask`,
@@ -221,6 +220,7 @@ const original = await getResizer().uploadOriginal({
   body: buffer,
   visibility: 'private',
   // Optional key prefix: namespace: 'avatars',
+  // Optional, narrows upload.* for this call: accept: { formats: ['jpeg'], minWidth: 200 },
 });
 ```
 
@@ -250,7 +250,8 @@ https://framework.adaptivestone.com/docs/resize#adopting
 
 Read path (DTO builders / controllers). `resolve` NEVER throws and never runs sharp — missing
 variants are enqueued and the decision is returned immediately. A stale stored preview is still
-served, with `stale: true` on its `ReadyEntry`, and its replacement is requested with the missing
+served, with `stale: true` on its `ReadyEntry`, unless its pipeline sets `serveStale: false`, which
+lists the cell in `decision.missing` instead, and its replacement is requested with the missing
 variants; after the `beforeEnqueue` hook the replacements are in `decision.stale`, the rest in
 `decision.missing`. Being listed there does not confirm a task was queued (the gate, a cooldown or a
 queue error can leave it unqueued). See [Freshness](./README.md#freshness):
@@ -327,29 +328,46 @@ import { resizeMediaPaths } from '@adaptivestone/framework-module-resize/framewo
 File.find().select(['mediaType', ...resizeMediaPaths]);
 ```
 
-Remove a media's stored previews. `invalidate` never deletes files and never queues: delete the
-returned refs yourself. New bytes under the same `original.storageRef` and at the same size are not
-detected as stale, so call it after such a replacement:
+Remove a media's stored previews. `invalidate` deletes no file and never queues: delete the
+returned refs with `await getResizer().storage.delete?.(ref)` (a storage without `delete` keeps
+them; never the non-optional call, which fails to compile in a strict host). New bytes under the
+same `original.storageRef` and at the same size are not detected as stale, so call it after such a
+replacement:
 
 ```ts
 const refs = await getResizer().invalidate({ media: fileDoc, pipeline: 'default' }); // omit pipeline: every pipeline
-// delete each ref's object with your own storage client; the next read or prewarm() queues new ones
+for (const ref of refs) await getResizer().storage.delete?.(ref); // the next read or prewarm() queues new ones
+```
+
+Delete a media's files after its document, with the document `findOneAndDelete()` returns: it holds
+every row stored up to the delete. A host that cannot (another store, a custom `MediaStore`) passes
+the copy it loaded before ([Operations](./README.md#operations), **Deleting a media**):
+
+```ts
+const deleted = await File.findOneAndDelete({ _id: fileDoc._id }); // the document first, as stored
+if (deleted) {
+  const { failed } = await getResizer().deleteMedia({ media: deleted }); // originals: 'delete' removes the original too
+}
 ```
 
 Hooks are typed — register at construction (`hooks:`) or later via `getResizer().hook(name, fn)`.
 Waterfalls (read path, real `ctx`): `resolveSizes`, `beforeEnqueue`, `formatPublicUrls`.
 Observers (worker side, and for the first two `generate()` too): `onPreviewGenerated`,
 `onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. Do not wait in an
-observer, and delete old files from `onPreviewReplaced` or a sweep only as
-[Freshness](./README.md#freshness) says.
+observer. With `cleanup` on (the default) the module deletes a replaced row's file itself, once a
+fresh read shows no row names it, before `onPreviewReplaced` fires (a task detached at the stop
+deadline keeps it: see [Stopping a worker](./README.md#stopping-a-worker)); delete from that observer
+only with `cleanup: false` or a storage without `delete`, and keep a sweep either way, as
+[Deleting files](./README.md#deleting-files) says.
 
 Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant
 on that size's pixels, after the resize and before the encode; both take a `Raster` and return a
 `Raster`. A variantStep reads the preview's size from `raster.info` and owns its copy of the pixels.
-An optional pipeline `version` (string) is part of each preview row's `encodeSig`: bump it when a
-step's output changes, and the pipeline's stored previews are regenerated on their next read. Until
-then the old ones are served, as stale. For a change that must hide them (a blur, a redaction),
-rename the pipeline instead: see
+A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in `generate()`
+and under push delivery. An optional pipeline `version` (string) is part of each preview row's
+`encodeSig`: bump it when a step's output changes, and the pipeline's stored previews are
+regenerated on their next read. Until then the old ones are served, as stale. For a change that must
+hide them (a blur, a redaction), set `serveStale: false` on the pipeline, or rename it: see
 [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 
 ```ts
@@ -414,8 +432,13 @@ still logged. See [Metrics](./README.md#metrics).
   `import '../resizer.ts'`.
 - SVG originals stay private, and no original is ever served, so uploaded SVG markup never reaches a
   reader. The module does not sanitize SVG markup.
-- Deleting storage objects is the HOST's job: the module only appends rows, `invalidate` only removes
-  rows and returns their refs, and `onPreviewReplaced` reports each row a write replaced.
+- On its own, the module deletes only preview files: those of the rows its writes remove, and its
+  own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
+  media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
+  document is gone. A host that copies `previews` between documents sets `cleanup: false` and never
+  calls `deleteMedia()`, and so does a second database that names the same files (a staging copy of
+  production on its bucket), unless it gets storage of its own. Never adopt a preview's own file as
+  an original: copy it to a new key and adopt the copy.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from
   a client's input: within the two configured buckets it would publish previews of someone else's
   object.

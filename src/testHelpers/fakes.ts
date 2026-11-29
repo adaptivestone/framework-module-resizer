@@ -696,13 +696,16 @@ export function fakeDatabaseParts(
 
 /**
  * Storage in memory: files by key, refs are `{ key }`, public URLs are `/m/<key>`. `files` is open
- * for assertions.
+ * for assertions. With `withDelete`, `storage.delete` removes the key's file (a missing key is
+ * success) and pushes the key to `deleted`; without it, the storage has no `delete`.
  */
-export function memoryStorage(): {
+export function memoryStorage(opts: { withDelete?: boolean } = {}): {
   storage: ResizeStorage;
   files: Map<string, Buffer>;
+  deleted: string[];
 } {
   const files = new Map<string, Buffer>();
+  const deleted: string[] = [];
   const keyOf = (ref: StorageRef) => (ref as { key: string }).key;
   const storage: ResizeStorage = {
     download: async (ref) => {
@@ -718,7 +721,13 @@ export function memoryStorage(): {
     },
     publicUrl: (ref) => `/m/${keyOf(ref)}`,
   };
-  return { storage, files };
+  if (opts.withDelete) {
+    storage.delete = async (ref) => {
+      files.delete(keyOf(ref));
+      deleted.push(keyOf(ref));
+    };
+  }
+  return { storage, files, deleted };
 }
 
 /** A storage driver whose `fromConfig` builds a new memoryStorage(), kept in `built`. */
@@ -747,6 +756,7 @@ export interface DocMediaCalls {
     mediaId: string;
     identities: string[];
     rows: Preview[];
+    expected?: Preview[];
   }>;
 }
 
@@ -756,7 +766,8 @@ export interface DocMediaCalls {
  * document sees what a worker stored. appendPreviews sets `backfillDims` on the document's
  * original before it stores any row, also when it stores none, and only while storedDims() finds
  * no stored pair, as MongoMediaStore does; replacePreviews follows the media contract on the
- * document. Every call is kept in `appendCalls` and `replaceCalls`.
+ * document but applies no fence (it records `opts.expected` and ignores it, as a 0.4 store does).
+ * Every call is kept in `appendCalls` and `replaceCalls`.
  */
 export function docMedia(
   docs: Map<string, MediaLike>,
@@ -788,8 +799,13 @@ export function docMedia(
       doc.previews = [...rows, ...stored];
       return stored;
     },
-    replacePreviews: async (id, identities, rows) => {
-      replaceCalls.push({ mediaId: id, identities, rows });
+    replacePreviews: async (id, identities, rows, opts) => {
+      replaceCalls.push({
+        mediaId: id,
+        identities,
+        rows,
+        expected: opts?.expected,
+      });
       const doc = docs.get(id);
       if (!doc) {
         return { stored: [], removed: [] };

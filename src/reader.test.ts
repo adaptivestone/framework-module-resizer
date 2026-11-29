@@ -8,6 +8,7 @@ import mongoose, { Schema } from 'mongoose';
 import { Catalog } from './catalog.ts';
 import { defaultCoordination } from './config/resize.ts';
 import type { LockStore } from './contracts/locks.ts';
+import type { Pipeline } from './contracts/pipeline.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { NewTask, TaskAddResult } from './contracts/taskQueue.ts';
 import { Dispatcher } from './dispatcher.ts';
@@ -39,7 +40,12 @@ import {
   makeResizeConfig,
 } from './testHelpers/resizeConfig.ts';
 import { timingOf } from './timing.ts';
-import type { MediaLike, ResizeLogger, StorageRef } from './types.d.ts';
+import type {
+  MediaInput,
+  MediaLike,
+  ResizeLogger,
+  StorageRef,
+} from './types.d.ts';
 
 // ---------------------------------------------------------------------------
 // Harness — a recording ambient app (getConfig('resize') → { mediaModelName },
@@ -705,6 +711,61 @@ describe('resolve — partitioning', () => {
     assert.equal(decision.ready.length, 0);
     assert.equal(decision.missing.length, 1);
     assert.equal(decision.missing[0].sizeKey, '300x300');
+  });
+
+  test('a lean document with null fields reads as one without them: served stale, queued, never a throw', async () => {
+    const tasks = new MemoryTaskQueue();
+    const reader = new Reader(
+      readerDeps(
+        new Dispatcher({
+          tasks,
+          locks: undefined, // a task queue that gates by task needs none
+          coordination: defaultCoordination,
+          timingOf: (queue) => timingOf(tasks, queue),
+          name: 'default',
+          logger: silent,
+        }),
+      ),
+    );
+    const { decision } = await reader.resolve({
+      media: {
+        _id: { toString: () => 'm1' },
+        original: {
+          storageRef: { key: 'o' },
+          width: 64,
+          height: 48,
+          format: null,
+          size: null,
+        },
+        previews: [
+          {
+            storageRef: { key: 'p' },
+            identity: null,
+            resizer: null,
+            pipeline: null,
+            sizeKey: '10x10',
+            format: 'webp',
+            contentType: 'image/webp',
+            filters: null,
+            fit: null,
+            origin: null,
+            encodeSig: null,
+          },
+        ],
+      },
+      sizes: [{ width: 10, height: 10 }],
+    });
+    assert.deepEqual(
+      decision.ready.map((e) => [e.url, e.stale]),
+      [['https://cdn/p', true]],
+    );
+    assert.equal(tasks.added.length, 1);
+    const none = await reader.resolve({
+      media: { id: 'm2', original: null, previews: null },
+      sizes: [{ width: 10, height: 10 }],
+    });
+    assert.deepEqual(none.decision.ready, []);
+    assert.equal(none.decision.missing.length, 1);
   });
 });
 
@@ -2320,19 +2381,23 @@ describe('freshness on the read path', () => {
       storage?: ResizeStorage;
       hooks?: HookBus;
       logger?: ResizeLogger;
+      pipelines?: PipelineRegistry;
+      eagerOnly?: boolean; // no task queue, so no Dispatcher
     } = {},
   ) {
     const tasks = new MemoryTaskQueue();
     const sink = recordingMetrics();
     const deps = readerDeps(
-      new Dispatcher({
-        tasks,
-        locks: undefined, // a task queue that gates by task needs none
-        coordination: defaultCoordination,
-        timingOf: (queue) => timingOf(tasks, queue),
-        name: 'default',
-        logger: silent,
-      }),
+      opts.eagerOnly
+        ? undefined
+        : new Dispatcher({
+            tasks,
+            locks: undefined, // a task queue that gates by task needs none
+            coordination: defaultCoordination,
+            timingOf: (queue) => timingOf(tasks, queue),
+            name: 'default',
+            logger: silent,
+          }),
     );
     const reader = new Reader({
       ...deps,
@@ -2340,6 +2405,7 @@ describe('freshness on the read path', () => {
       storage: opts.storage ?? deps.storage,
       hooks: opts.hooks ?? deps.hooks,
       logger: opts.logger ?? deps.logger,
+      pipelines: opts.pipelines ?? deps.pipelines,
     });
     const named = (name: string) =>
       sink.calls.filter((call) => call.name === name);
@@ -2514,6 +2580,181 @@ describe('freshness on the read path', () => {
       ['enqueued', 'in-flight'],
     );
   });
+
+  const hiding = new PipelineRegistry({ default: { serveStale: false } });
+
+  test('serveStale: false: a stale row is not served; its cell is missing, goes through beforeEnqueue, is queued and counted as missing', async () => {
+    const seen: unknown[] = [];
+    const urls: unknown[] = [];
+    const hooks = new HookBus({
+      logger: silent,
+      taps: {
+        beforeEnqueue: (list) => {
+          seen.push(structuredClone(list));
+          return list;
+        },
+      },
+    });
+    const storage = makeStorage({
+      publicUrl: (ref: StorageRef) => {
+        urls.push(ref);
+        return 'https://cdn/x';
+      },
+    });
+    const { reader, tasks, named } = freshReader({
+      hooks,
+      storage,
+      pipelines: hiding,
+    });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.deepEqual(decision.ready, []);
+    assert.deepEqual(decision.missing, [variant]);
+    assert.equal(Object.hasOwn(decision, 'stale'), false);
+    assert.deepEqual(seen, [[variant]]);
+    assert.deepEqual(tasks.added[0].previews, [variant]);
+    assert.deepEqual(urls, []); // no URL is built for it, so no publicUrl log either
+    const [read] = named('resize.read');
+    assert.equal(read.labels.outcome, 'enqueued');
+    assert.equal(read.context.missing, 1);
+    assert.equal(read.context.stale, 0);
+    assert.deepEqual(named('resize.preview.stale'), []);
+  });
+
+  test('serveStale: false still serves a fresh row', async () => {
+    const { reader, tasks } = freshReader({ pipelines: hiding });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config }),
+      sizes,
+    });
+    assert.equal(decision.ready.length, 1);
+    assert.equal(decision.ready[0].url, 'https://cdn/p1');
+    assert.equal(decision.ready[0].stale, undefined);
+    assert.deepEqual(decision.missing, []);
+    assert.equal(tasks.rows.length, 0);
+  });
+
+  test('serveStale: false: a formatPublicUrls tap that throws never brings the stale row back', async () => {
+    const hooks = new HookBus({
+      logger: silent,
+      taps: {
+        formatPublicUrls: () => {
+          throw new Error('tap');
+        },
+      },
+    });
+    const { reader } = freshReader({ hooks, pipelines: hiding });
+    const { decision, output } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.equal(output, undefined);
+    assert.deepEqual(decision.ready, []);
+    assert.deepEqual(decision.missing, [variant]);
+  });
+
+  test('serveStale: false: with enqueueMissing: false or no task queue, the cell is still hidden and missing', async () => {
+    const suppressed = freshReader({ pipelines: hiding });
+    const off = await suppressed.reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+      enqueueMissing: false,
+    });
+    assert.deepEqual(off.decision.ready, []);
+    assert.deepEqual(off.decision.missing, [variant]);
+    assert.equal(suppressed.tasks.rows.length, 0);
+
+    const eager = freshReader({ pipelines: hiding, eagerOnly: true });
+    const none = await eager.reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.deepEqual(none.decision.ready, []);
+    assert.deepEqual(none.decision.missing, [variant]);
+  });
+
+  test('serveStale: true serves a stale row marked stale, as an unset serveStale does', async () => {
+    const { reader, tasks } = freshReader({
+      pipelines: new PipelineRegistry({ default: { serveStale: true } }),
+    });
+    const { decision } = await reader.resolve({
+      media: stampFresh(seeded(), { config: otherConfig }),
+      sizes,
+    });
+    assert.equal(decision.ready.length, 1);
+    assert.equal(decision.ready[0].stale, true);
+    assert.deepEqual(decision.stale, [variant]);
+    assert.deepEqual(decision.missing, []);
+    assert.equal(tasks.rows.length, 1);
+  });
+
+  test('serveStale is read from the live pipeline object on each read', async () => {
+    const live: Pipeline = {};
+    const { reader } = freshReader({
+      pipelines: new PipelineRegistry({ default: live }),
+    });
+    const media = stampFresh(seeded(), { config: otherConfig });
+    const served = await reader.resolve({ media, sizes });
+    assert.equal(served.decision.ready[0].stale, true);
+
+    live.serveStale = false;
+    const hidden = await reader.resolve({ media, sizes });
+    assert.deepEqual(hidden.decision.ready, []);
+    assert.deepEqual(hidden.decision.missing, [variant]);
+  });
+
+  test('serveStale: false in one grid: the fresh cell is served; the stale and the never-made cells are missing, in cell order, and queued as one task', async () => {
+    const { reader, tasks, named } = freshReader({ pipelines: hiding });
+    const media = stampFresh(seeded(), { config });
+    // A 30x30 row of the same media, signed with other settings: stale.
+    const [staleRow] =
+      stampFresh(
+        {
+          id: 'm1',
+          original: media.original,
+          previews: [
+            {
+              storageRef: { key: 'p3' },
+              resizer: 'default',
+              pipeline: 'default',
+              sizeKey: '30x30',
+              format: 'webp',
+              contentType: 'image/webp',
+            },
+          ],
+        },
+        { config: otherConfig },
+      ).previews ?? [];
+    media.previews?.push(staleRow);
+    const stale30 = {
+      sizeKey: '30x30',
+      requestedWidth: 30,
+      requestedHeight: 30,
+      format: 'webp',
+    };
+    const { decision } = await reader.resolve({
+      media,
+      sizes: [
+        { width: 30, height: 30 },
+        { width: 10, height: 10 },
+        { width: 20, height: 20 },
+      ],
+    });
+    assert.deepEqual(
+      decision.ready.map((entry) => [entry.url, entry.stale]),
+      [['https://cdn/p1', undefined]],
+    );
+    assert.deepEqual(decision.missing, [stale30, added]);
+    assert.equal(Object.hasOwn(decision, 'stale'), false);
+    // One task holds both; its payload is canonical (sorted), not in cell order.
+    assert.deepEqual(tasks.added[0].previews, [added, stale30]);
+    const [read] = named('resize.read');
+    assert.equal(read.context.ready, 1);
+    assert.equal(read.context.missing, 2);
+    assert.equal(read.context.stale, 0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2564,7 +2805,7 @@ describe('resolve — media loaded without the module fields', () => {
         },
       },
     });
-    const read = (media: MediaLike) =>
+    const read = (media: MediaInput) =>
       resizer.resolve({
         media,
         sizes: [{ width: 10, height: 10 }],
@@ -2615,7 +2856,7 @@ describe('resolve — media loaded without the module fields', () => {
     assert.equal(withRows.warns.length, 1);
     assert.match(
       withRows.warns[0],
-      /stored original \(.*so its previews are served as stale and no task is queued/,
+      /stored original \(.*so its previews are served as stale \(not at all with `serveStale: false`\) and no task is queued/,
     );
     const without = logged('other');
     await without.read(hydrated({ original: 0 }));
@@ -2637,7 +2878,7 @@ describe('resolve — media loaded without the module fields', () => {
     assert.equal(warns.length, 1);
     assert.match(
       warns[0],
-      /stored original \(.*so its previews are served as stale and no task is queued/,
+      /stored original \(.*so its previews are served as stale \(not at all with `serveStale: false`\) and no task is queued/,
     );
   });
 
@@ -2673,7 +2914,7 @@ describe('resolve — media loaded without the module fields', () => {
       { id: 'm1', original: originalField, previews: [] },
       // Raw writes make these: a warning here would be a false alarm.
       { id: 'm2', original: originalField },
-      { id: 'm3', original: null } as unknown as MediaLike,
+      { id: 'm3', original: null },
     ]) {
       await read(media);
     }

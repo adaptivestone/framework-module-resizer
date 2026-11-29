@@ -60,11 +60,20 @@ export abstract class MediaStore {
    * as given, cast or not). It takes no dimensions: a caller that must backfill them uses
    * appendPreviews(mediaId, [], dims), which writes them whether or not it stores a row. The core
    * reads no row `_id`, so a store needs none: key rows by `identity`.
+   *
+   * With `opts.expected` (the media's rows when the caller's render started), the write applies
+   * only if every stored row of a removed identity carries the `origin` and `encodeSig` of a row
+   * of `expected` with that `identity` (absent read as `null`), and no row exists of a removed
+   * identity `expected` has none of; otherwise it writes nothing and resolves
+   * `{ stored: [], removed: [] }`, as for a media that is gone. Rows without a stored `identity`
+   * are outside it, as they are outside the replace. A store that ignores `opts` keeps the 0.4
+   * behaviour.
    */
   abstract replacePreviews(
     mediaId: string,
     identities: string[],
     rows: Preview[],
+    opts?: { expected?: Preview[] },
   ): Promise<ReplacedPreviews>;
 
   /** Optional startup check: throw when the store cannot work (e.g. an unknown media model). */

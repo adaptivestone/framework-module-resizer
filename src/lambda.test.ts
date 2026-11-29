@@ -217,6 +217,37 @@ test('a Resizer constructed after createSqsHandler and before the first invocati
   assert.equal(sqs.deletes(), 1);
 });
 
+test('under push delivery both kinds of step get no meta.signal: there is no worker stop', async () => {
+  let before: unknown = 'unset';
+  let variant: unknown = 'unset';
+  const handler = createSqsHandler({ logger: silentLogger });
+  realResizer({
+    pipelines: {
+      default: {
+        beforeSteps: [
+          (r, m) => {
+            before = m.signal;
+            return r;
+          },
+        ],
+        variantSteps: [
+          (r, m) => {
+            variant = m.signal;
+            return r;
+          },
+        ],
+      },
+    },
+  });
+  const out = await handler(
+    { Records: [recordOf('a', { body: bodyOf(1) })] },
+    contextOf(60_000),
+  );
+  assert.deepEqual(out.batchItemFailures, []);
+  assert.equal(before, undefined);
+  assert.equal(variant, undefined);
+});
+
 test('a Resizer constructed after the first invocation is not served: its task fails with RESIZE_NO_RESIZER and retries', async () => {
   const sqs = fakeSqs();
   const tasks = sqsQueue(sqs);

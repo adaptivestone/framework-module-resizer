@@ -14,6 +14,7 @@ import { mergeImageConfig } from '../factory/image.ts';
 import { checkedQueue, queueObjectRemoved } from '../factory/lane.ts';
 import { resolveQueueEntries } from '../factory/queues.ts';
 import { validateSqsEntries } from '../helpers/queueSections.ts';
+import { MAX_TIMER_MS } from '../helpers/sleep.ts';
 import { validateResizeConfig } from '../resizeConfig.ts';
 import type {
   CoordinationOptions,
@@ -55,7 +56,7 @@ export interface ResolvedProcessConfig {
 // The file that defines `queues`, as the messages about a Resizer's `queue` name it.
 const QUEUES_IN = 'src/config/resize.ts';
 const PROCESS_WIDE = ['queues', 'worker', 'coordination'] as const;
-const WORKER_KEYS = Object.keys(defaultWorkerOptions);
+const WORKER_KEYS = [...Object.keys(defaultWorkerOptions), 'stopGraceMs'];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -228,14 +229,17 @@ export function resolveProcessConfig(raw: unknown): ResolvedProcessConfig {
   return result;
 }
 
-/** The `worker` section over defaultWorkerOptions: a missing key takes its default. */
+/**
+ * The `worker` section over defaultWorkerOptions: a missing key takes its default, and
+ * `stopGraceMs`, which has none, is kept only when it is set.
+ */
 function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
   if (value === undefined) {
     return { ...defaultWorkerOptions };
   }
   if (!isRecord(value)) {
     throw invalid(
-      `\`worker\` in ${where} must be an object: { enabled, sharpConcurrency, sharpCache }`,
+      `\`worker\` in ${where} must be an object: { enabled, sharpConcurrency, sharpCache, stopGraceMs }`,
     );
   }
   if (Object.hasOwn(value, 'concurrency')) {
@@ -268,6 +272,20 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
   }
   if (typeof worker.sharpCache !== 'boolean') {
     throw invalid(`\`worker.sharpCache\` in ${where} must be a boolean`);
+  }
+  const { stopGraceMs } = worker;
+  if (
+    stopGraceMs !== undefined &&
+    !(
+      typeof stopGraceMs === 'number' &&
+      Number.isInteger(stopGraceMs) &&
+      stopGraceMs >= 0 &&
+      stopGraceMs <= MAX_TIMER_MS
+    )
+  ) {
+    throw invalid(
+      `\`worker.stopGraceMs\` in ${where} must be a non-negative integer of at most ${MAX_TIMER_MS} (ms)`,
+    );
   }
   return worker as unknown as FrameworkWorkerConfig;
 }

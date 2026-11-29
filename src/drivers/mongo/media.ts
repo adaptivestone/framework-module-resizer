@@ -45,18 +45,25 @@ export interface MongoMediaStoreOptions {
   logger?: ResizeLogger; // default: console
 }
 
-// Each append asks for the matched document's id only, not the whole media document.
-const ID_ONLY = { projection: { _id: 1 as const } };
-
-const BACKFILL_OPTIONS = { ...ID_ONLY, strictQuery: false as const };
+// Each append write asks for the matched document's id only, not the whole media document.
+// `strictQuery: false` keeps its filter whole: on loose rows (`strict: false`) that do not declare
+// `identity`, `strictQuery` would drop the identity check, storing a second row of an identity, or
+// throw.
+const APPEND_OPTIONS = {
+  projection: { _id: 1 as const },
+  strictQuery: false as const,
+};
 
 // A replacement reads the rows it removes from the document as it was before the write, in the
-// same write. Mongoose refuses an update pipeline unless `updatePipeline` is set.
+// same write. Mongoose refuses an update pipeline unless `updatePipeline` is set. `strictQuery:
+// false` keeps the fence whole on loose rows (`strict: false`) that declare neither signature:
+// `strictQuery` would drop both from the filter, refusing every replace, or throw.
 const PREVIEWS_BEFORE: MongoMediaUpdateOptions = {
   projection: { previews: 1 },
   returnDocument: 'before',
   updatePipeline: true,
   lean: true,
+  strictQuery: false,
 };
 
 // The rows a replacement writes: the first row per identity (a row without an identity cannot be
@@ -94,6 +101,49 @@ function removedRows(
     const identity = (row as { identity?: unknown } | null)?.identity;
     return typeof identity === 'string' && remove.has(identity);
   });
+}
+
+// The filter a replacement adds to `{ _id }` so that it applies only while no stored row of a
+// removed identity carries an `origin` and `encodeSig` pair absent from `expected` (its origin was
+// not seen, or was seen but not with its encodeSig; `null` matches an absent signature), and no
+// row exists of a removed identity `expected` has none of. Field operators only inside
+// `$elemMatch`: Mongoose casts a logical operator there against the root schema, so on an array of
+// Mixed or a plain array `strictQuery` would drop its paths (or throw). Nothing when there is no
+// `expected`, or no identity is removed: MongoDB refuses an empty `$nor`. Built per call: Mongoose
+// casts a filter in place.
+function fenceOf(remove: string[], expected: Preview[] | undefined): object {
+  if (expected === undefined || remove.length === 0) {
+    return {};
+  }
+  return {
+    $nor: remove.flatMap((identity) => {
+      // Each origin seen on a row of this identity, with the encodeSigs seen with it.
+      const seen = new Map<string | null, Array<string | null>>();
+      for (const row of expected) {
+        if (row?.identity === identity) {
+          const origin = row.origin ?? null;
+          const sigs = seen.get(origin) ?? [];
+          sigs.push(row.encodeSig ?? null);
+          seen.set(origin, sigs);
+        }
+      }
+      if (seen.size === 0) {
+        return [{ previews: { $elemMatch: { identity } } }];
+      }
+      return [
+        {
+          previews: {
+            $elemMatch: { identity, origin: { $nin: [...seen.keys()] } },
+          },
+        },
+        ...[...seen].map(([origin, sigs]) => ({
+          previews: {
+            $elemMatch: { identity, origin, encodeSig: { $nin: sigs } },
+          },
+        })),
+      ];
+    }),
+  };
 }
 
 // The part of a Mongoose schema verify() reads (types only: no mongoose import).
@@ -458,7 +508,7 @@ export class MongoMediaStore extends MediaStore {
             'original.height': backfillDims.height,
           },
         },
-        BACKFILL_OPTIONS,
+        APPEND_OPTIONS,
       );
     }
     // One conditional write per preview: the filter and the push are atomic on the document, so of
@@ -474,7 +524,7 @@ export class MongoMediaStore extends MediaStore {
       const matched = await model.findOneAndUpdate(
         filter,
         { $push: { previews: preview } },
-        ID_ONLY,
+        APPEND_OPTIONS,
       );
       if (matched) {
         stored.push(preview);
@@ -494,12 +544,16 @@ export class MongoMediaStore extends MediaStore {
    * Mongoose's ValidationError before anything is written. A row it writes stores an `_id` exactly
    * when an appended row would: the schema's automatic id or the default of a declared `_id`, on a
    * model that exposes its `schema` and `base`, as any Mongoose model does; when working that out
-   * fails, it stores none.
+   * fails, it stores none. With `opts.expected`, the same write's filter fences it: it matches only
+   * while every stored row of a removed identity carries a signature pair of `expected`, and no
+   * row exists of a removed identity `expected` has none of, so a late replace over rows that
+   * changed since the caller's task started writes nothing and resolves like a gone media.
    */
   async replacePreviews(
     mediaId: string,
     identities: string[],
     rows: Preview[],
+    opts?: { expected?: Preview[] },
   ): Promise<ReplacedPreviews> {
     const model = this.mediaModel();
     const unique = withRowIds(model, uniqueRows(rows));
@@ -544,7 +598,7 @@ export class MongoMediaStore extends MediaStore {
       },
     ];
     const before = (await model.findOneAndUpdate(
-      { _id: mediaId },
+      { _id: mediaId, ...fenceOf(remove, opts?.expected) },
       update,
       PREVIEWS_BEFORE,
     )) as { previews?: unknown } | null;

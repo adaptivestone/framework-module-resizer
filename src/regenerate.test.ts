@@ -1,10 +1,11 @@
 // A stored preview made with other image settings, another pipeline version or from another
 // original is stale: a read serves it and queues its replacement, and generate() and the worker
-// render it again and replace the stored row in one write, so the next read finds it fresh. The
-// old file stays in storage (deleting it is the host's job). A media without stored dimensions
-// takes one task that downloads and measures the original, records the dimensions and uploads
-// nothing for rows that turn out fresh. Real Sharp, in-memory storage, media documents and task
-// queue; resetResizerForTests() between two Resizers of one name stands in for a redeploy.
+// render it again and replace the stored row in one write, so the next read finds it fresh. With
+// cleanup on and a storage that has delete(), the old file is deleted; the default world's storage
+// has none, so it stays. A media without stored dimensions takes one task that downloads and
+// measures the original, records the dimensions and uploads nothing for rows that turn out fresh.
+// Real Sharp, in-memory storage, media documents and task queue; resetResizerForTests() between
+// two Resizers of one name stands in for a redeploy.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { afterEach, test } from 'node:test';
@@ -84,18 +85,22 @@ function recordingLogger() {
 
 /**
  * The parts every Resizer of one test shares: media documents, in-memory storage and one task
- * queue. `wrap` turns the docMedia() store into the store the Resizers use.
+ * queue. `wrap` turns the docMedia() store into the store the Resizers use; with `deletes`, the
+ * storage has delete(), and `deleted` lists the keys it deleted.
  */
 function world(
   opts: {
     wrap?: (inner: ReturnType<typeof docMedia>) => MediaStore;
     timing?: Partial<QueueTimingOptions>;
+    deletes?: boolean;
   } = {},
 ) {
   const docs = new Map<string, MediaLike>();
   const store = docMedia(docs);
   const media = opts.wrap ? opts.wrap(store) : store;
-  const { storage, files } = memoryStorage();
+  const { storage, files, deleted } = memoryStorage({
+    withDelete: opts.deletes,
+  });
   const tasks = new MemoryTaskQueue({
     timing: {
       idlePollMs: 5,
@@ -107,6 +112,7 @@ function world(
     config: ResizeConfig,
     logger: ResizeLogger = recordingLogger().logger,
     pipelines?: Record<string, Pipeline>,
+    extra: Partial<ResizerOptions> = {},
   ) =>
     new Resizer({
       config,
@@ -115,6 +121,7 @@ function world(
       media,
       tasks,
       ...(pipelines ? { pipelines } : {}),
+      ...extra,
     });
   /** Store the original as media m1 and generate its 20×20 webp row; the stored document. */
   const seed = async (r: Resizer): Promise<MediaLike> => {
@@ -141,7 +148,18 @@ function world(
     );
   const read = (r: Resizer, media: MediaLike, sizes: SizeInput[] = cell) =>
     r.resolve({ media, sizes, formats: ['webp'] });
-  return { docs, store, storage, files, tasks, resizer, seed, work, read };
+  return {
+    docs,
+    store,
+    storage,
+    files,
+    deleted,
+    tasks,
+    resizer,
+    seed,
+    work,
+    read,
+  };
 }
 
 test('changing webp.quality regenerates on the next read', async () => {
@@ -168,13 +186,11 @@ test('changing webp.quality regenerates on the next read', async () => {
     encodeSignature(b.config, { format: 'webp', fit: false }),
   );
   assert.notDeepEqual(rows[0].storageRef, r1.storageRef);
-  // The outdated file is not deleted: that is the host's job.
+  // This world's storage has no delete(), so the outdated file stays.
   assert.ok(w.files.has(keyOf(r1)));
   assert.equal(
-    lines(
-      'info',
-      /replaced 1 outdated preview\(s\) of media m1; their files are not deleted/,
-    ).length,
+    lines('info', /replaced 1 outdated preview\(s\) of media m1: storage refs/)
+      .length,
     1,
   );
 
@@ -184,6 +200,65 @@ test('changing webp.quality regenerates on the next read', async () => {
   assert.equal('stale' in again.decision, false);
   assert.equal(again.decision.ready[0].url, `/m/${keyOf(rows[0])}`);
   assert.equal(w.tasks.rows.length, 1);
+});
+
+/** Seed with one webp quality, then let a worker on another replace the row; the two keys. */
+async function replaceOnce(
+  w: ReturnType<typeof world>,
+  extra: Partial<ResizerOptions> = {},
+): Promise<{ old: string; now: string }> {
+  const doc = await w.seed(
+    w.resizer(webpConfig(80), undefined, undefined, extra),
+  );
+  const old = keyOf(rowsOf(doc)[0]);
+  resetResizerForTests();
+  const r = w.resizer(webpConfig(60), undefined, undefined, extra);
+  await w.read(r, doc);
+  await w.work(r);
+  assert.equal(w.tasks.rows[0].status, 'completed');
+  const rows = rowsOf(doc);
+  assert.equal(rows.length, 1);
+  return { old, now: keyOf(rows[0]) };
+}
+
+test('with cleanup, a worker replace deletes the old file and keeps the new', async () => {
+  const w = world({ deletes: true });
+  const { old, now } = await replaceOnce(w);
+  assert.notEqual(now, old);
+  assert.equal(w.files.has(old), false);
+  assert.equal(w.files.has(now), true);
+  assert.deepEqual(w.deleted, [old]);
+});
+
+test('a losing duplicate is deleted', async () => {
+  const w = world({ deletes: true });
+  const r = w.resizer(webpConfig(80));
+  const original = await r.uploadOriginal({ body: png, visibility: 'private' });
+  const doc: MediaLike = { id: 'm1', original, previews: [] };
+  w.docs.set('m1', doc);
+  await Promise.all(
+    [1, 2].map(() =>
+      r.generate({
+        media: structuredClone(doc),
+        sizes: cell,
+        formats: ['webp'],
+      }),
+    ),
+  );
+  assert.equal(rowsOf(doc).length, 1);
+  assert.deepEqual(
+    [...w.files.keys()].filter((key) => key.startsWith('previews/')),
+    [keyOf(rowsOf(doc)[0])],
+  );
+  assert.equal(w.deleted.length, 1);
+});
+
+test('cleanup: false deletes nothing', async () => {
+  const w = world({ deletes: true });
+  const { old, now } = await replaceOnce(w, { cleanup: false });
+  assert.notEqual(now, old);
+  assert.deepEqual(w.deleted, []);
+  assert.equal(w.files.has(old), true);
 });
 
 test('a pipeline version or encode option changed at run time regenerates, and the new row is fresh', async () => {
@@ -618,6 +693,91 @@ test('a stale row whose regeneration keeps failing stays served', async () => {
   assert.equal(again.decision.ready[0].url, `/m/${keyOf(r1)}`);
   // The dead task holds the gate for its cooldown: nothing more is queued.
   assert.equal(w.tasks.rows.length, 1);
+});
+
+test('serveStale: false hides a stale row while its task is pending and while it waits for a retry', async () => {
+  const w = world({
+    timing: { maxAttempts: 2, retryBackoffMs: { base: 60_000, max: 60_000 } },
+  });
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  pipeline.version = 'v2';
+  // The original is gone, so the attempt fails, and its task waits for a retry.
+  w.files.delete(
+    (doc.original as { storageRef: { key: string } }).storageRef.key,
+  );
+
+  const pending = await w.read(r, doc);
+  assert.deepEqual(pending.decision.ready, []);
+  assert.deepEqual(
+    pending.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  assert.equal(w.tasks.rows.length, 1);
+  await workUntil(
+    { logger: r.logger, resizers: [r] },
+    () =>
+      w.tasks.rows[0].attempts === 1 && w.tasks.rows[0].status === 'pending',
+  );
+
+  const failing = await w.read(r, doc);
+  assert.deepEqual(failing.decision.ready, []);
+  assert.deepEqual(
+    failing.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  assert.equal(w.tasks.rows.length, 1); // the gate holds: nothing more is queued
+});
+
+test('serveStale: false hides a stale row whose task is dead', async () => {
+  const w = world({ timing: { maxAttempts: 1 } });
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  pipeline.version = 'v2';
+  w.files.delete(
+    (doc.original as { storageRef: { key: string } }).storageRef.key,
+  );
+
+  const first = await w.read(r, doc);
+  assert.deepEqual(first.decision.ready, []);
+  assert.deepEqual(
+    first.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  await w.work(r);
+  assert.equal(w.tasks.rows[0].status, 'dead');
+
+  const dead = await w.read(r, doc);
+  assert.deepEqual(dead.decision.ready, []);
+  assert.deepEqual(
+    dead.decision.missing.map((v) => v.sizeKey),
+    ['20x20'],
+  );
+  // The dead task holds the gate for its cooldown: nothing more is queued.
+  assert.equal(w.tasks.rows.length, 1);
+});
+
+test('serveStale: false serves the new row once its task has stored it', async () => {
+  const w = world();
+  const pipeline: Pipeline = { serveStale: false };
+  const r = w.resizer(webpConfig(80), undefined, { default: pipeline });
+  const doc = await w.seed(r);
+  const oldUrl = `/m/${keyOf(rowsOf(doc)[0])}`;
+  pipeline.version = 'v2';
+
+  const first = await w.read(r, doc);
+  assert.deepEqual(first.decision.ready, []);
+  await w.work(r);
+  assert.equal(w.tasks.rows[0].status, 'completed');
+
+  const served = await w.read(r, doc);
+  assert.equal(served.decision.ready.length, 1);
+  assert.equal(served.decision.ready[0].stale, undefined);
+  assert.equal(served.decision.ready[0].url, `/m/${keyOf(rowsOf(doc)[0])}`);
+  assert.notEqual(served.decision.ready[0].url, oldUrl); // the new row, not the seeded one
+  assert.equal('stale' in served.decision, false);
 });
 
 test("a beforeEnqueue tap's `fit: 1` is a cover variant: queued, rendered, stored and signed as one", async () => {

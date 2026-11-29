@@ -156,6 +156,7 @@ export interface BeforeStepMeta {
   media: MediaLike;
   source: SourceInfo;
   ctx: Record<string, unknown>;
+  signal?: AbortSignal; // the worker's stop: each beforeStep's `meta.signal`, not the task's signal
 }
 
 /** What a step resolved with, as a one-frame Raster, or a step error naming the problem. */
@@ -395,6 +396,7 @@ export interface EncodeOptions {
   media: MediaLike;
   source: SourceInfo;
   signal?: AbortSignal;
+  stop?: AbortSignal; // the worker's stop: each variantStep's `meta.signal`
 }
 
 export type EncodedVariant = EncodedImage;
@@ -403,9 +405,9 @@ export type EncodedVariant = EncodedImage;
  * The variant's steps in order, from its own copy of the sized pixels: other formats share them.
  * The copy gets its own ArrayBuffer: `Buffer.from` would take a small one from Node's shared pool,
  * where a step writing through `data.buffer` reaches the other formats and unrelated Buffers. Each
- * raster handed to a step carries the limit, for `rasterToSharp` to read. A stopped task does not
- * stop them: a variant in progress finishes and stores its row, which is how a step slower than
- * `taskTimeoutMs` still ends with one (see the consumer: media writes are not fenced).
+ * raster handed to a step carries the limit, for `rasterToSharp` to read. Neither a stop nor a task
+ * timeout stops them: a variant in progress finishes, and its row is stored unless the task was
+ * detached at the stop deadline.
  */
 async function runVariantSteps(
   sized: Raster,
@@ -424,6 +426,7 @@ async function runVariantSteps(
           ctx: opts.ctx,
           media: opts.media,
           source: opts.source,
+          signal: opts.stop,
         }),
         'variantStep',
       ),

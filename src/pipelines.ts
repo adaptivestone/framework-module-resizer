@@ -1,6 +1,7 @@
 // A Resizer's named pipelines, fixed at construction. `default` always exists: unregistered, it
 // has no steps.
 import type { Pipeline } from './contracts/pipeline.ts';
+import { ResizeConfigError } from './errors.ts';
 
 // Unknown pipeline name → the shared, frozen empty pipeline (no steps). One frozen
 // constant avoids per-call allocation + accidental mutation of a "default".
@@ -11,6 +12,17 @@ export class PipelineRegistry {
 
   constructor(pipelines?: Record<string, Pipeline>) {
     this.#pipelines = new Map(Object.entries(pipelines ?? {}));
+    // The read serves stale rows unless `serveStale === false`, so any other value than a boolean
+    // ('false', 0, null from a JavaScript host) would serve them: refuse it here.
+    for (const [name, pipeline] of this.#pipelines) {
+      const serveStale: unknown = pipeline?.serveStale;
+      if (serveStale !== undefined && typeof serveStale !== 'boolean') {
+        throw new ResizeConfigError(
+          `resize: pipeline '${name}': \`serveStale\` must be a boolean`,
+          { code: 'RESIZE_CONFIG_INVALID' },
+        );
+      }
+    }
   }
 
   /** Look up a pipeline; an unknown name → the shared frozen empty pipeline (no steps). */

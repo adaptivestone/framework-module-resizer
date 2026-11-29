@@ -10,7 +10,11 @@ import sharp, {
 } from 'sharp';
 import type { Raster } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
-import type { Pipeline, VariantStep } from './contracts/pipeline.ts';
+import type {
+  BeforeStep,
+  Pipeline,
+  VariantStep,
+} from './contracts/pipeline.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
 import { ResizeGenerateError } from './errors.ts';
@@ -541,15 +545,20 @@ function slowStepWorker(
   previews: Array<{ sizeKey: string; width: number; height: number }>,
   timing: Partial<QueueTimingOptions>,
   concurrency = 4,
+  beforeSteps: BeforeStep[] = [],
 ) {
   const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 5, ...timing } });
   const stored = new Map<string, Preview[]>();
+  const uploads: string[] = []; // the keys uploaded
   new Resizer({
     config: makeImageConfig({ formats: ['webp'], concurrency }),
     logger: silent,
     storage: {
       download: async () => plain(40, 20),
-      upload: async ({ key }) => ({ key }),
+      upload: async ({ key }) => {
+        uploads.push(key);
+        return { key };
+      },
       publicUrl: () => '',
     },
     media: fakeMedia({
@@ -561,7 +570,7 @@ function slowStepWorker(
       previews: stored,
     }),
     tasks,
-    pipelines: { default: { variantSteps } },
+    pipelines: { default: { beforeSteps, variantSteps } },
   });
   const add = () =>
     tasks.add({
@@ -576,7 +585,7 @@ function slowStepWorker(
         requestedHeight: height,
       })),
     });
-  return { tasks, stored, add };
+  return { tasks, stored, uploads, add };
 }
 
 const overlay = (r: Raster) =>
@@ -591,9 +600,10 @@ const overlay = (r: Raster) =>
     ]),
   );
 
-// A delivery's media writes are not fenced, and that is what heals this: the timed-out delivery goes
-// on, stores its row late, and a later delivery finds it fresh. Stopping such a variant, before its
-// encode or before a later step, turns it into a task that dies after maxAttempts with no rows.
+// A delivery's late append is not fenced (a replace is refused only over changed signatures), and
+// that is what heals this: the timed-out delivery goes on, stores its row late, and a later
+// delivery finds it fresh. Stopping such a variant, before its encode or before a later step, turns
+// it into a task that dies after maxAttempts with no rows.
 for (const steps of [1, 2]) {
   test(`a step slower than taskTimeoutMs ends completed with its row, on a pipeline of ${steps} step${steps === 1 ? '' : 's'}`, async () => {
     let slowRuns = 0;
@@ -652,6 +662,157 @@ test('a worker stopped during a step saves the variant in progress and gives the
   // Its second step and its encode ran after the stop.
   assert.equal(stored.get('m1')?.length, 1);
   assert.equal(row.status, 'pending');
+});
+
+test('two queues, each with a task whose step outlasts the grace: runWorker returns once by the deadline, and neither task uploads, records or is given back', async () => {
+  const stop = new AbortController();
+  let starts = 0;
+  let stopped = 0;
+  const { tasks, stored, uploads, add } = slowStepWorker(
+    [
+      async (r) => {
+        starts++;
+        if (starts === 2) {
+          stopped = performance.now();
+          stop.abort();
+        }
+        await delay(600);
+        return r;
+      },
+    ],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    { maxAttempts: 3 },
+  );
+  await add();
+  await tasks.add({
+    resizer: 'default',
+    queue: 'bulk',
+    mediaId: 'm1',
+    pipeline: 'default',
+    previews: [
+      {
+        sizeKey: '20x10',
+        format: 'webp',
+        requestedWidth: 20,
+        requestedHeight: 10,
+      },
+    ],
+  });
+  const warns: string[] = [];
+  const rec = {
+    ...silent,
+    warns,
+    warn: (line: unknown) => {
+      warns.push(String(line));
+    },
+  };
+  await runWorker({
+    logger: rec,
+    queue: ['default', 'bulk'],
+    stopGraceMs: 100,
+    signal: stop.signal,
+  });
+  const tookMs = performance.now() - stopped;
+  assert.ok(tookMs < 100 + 400, `${tookMs} ms`); // below the steps' 600 ms
+  await delay(700); // past the steps
+  assert.deepEqual(uploads, []);
+  assert.equal(stored.get('m1')?.length ?? 0, 0);
+  assert.deepEqual(
+    tasks.rows.map((r) => [r.status, r.attempts]),
+    [
+      ['processing', 1],
+      ['processing', 1],
+    ],
+  );
+  assert.equal(
+    rec.warns.filter((l) => /was still running at the stop deadline/.test(l))
+      .length,
+    2,
+  );
+});
+
+test('meta.signal aborts at the worker stop, not at taskTimeoutMs', async () => {
+  const seen: { signal?: AbortSignal; afterTimeout?: boolean }[] = [];
+  const step: VariantStep = async (r, meta) => {
+    const entry: (typeof seen)[number] = { signal: meta.signal };
+    seen.push(entry);
+    await delay(250); // the first delivery timed out at 100 ms
+    entry.afterTimeout = meta.signal?.aborted;
+    return r;
+  };
+  const { tasks, add } = slowStepWorker(
+    [step],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    {
+      taskTimeoutMs: 100,
+      maxAttempts: 3,
+      retryBackoffMs: { base: 400, max: 400 },
+    },
+  );
+  await add();
+  const [row] = tasks.rows;
+  await workUntil(
+    { logger: silent },
+    () => row.status === 'completed' || row.status === 'dead',
+  );
+  assert.equal(row.status, 'completed');
+  assert.ok(seen[0].signal instanceof AbortSignal);
+  assert.equal(seen[0].afterTimeout, false);
+  assert.equal(seen[0].signal?.aborted, true); // workUntil stopped the worker
+});
+
+test('in a worker a beforeStep gets the same meta.signal as a variantStep: the stop', async () => {
+  let before: AbortSignal | undefined;
+  let variant: AbortSignal | undefined;
+  const { tasks, add } = slowStepWorker(
+    [
+      (r, m) => {
+        variant = m.signal;
+        return r;
+      },
+    ],
+    [{ sizeKey: '20x10', width: 20, height: 10 }],
+    { taskTimeoutMs: 5000, maxAttempts: 3 },
+    4,
+    [
+      (r, m) => {
+        before = m.signal;
+        return r;
+      },
+    ],
+  );
+  await add();
+  const [row] = tasks.rows;
+  await workUntil(
+    { logger: silent },
+    () => row.status === 'completed' || row.status === 'dead',
+  );
+  assert.equal(row.status, 'completed');
+  assert.ok(before instanceof AbortSignal);
+  assert.equal(before, variant);
+});
+
+test('generate() gives both kinds of step no meta.signal', async () => {
+  let before: unknown = 'unset';
+  let variant: unknown = 'unset';
+  await (
+    await run({
+      beforeSteps: [
+        (r, m) => {
+          before = m.signal;
+          return r;
+        },
+      ],
+      variantSteps: [
+        (r, m) => {
+          variant = m.signal;
+          return r;
+        },
+      ],
+    })
+  ).result;
+  assert.equal(before, undefined);
+  assert.equal(variant, undefined);
 });
 
 /** A 200×100 source with smooth colours, whose columns take their alpha from `alpha`. */

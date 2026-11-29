@@ -3,7 +3,8 @@
 // awaits a task observer up to taskTimeoutMs and, once it is stopping, up to
 // OBSERVER_STOP_GRACE_MS after the later of the stop and the task's end (consumer.ts). A preview
 // observer runs inside its task, so it counts against taskTimeoutMs, and outlasting it costs an
-// attempt. generate() sets no bound: a tap that never settles means generate() never returns.
+// attempt (a timeout after a worker stop gives the task back instead). generate() sets no bound: a
+// tap that never settles means generate() never returns.
 // NOT pipelines (those are per-media-type pixel work, see pipeline.ts).
 import type {
   MissingPreview,
