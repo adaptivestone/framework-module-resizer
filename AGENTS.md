@@ -221,6 +221,7 @@ const original = await getResizer().uploadOriginal({
   body: buffer,
   visibility: 'private',
   // Optional key prefix: namespace: 'avatars',
+  // Optional, narrows upload.* for this call: accept: { formats: ['jpeg'], minWidth: 200 },
 });
 ```
 

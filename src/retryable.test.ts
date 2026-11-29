@@ -451,6 +451,16 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     () => upload(png, { config: { limits: { sourcePixels: 1 } } }),
   ],
   [
+    'RESIZE_ORIGINAL_TOO_SMALL',
+    false,
+    () =>
+      uploader(createDecoderSet()).upload({
+        body: png,
+        visibility: 'private',
+        accept: { minWidth: 65 },
+      }),
+  ],
+  [
     'RESIZE_ORIGINAL_DAMAGED',
     false,
     () => upload(cutJpeg, { config: { upload: { verify: 'decode' } } }),
@@ -492,6 +502,16 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
       uploader(createDecoderSet()).adopt({
         storageRef: { key: 'k' },
         maxBytes: 0,
+      }),
+  ],
+  [
+    'RESIZE_UPLOAD_ACCEPT_INVALID',
+    false,
+    () =>
+      uploader(createDecoderSet()).upload({
+        body: png,
+        visibility: 'private',
+        accept: { formats: ['jpg'] },
       }),
   ],
   [

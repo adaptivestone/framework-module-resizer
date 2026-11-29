@@ -23,6 +23,7 @@ import type {
   SourceDecoder,
   SourceInfo,
 } from './contracts/decoder.ts';
+import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage, StorageUploadArgs } from './contracts/storage.ts';
 import { createDecoderSet, DecoderSet } from './decoderSet.ts';
 import { SvgDecoder } from './decoders/svg.ts';
@@ -47,6 +48,7 @@ import {
   makeImageConfig,
   makeResizeConfig,
 } from './testHelpers/resizeConfig.ts';
+import type { DeepPartial, ResizeConfig } from './types.d.ts';
 import { Uploader } from './uploader.ts';
 
 const png = await sharp({
@@ -1363,6 +1365,225 @@ describe('uploadOriginal — typed failures', () => {
       visibility: 'private',
     });
     assert.equal(original.storageRef, 0);
+  });
+});
+
+describe('uploadOriginal — accept', () => {
+  /** An Uploader with these `upload` settings over recording storage, and `metrics` if given. */
+  function configuredUploader(
+    upload: DeepPartial<ResizeConfig['upload']> = {},
+    metrics?: ResizeMetrics,
+  ) {
+    const { storage, uploads } = recordingStorage();
+    const uploader = new Uploader({
+      storage,
+      decoders: createDecoderSet(),
+      config: makeImageConfig({ upload }),
+      metrics,
+    });
+    return { uploader, uploads };
+  }
+
+  // Bytes every decoder refuses: a check that runs before the decode shows by its code.
+  const garbage = Buffer.from('not an image at all');
+
+  test('accept.formats narrows upload.formats: another allowed format is RESIZE_ORIGINAL_FORMAT_DISABLED, naming accept.formats', async () => {
+    const { uploader, uploads } = configuredUploader();
+    await assert.rejects(
+      uploader.upload({
+        body: png,
+        visibility: 'private',
+        accept: { formats: ['jpeg'] },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof ResizeOriginalError);
+        assert.equal(err.code, 'RESIZE_ORIGINAL_FORMAT_DISABLED');
+        assert.equal(err.retryable, false);
+        assert.match(err.message, /accept\.formats/);
+        return true;
+      },
+    );
+    assert.equal(uploads.length, 0);
+    const original = await uploader.upload({
+      body: png,
+      visibility: 'private',
+      accept: { formats: ['png'] },
+    });
+    assert.equal(original.format, 'png');
+    assert.equal(uploads.length, 1);
+  });
+
+  test('an accept that would widen the config or is malformed is RESIZE_UPLOAD_ACCEPT_INVALID, before the bytes are read', async () => {
+    const { uploader, uploads } = configuredUploader({
+      formats: ['jpeg', 'png'],
+    });
+    for (const accept of [
+      { formats: ['gif'] }, // allowed by the defaults, not by this config
+      { formats: ['jpg'] }, // an alias is not a format id
+      { formats: [] },
+      { formats: 'png' },
+      { maxBytes: 0 },
+      { maxBytes: 1.5 },
+      { maxBytes: '10' },
+      { minWidth: -1 },
+      { minWidth: Number.MAX_SAFE_INTEGER + 1 },
+      { minHeight: Number.NaN },
+      'png',
+      [],
+    ]) {
+      await assert.rejects(
+        uploader.upload({
+          body: garbage,
+          visibility: 'private',
+          accept,
+        } as never),
+        (err: unknown) =>
+          err instanceof ResizeSetupError &&
+          err.code === 'RESIZE_UPLOAD_ACCEPT_INVALID' &&
+          err.retryable === false,
+        JSON.stringify(accept),
+      );
+    }
+    assert.equal(uploads.length, 0);
+    for (const accept of [
+      undefined,
+      null,
+      { formats: null, minWidth: undefined },
+    ]) {
+      assert.equal(
+        (
+          await uploader.upload({
+            body: png,
+            visibility: 'private',
+            accept,
+          } as never)
+        ).format,
+        'png',
+      );
+    }
+  });
+
+  test('over accept.maxBytes is RESIZE_ORIGINAL_TOO_LARGE naming it, before any decode; above upload.maxBytes it changes nothing', async () => {
+    const { uploader, uploads } = configuredUploader();
+    await assert.rejects(
+      uploader.upload({
+        body: garbage,
+        visibility: 'private',
+        accept: { maxBytes: 10 },
+      }),
+      {
+        code: 'RESIZE_ORIGINAL_TOO_LARGE',
+        retryable: false,
+        message: /accept\.maxBytes \(10\)/,
+      },
+    );
+    assert.equal(uploads.length, 0);
+    const original = await uploader.upload({
+      body: png,
+      visibility: 'private',
+      accept: { maxBytes: png.byteLength },
+    });
+    assert.equal(original.size, png.byteLength);
+    const small = configuredUploader({ maxBytes: 8 });
+    await assert.rejects(
+      small.uploader.upload({
+        body: png,
+        visibility: 'private',
+        accept: { maxBytes: 1_000_000 },
+      }),
+      { code: 'RESIZE_ORIGINAL_TOO_LARGE', message: /upload\.maxBytes \(8\)/ },
+    );
+    assert.equal(small.uploads.length, 0);
+  });
+
+  test('under accept.minWidth or minHeight is RESIZE_ORIGINAL_TOO_SMALL, on the upright size; equal passes', async () => {
+    const metrics = recordingMetrics();
+    const { uploader, uploads } = configuredUploader({}, metrics);
+    // Stored 40x20, upright 20x40: the stored width would pass.
+    await assert.rejects(
+      uploader.upload({
+        body: orientedJpeg,
+        visibility: 'private',
+        accept: { minWidth: 30 },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof ResizeOriginalError);
+        assert.equal(err.code, 'RESIZE_ORIGINAL_TOO_SMALL');
+        assert.equal(err.retryable, false);
+        assert.match(err.message, /20x40 is under accept\.minWidth \(30\)/);
+        return true;
+      },
+    );
+    const rejected = metrics.calls.find(
+      (call) =>
+        call.name === 'resize.upload' && call.labels.outcome === 'rejected',
+    );
+    assert.equal(rejected?.labels.code, 'RESIZE_ORIGINAL_TOO_SMALL');
+    const upright = await uploader.upload({
+      body: orientedJpeg,
+      visibility: 'private',
+      accept: { minHeight: 40 },
+    });
+    assert.equal(upright.height, 40);
+    const exact = await uploader.upload({
+      body: png,
+      visibility: 'private',
+      accept: { minWidth: 32, minHeight: 24 },
+    });
+    assert.deepEqual([exact.width, exact.height], [32, 24]);
+    await assert.rejects(
+      uploader.upload({
+        body: png,
+        visibility: 'private',
+        accept: { minHeight: 25 },
+      }),
+      {
+        code: 'RESIZE_ORIGINAL_TOO_SMALL',
+        message: /32x24 is under accept\.minHeight \(25\)/,
+      },
+    );
+    assert.equal(uploads.length, 2);
+  });
+
+  test('the minimums apply to an SVG, at the size its Original records', async () => {
+    const { uploader } = configuredUploader();
+    const svg = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="199.6" height="100"/>',
+    );
+    const { width } = await uploader.upload({
+      body: svg,
+      visibility: 'private',
+    });
+    assert.equal(typeof width, 'number');
+    assert.equal(
+      (
+        await uploader.upload({
+          body: svg,
+          visibility: 'private',
+          accept: { minWidth: width },
+        })
+      ).width,
+      width,
+    );
+    await assert.rejects(
+      uploader.upload({
+        body: svg,
+        visibility: 'private',
+        accept: { minWidth: (width as number) + 1 },
+      }),
+      { code: 'RESIZE_ORIGINAL_TOO_SMALL' },
+    );
+    const box = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100"/>',
+    );
+    await assert.rejects(
+      uploader.upload({
+        body: box,
+        visibility: 'private',
+        accept: { minHeight: 101 },
+      }),
+      { code: 'RESIZE_ORIGINAL_TOO_SMALL' },
+    );
   });
 });
 
