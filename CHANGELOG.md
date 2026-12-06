@@ -1,3 +1,14 @@
+# 0.5.1
+
+Packaging only: no behaviour changes, and nothing to change before you upgrade from 0.5.0.
+
+**Fixes**
+
+- The `resize-scaffold` entry of `bin` in `package.json` drops its leading `./`, the form npm
+  writes itself. With it, `npm publish` warned that the bin "was invalid and removed", though npm
+  only removed the `./` and published the bin. `npx --no -- resize-scaffold` works the same in
+  0.5.0 and 0.5.1.
+
 # 0.5.0
 
 Before you upgrade, read [`UPGRADING.md`](./UPGRADING.md): it lists what to change before you run

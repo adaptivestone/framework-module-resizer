@@ -942,7 +942,7 @@ describe('packaging smoke', () => {
     );
     assert.equal(
       pkg.bin['resize-scaffold'],
-      './dist/framework/scaffold/command.js',
+      'dist/framework/scaffold/command.js',
     );
   });
 });

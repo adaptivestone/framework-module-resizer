@@ -1,6 +1,6 @@
 {
   "name": "@adaptivestone/framework-module-resize",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Adaptive stone node js framework module: image resize (sharp)",
   "main": "./dist/index.js",
   "type": "module",
@@ -21,7 +21,7 @@
     "./lambda.js": "./dist/lambda.js"
   },
   "bin": {
-    "resize-scaffold": "./dist/framework/scaffold/command.js"
+    "resize-scaffold": "dist/framework/scaffold/command.js"
   },
   "repository": {
     "type": "git",
