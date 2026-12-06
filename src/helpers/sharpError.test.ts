@@ -35,6 +35,10 @@ const notDamaged = [
   'tiff2vips: Compression scheme 34712 strip decoding is not implemented',
   'tiff2vips: Compression scheme 50002 strip decoding is not implemented',
   'tiff2vips: Compression scheme 33003 strip decoding is not implemented',
+  // sharp 0.35.6 (libvips without JPEG2000) gives this for the same TIFF 33003; the second is a
+  // made-up form under a damage prefix, which must still clear the file.
+  'Input buffer has corrupt header: jp2k: libvips built without JPEG2000 support',
+  'tiff2vips: libvips built without JPEG2000 support',
   'Input buffer has corrupt header: VipsJpeg: Maximum supported image dimension is 65500 pixels',
   // Not measured: a codec left out of the build.
   'tiff2vips: LZMA compression support omitted at compile time',
