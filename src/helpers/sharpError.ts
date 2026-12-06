@@ -15,7 +15,7 @@ const DAMAGE =
   /^(VipsJpeg:|vipspng:|webp2vips:|webp:|gifload_buffer:|svgload_buffer:|tiff2vips:|heif: Invalid input|glib: XML parse error)|Warning treated as error/;
 // A healthy file this build cannot decode, or a failure that is not about the bytes.
 const NOT_DAMAGE =
-  /unsupported|not supported|not configured|not been built in|not implemented|omitted at compile time|maximum supported|insufficient memory|out of memory|out of order read/i;
+  /unsupported|not supported|not configured|not been built in|built without|not implemented|omitted at compile time|maximum supported|insufficient memory|out of memory|out of order read/i;
 
 /** The line that says what went wrong: the first that is not seek noise, without the prefix. */
 export function engineDetail(message: string): string {

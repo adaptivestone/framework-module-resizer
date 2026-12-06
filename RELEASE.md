@@ -14,6 +14,8 @@ Run from a clean working tree on `main`:
 
 ```bash
 npm ci                 # reproducible install from the lockfile
+npm outdated           # must print nothing: update the lockfile and the devDependency floors
+                       # first, in their own commit, then run every gate below on it
 node --run types:check # tsc: the shipped code, then the tests (tsconfig.tests.json)
 node --run types:check:src
                        # shipped code + type pins (CI also runs it on the minimum peers)

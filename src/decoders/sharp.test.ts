@@ -576,7 +576,8 @@ test('a healthy TIFF whose compression this build does not implement stays an en
   assert.ok(patched, 'tag 259 not found');
   await assert.rejects(decode(tiff), (err: Error) => {
     assert.equal(ResizeError.isResizeError(err), false);
-    assert.match(err.message, /not implemented/);
+    // libvips says it either way: "…is not implemented", or "built without JPEG2000 support" (sharp 0.35.6).
+    assert.match(err.message, /not implemented|built without JPEG2000 support/);
     return true;
   });
 });

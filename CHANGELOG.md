@@ -126,6 +126,14 @@ every new contract member is optional.
 - `MongoMediaStore` does not support a global Mongoose `sanitizeFilter: true` on the media model's
   connection: it stores no new preview, as in 0.4.1.
 
+**Internal**
+
+- Tests run on framework 5.7.3, the AWS SDK 3.1185, mongoose 9.13.2 and sharp 0.35.6. No
+  consumer-facing dependency change: `dependencies`, `peerDependencies` and `engines` are as in
+  0.4.1.
+- An engine message that the build lacks a codec ("built without … support", as sharp 0.35.6 says
+  for a TIFF compressed with JPEG2000) is never read as damage.
+
 # 0.4.1
 
 Docs and tests only: no shipped behaviour changes, and nothing to change before you upgrade. The
