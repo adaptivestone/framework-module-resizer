@@ -87,7 +87,7 @@ developer deciding whether to upgrade: what breaks, what is new, and what they m
 
 ## 3. Publish
 
-**Before the next publish:** read [§6](#6-the-owners-checks-for-040). The checks 0.4.0 shipped
+**Before the next publish:** read [§6](#6-the-owners-checks-for-050). The checks 0.4.0 shipped
 without are still open there.
 
 This is a **scoped** package (`@adaptivestone/…`). npm defaults scoped packages to **restricted**
@@ -331,7 +331,7 @@ The per-task line reads `resize: task … of media … in … ms (… attempt n,
 | C18 | SQS's 12 h limit, which counts from the receipt. With `leaseMs: 43200000` on the queue's entry, one good task. Then, with the trigger off (`--no-enabled`): `aws sqs send-message`, `aws sqs receive-message`, wait a minute, and `aws sqs change-message-visibility --visibility-timeout` with its receipt, 43200 and then 39600. AWS's page counts the 12 h from when the message is "first received", so if you can leave it 11 h, ask 39600, receive it again after they pass, and ask 39600 once more. Delete it, and turn the trigger on | The capped adoption is accepted: previews stored, no `lost its receipt` line. At the prompt, 39600 is accepted, and 43200 is refused, with the code `isLostReceipt` reads as a lost receipt (`InvalidParameterValue`), which AWS's page does not name. On the second receive 39600 is accepted too, so each receive starts its own 12 h, as the cap assumes | The log, the media's row, the CLI's answer | Lower the cap in `src/delivery.ts`. A different code, or 43200 accepted: note it in the README's settings table |
 | C19 | What a redrive does to the receive count, which AWS's pages do not state. With the trigger off, `aws sqs start-message-move-task --source-arn "$DEAD_ARN" --destination-arn "$QUEUE_ARN"`, for one body SQS moved and one the module wrote (C3): with no destination, AWS fails a message written with `SendMessage` as `CouldNotDetermineMessageSource`. Wait for `aws sqs list-message-move-tasks --source-arn "$DEAD_ARN"` to read `COMPLETED`, then `aws sqs receive-message --queue-url "$QUEUE_URL" --attribute-names ApproximateReceiveCount`. AWS says each is a new message, with a new ID, enqueue time and retention period | The move task reads `COMPLETED`, with both moved. 1 on the first receive, so a redriven task gets all its attempts: the README can then offer a redrive beside `prewarm()`. Delete both, and turn the trigger on | The CLI's answers: `Results[0].Status`, `FailureReason` and `ApproximateNumberOfMessagesMoved`, then `Attributes.ApproximateReceiveCount` | Anything above 1: say in `How a record ends` that a redriven task starts that far along, and keep `prewarm()` as the way |
 
-## 6. The owner's checks for 0.4.0
+## 6. The owner's checks for 0.5.0
 
 Nothing below can run in CI or in a build. Each was left out of the build, not skipped silently.
 
@@ -339,6 +339,10 @@ Nothing below can run in CI or in a build. Each was left out of the build, not s
 owner's choice, so `adoptOriginal` and the key rule have run only against local emulators (below):
 a failure on real S3 is a 0.4.x fix. The open items below carry to the next release. The push delivery list does
 not gate a publish while the feature is marked preview.
+
+On 2026-11-29 the 0.5.0 tarball, packed from `main` @ 0fc031e, passed the 0.4.0 scenarios and the
+new ones (cleanup on replace, `deleteMedia()`, `cacheControl`, a delete refused by a bucket policy)
+against moto and SeaweedFS. Real S3 is checked by the owner on the first deployment, as for 0.4.0.
 
 - [ ] **Real S3:** one adopted object, including a key with a space, through `adoptOriginal` and a
       worker. Not run for 0.4.0; the owner checks it on the first deployment. On 2026-11-14 the
@@ -351,6 +355,15 @@ not gate a publish while the feature is marked preview.
         `adoptOriginal` gives `RESIZE_ORIGINAL_DOWNLOAD_FAILED`, not `RESIZE_STORAGE_NOT_FOUND`;
       - Block Public Access refusing the public bucket's policy;
       - throttling and latency.
+- [ ] **Real S3 cleanup (0.5.0):** a replaced preview deleted under a role with `s3:DeleteObject`
+      on `bucketPublic`; under a role without it, a `warn`, the file stays, and `generate()`
+      returns its ref in `undeleted`.
+- [ ] **Real S3 `deleteMedia()` (0.5.0):** `originals: 'delete'` deletes the original from
+      `bucketPrivate`.
+- [ ] **`cacheControl` through the CDN (0.5.0):** the header the CDN in front of `bucketPublic`
+      serves, with the default and with a value of the host's.
+- [ ] **A versioned bucket (0.5.0),** if the host uses one: a delete adds a delete marker, and the
+      old version stays until a lifecycle rule expires noncurrent versions.
 - [ ] **Real SQS:** a queued task through a worker.
 - [ ] **Real Lambda:** the [push delivery list](#push-delivery-needs-an-aws-account),
       C2 and C5 first. Until C1, C2, C5 and C8 pass, push delivery stays "preview".
