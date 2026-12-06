@@ -1,6 +1,7 @@
 # 0.5.1
 
-Packaging only: no behaviour changes, and nothing to change before you upgrade from 0.5.0.
+Packaging and documentation only: no behaviour changes. Nothing to change before you upgrade from
+0.5.0, unless a note below fits your host: they come from the first host that upgraded to 0.5.0.
 
 **Fixes**
 
@@ -8,6 +9,18 @@ Packaging only: no behaviour changes, and nothing to change before you upgrade f
   writes itself. With it, `npm publish` warned that the bin "was invalid and removed", though npm
   only removed the `./` and published the bin. `npx --no -- resize-scaffold` works the same in
   0.5.0 and 0.5.1.
+
+**Documentation**
+
+- A subclass of `MongoMediaStore` (or `FrameworkMediaStore`) that overrides `replacePreviews`
+  passes its fourth argument, `opts`, on to `super`. TypeScript accepts an override that drops it,
+  and the late-write check of 0.5.0 is then off: [`UPGRADING.md`](./UPGRADING.md) (**Late
+  writes**), the `MediaStore` contract under [Drivers](./README.md#drivers), and `AGENTS.md`.
+- `cleanup: false` is for any host where two documents can name the same preview file, not only
+  one that copies `previews` between them: old or imported data that already does counts too.
+- Code that adds its own `delete` to the type of `resizer.storage` by an intersection types the
+  parameter of the function it assigns, which 0.5.0's optional `delete` on `ResizeStorage` leaves
+  `unknown` (TS18046).
 
 # 0.5.0
 
