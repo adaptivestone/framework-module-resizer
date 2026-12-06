@@ -133,7 +133,6 @@ every new contract member is optional.
   0.4.1.
 - An engine message that the build lacks a codec ("built without … support", as sharp 0.35.6 says
   for a TIFF compressed with JPEG2000) is never read as damage.
-- `RELEASE.md` runs `npm outdated` before a release.
 
 # 0.4.1
 
