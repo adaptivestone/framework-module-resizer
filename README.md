@@ -1169,7 +1169,9 @@ is queued, and that owner travels with the task. `MongoLockStore` keeps the owne
     `null`), and no row exists of a removed identity that `expected` has none of. Otherwise write
     nothing and resolve `{ stored: [], removed: [] }`, as for a gone media: the core reloads the
     media to tell them apart. A store that ignores `opts` keeps 0.4 behaviour (see **Late writes**
-    under [Deleting files](#deleting-files)).
+    under [Deleting files](#deleting-files)). A subclass of `MongoMediaStore` that overrides
+    `replacePreviews` passes `opts` on to `super.replacePreviews`: TypeScript accepts an override
+    without it, and the check is then off.
 - `LockStore`: `acquire(key, owner, ttlMs)` (`true` when the key was free or its lock had expired;
   `false` while a live lock holds it, even one with the same owner), `extend(key, owner, ttlMs)`
   (only the owner's live lock), `release(key, owner)` (only while `owner` holds it, expired or
@@ -1912,8 +1914,9 @@ read counts as live: check your own records before deleting a ref you may have a
 not an event bus listener: an async listener that rejects kills the process, since the module cannot
 catch it and the framework's `app.events` is a plain `EventEmitter`.
 
-A host that copies `previews` between documents, or adopts a preview as another media's original,
-sets `cleanup: false` and never calls `deleteMedia()`: the fresh read sees one media only, so the
+A host where two documents can name the same preview file (it copies `previews` between them, or
+old or imported data already does), or that adopts a preview as another media's original, sets
+`cleanup: false` and never calls `deleteMedia()`: the fresh read sees one media only, so the
 module would delete a file another document still names. The same holds for a second database that
 names the same files: an environment restored from another's dump that writes to the same bucket or
 folder (a staging copy of production, say) sets `cleanup: false` and never calls `deleteMedia()`,

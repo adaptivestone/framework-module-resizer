@@ -93,7 +93,10 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    `RoutingTaskQueue`: ask `carrierOf(resizer.tasks, name)` for a name's backend, and do not test
    `instanceof MongoTaskQueue`. A custom driver extends the exported abstract class (`ResizeStorage`,
    `MediaStore`, `LockStore`, `TaskQueue`) or is any object of the same shape, with no `app`
-   parameter; a custom decoder extends `SourceDecoder`. Each contract is in the README.
+   parameter; a custom decoder extends `SourceDecoder`. Each contract is in the README. A subclass
+   of a shipped driver passes every argument of a method it overrides on to `super`: a
+   `replacePreviews` override that drops `opts` turns off the late-write check, and TypeScript
+   accepts it.
 
    Without the framework: one config object and one call, `createResizer(config, { drivers })`
    from the main entry (or wire the parts by hand, see
@@ -435,8 +438,9 @@ still logged. See [Metrics](./README.md#metrics).
 - On its own, the module deletes only preview files: those of the rows its writes remove, and its
   own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
   media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
-  document is gone. A host that copies `previews` between documents sets `cleanup: false` and never
-  calls `deleteMedia()`, and so does a second database that names the same files (a staging copy of
+  document is gone. A host where two documents can name the same preview file (it copies
+  `previews` between them, or old or imported data does) sets `cleanup: false` and never calls
+  `deleteMedia()`, and so does a second database that names the same files (a staging copy of
   production on its bucket), unless it gets storage of its own. Never adopt a preview's own file as
   an original: copy it to a new key and adopt the copy.
 - A `storageRef` you write or pass to `adoptOriginal` comes from the host's own records, never from

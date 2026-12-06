@@ -21,8 +21,9 @@ storage"), the file stays, and `generate()` returns its ref in `undeleted`; `del
 nothing and returns it in `failed`, so check that list. Nothing else fails. See `S3Storage` under
 [Drivers](./README.md#drivers).
 
-**A host that copies `previews` between documents**, or adopts a preview as another media's
-original, sets `cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
+**A host where two documents can name the same preview file** (it copies `previews` between them,
+or old or imported data already does), or that adopts a preview as another media's original, sets
+`cleanup: false` in every Resizer and does not call `deleteMedia`. The fresh read
 sees one media only, so the module would delete a file another document still names. The same
 holds for a second database that names the same files: an environment restored from another's dump
 that writes to the same bucket or folder (a staging copy of production, say) sets
@@ -69,7 +70,9 @@ npm i @adaptivestone/framework-module-resize
 - **`invalidate()` is unchanged.** For a live media, delete each ref it returns with
   `await resizer.storage.delete?.(ref)`. `delete` is optional on `ResizeStorage`, so write the `?.`:
   a strict host fails to compile without it (TS2722). A storage without `delete` keeps the files,
-  and the host deletes them with its own client.
+  and the host deletes them with its own client. Code that adds its own `delete` to the type of
+  `resizer.storage` by an intersection and assigns an arrow function to it gives the arrow's
+  parameter a type: the two `delete` signatures leave it `unknown` (TS18046).
 - **To delete a media,** delete the document with `findOneAndDelete()`, then call
   `deleteMedia({ media })` with the document it returns (skip the call when it returns `null`), or,
   where you cannot (another store, a custom `MediaStore`), with the copy you loaded before. While the
@@ -94,7 +97,10 @@ npm i @adaptivestone/framework-module-resize
 
 - **`MongoMediaStore` refuses a late replace:** one over rows whose `origin` or `encodeSig` changed
   since its render started (for `generate()`, since the copy the caller passed) writes nothing, and
-  logs a `warn` ("resize: the media store refused to replace …"). No host change. A custom
+  logs a `warn` ("resize: the media store refused to replace …"). No host change, unless the host
+  extends `MongoMediaStore` (or `FrameworkMediaStore`) and overrides `replacePreviews`: the
+  override passes its fourth argument on, `super.replacePreviews(id, identities, rows, opts)`.
+  TypeScript accepts an override that drops it, and the store then writes as in 0.4. A custom
   `MediaStore` may honour `replacePreviews`' new `opts.expected`; one that ignores it keeps 0.4
   behaviour. See **Late writes** under [Deleting files](./README.md#deleting-files).
 - **A custom model-shaped `MongoMediaModel`** gets `strictQuery: false` in the options of
