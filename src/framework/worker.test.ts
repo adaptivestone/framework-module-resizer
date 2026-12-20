@@ -19,6 +19,10 @@ import { defaultWorkerOptions } from './defaults.ts';
 import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
 
+const profiles = {
+  thumb: { geometry: { mode: 'width' as const, width: 8 }, formats: ['webp'] },
+};
+
 const DISABLED =
   'resize worker disabled — this process consumes no tasks; set worker: { enabled: true } in src/config/resize.ts (or its resize.<NODE_ENV>.ts override) to run it';
 
@@ -70,6 +74,7 @@ describe('runResizeWorker', () => {
     installApp(true);
     const { tasks } = observedQueue(sigtermOnceClaimed(['default']));
     new FrameworkResizer({
+      profiles,
       storage: stubStorage,
       media: fakeMedia(),
       locks: memoryLocks(),
@@ -80,7 +85,11 @@ describe('runResizeWorker', () => {
 
   test('runResizeWorker resolves false for eager-only wiring', async () => {
     const { errors } = installApp(true);
-    new FrameworkResizer({ storage: stubStorage, media: fakeMedia() });
+    new FrameworkResizer({
+      profiles,
+      storage: stubStorage,
+      media: fakeMedia(),
+    });
     assert.equal(await runResizeWorker(), false);
     assert.deepEqual(errors, [
       'resize worker: no Resizer has a task queue (eager-only wiring)',
@@ -101,7 +110,11 @@ describe('runResizeWorker', () => {
       getModel: () => undefined,
       logger: { info() {}, warn: (m: string) => warns.push(m), error() {} },
     } as never);
-    new FrameworkResizer({ name: 'listings', configName: 'resizeListings' });
+    new FrameworkResizer({
+      profiles,
+      name: 'listings',
+      configName: 'resizeListings',
+    });
     assert.equal(await runResizeWorker(), false);
     assert.deepEqual(asked, ['resize']);
     assert.deepEqual(warns, [DISABLED]);
@@ -152,6 +165,7 @@ describe('runResizeWorker', () => {
     const queues = ['default', 'bulk'];
     const { tasks, claimedQueues } = observedQueue(sigtermOnceClaimed(queues));
     new FrameworkResizer({
+      profiles,
       storage: stubStorage,
       media: fakeMedia(),
       locks: memoryLocks(),
@@ -171,6 +185,7 @@ describe('runResizeWorker', () => {
       return new Promise<never>(() => {});
     };
     new FrameworkResizer({
+      profiles,
       storage: stubStorage,
       media: fakeMedia(),
       locks: memoryLocks(),

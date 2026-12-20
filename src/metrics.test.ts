@@ -413,6 +413,9 @@ describe('NoopMetrics', () => {
 
     const logger = recordingLogger();
     const resizer = new Resizer({
+      profiles: {
+        card: { formats: ['webp'], geometry: { mode: 'width', width: 20 } },
+      },
       storage: {
         download: async () => Buffer.alloc(0),
         upload: async () => ({ key: 'k' }),
@@ -424,10 +427,7 @@ describe('NoopMetrics', () => {
     });
     assert.equal(resizer.metrics, metrics);
     for (let i = 0; i < 3; i += 1) {
-      await resizer.resolve({
-        media: { id: 'm1', original: { storageRef: { key: 'o' } } },
-        sizes: [],
-      });
+      await resizer.readAndQueue({ id: 'm1' }, ['card']);
     }
     await metricsOf(resizer).flush();
     assert.deepEqual(logger.lines.info, []);

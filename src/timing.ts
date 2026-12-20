@@ -13,6 +13,8 @@ const TIMING_KEYS = [
   'maxAttempts',
   'idlePollMs',
   'taskTimeoutMs',
+  'operationTimeoutMs',
+  'enqueueTimeoutMs',
 ] as const;
 
 /**

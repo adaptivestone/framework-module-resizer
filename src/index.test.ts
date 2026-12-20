@@ -24,13 +24,10 @@ const EXPECTED_VALUE_EXPORTS = [
   'ResizeStorageError',
   'formatPictureUrls',
   'getResizer',
-  'getSizeKey',
   'hasOriginal',
-  'isCatalogCovered',
   'LockStore',
   'MediaStore',
   'ResizeStorage',
-  'parseSizeKey',
   'rasterToSharp',
   'ImageEngine',
   'SharpEngine',
@@ -102,11 +99,8 @@ describe('public API surface (src/index.ts)', () => {
       'getResizer',
       'resetResizerForTests',
       'runWorker',
-      'getSizeKey',
       'hasOriginal',
-      'parseSizeKey',
       'formatPictureUrls',
-      'isCatalogCovered',
       'rasterToSharp',
       'sharpToRaster',
     ]) {
@@ -118,9 +112,14 @@ describe('public API surface (src/index.ts)', () => {
     }
   });
 
-  test('a pure helper actually works through the re-export', () => {
-    assert.equal(api.getSizeKey({ width: 320, height: 200 }), '320x200');
-    assert.equal(api.getSizeKey({ fit: true }), 'fit');
+  test('raw sizes, legacy operations and unguarded media writes are absent', () => {
+    assert.equal(api.hasOriginal({ original: { storageRef: 'a' } }), true);
+    for (const name of ['getSizeKey', 'parseSizeKey', 'isCatalogCovered']) {
+      assert.equal(name in api, false);
+    }
+    for (const name of ['resolve', 'generate', 'prewarm']) {
+      assert.equal(name in api.Resizer.prototype, false);
+    }
   });
 
   test('NO driver value exports leak onto the main entry (subpath-only rule)', () => {
@@ -146,7 +145,11 @@ describe('moved exports', () => {
       mongo.resizeMediaSchemaFragment,
     );
     assert.strictEqual(framework.resizeMediaPaths, mongo.resizeMediaPaths);
-    assert.deepEqual(mongo.resizeMediaPaths, ['original', 'previews']);
+    assert.deepEqual(mongo.resizeMediaPaths, [
+      'original',
+      'previews',
+      'resizeGenerations',
+    ]);
     assert.equal('resizeMediaSchemaFragment' in api, false);
     assert.equal('resizeMediaPaths' in api, false);
   });

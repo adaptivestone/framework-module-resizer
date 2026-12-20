@@ -51,8 +51,8 @@ test('objects merge key by key; arrays replace; undefined takes the default', ()
   assert.equal(merge({ encode: { sharpen: false } }).encode.sharpen, false);
 
   assert.deepEqual(
-    merge({ maxSize: undefined }).maxSize,
-    defaultResizeConfig.maxSize,
+    merge({ limits: undefined }).limits,
+    defaultResizeConfig.limits,
   );
   assert.deepEqual(merge({}), defaultResizeConfig);
 });
@@ -63,7 +63,7 @@ test('the result shares no object with the defaults', () => {
   merged.limits.sourcePixels = 1;
   merged.encode.formats.jpeg.quality = 1;
   merged.upload.formats.push('tiff');
-  merge({ limits: { inputPixels: 2 } }).maxSize.width = 1;
+  merge({ limits: { inputPixels: 2 } }).upload.maxBytes = 1;
   assert.deepEqual(defaultResizeConfig, before);
   assert.notStrictEqual(merge({}).encode, merge({}).encode);
 });

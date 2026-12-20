@@ -10,6 +10,7 @@ import {
   type ClaimOptions,
   type FailOptions,
   type NewTask,
+  type QueueOperationOptions,
   type TaskAddResult,
   TaskQueue,
 } from './contracts/taskQueue.ts';
@@ -183,8 +184,12 @@ export class RoutingTaskQueue extends TaskQueue {
     return carrier;
   }
 
-  async add(task: NewTask): Promise<TaskAddResult> {
-    return (await this.#carrier(task.queue)).add(task);
+  async add(
+    task: NewTask,
+    opts?: QueueOperationOptions,
+  ): Promise<TaskAddResult> {
+    opts?.signal?.throwIfAborted();
+    return (await this.#carrier(task.queue)).add(task, opts);
   }
 
   async claim(
@@ -196,12 +201,19 @@ export class RoutingTaskQueue extends TaskQueue {
     return (await this.#carrier(queue)).claim(queue, leaseMs, signal, opts);
   }
 
-  async renew(task: ClaimedTask, leaseMs: number): Promise<boolean> {
-    return (await this.#carrier(task.queue)).renew(task, leaseMs);
+  async renew(
+    task: ClaimedTask,
+    leaseMs: number,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return (await this.#carrier(task.queue)).renew(task, leaseMs, opts);
   }
 
-  async complete(task: ClaimedTask): Promise<boolean> {
-    return (await this.#carrier(task.queue)).complete(task);
+  async complete(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return (await this.#carrier(task.queue)).complete(task, opts);
   }
 
   async fail(
@@ -214,14 +226,17 @@ export class RoutingTaskQueue extends TaskQueue {
   }
 
   /** The carrier's active tasks, or none when the carrier cannot be queried. */
-  async findActive(query: {
-    resizer: string;
-    mediaId: string;
-    pipeline: string;
-    queue: string;
-  }): Promise<EnqueueReceipt[]> {
+  async findActive(
+    query: {
+      resizer: string;
+      mediaId: string;
+      pipeline: string;
+      queue: string;
+    },
+    opts?: QueueOperationOptions,
+  ): Promise<EnqueueReceipt[]> {
     const carrier = await this.#carrier(query.queue);
-    return carrier.findActive ? carrier.findActive(query) : [];
+    return carrier.findActive ? carrier.findActive(query, opts) : [];
   }
 
   /** Whether a route has `queue`; nothing is built. */

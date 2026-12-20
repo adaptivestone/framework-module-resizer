@@ -115,14 +115,30 @@ export const fullTasks: TaskQueue = {
 
 export const media: MediaStore = {
   loadMedia: async () => null,
-  appendPreviews: async (_id, previews) => previews,
-  replacePreviews: async () => ({ stored: [], removed: [] }),
+  commit: async (args) => ({
+    status: 'committed',
+    stored: args.rows,
+    removed: [],
+  }),
+  invalidatePreviews: async () => ({
+    status: 'committed',
+    removed: [],
+    generations: {},
+  }),
 };
 // Spelled out: a spread of a class-typed value drops its methods from the type.
 export const verifiedMedia: MediaStore = {
   loadMedia: async () => null,
-  appendPreviews: async (_id, previews) => previews,
-  replacePreviews: async () => ({ stored: [], removed: [] }),
+  commit: async (args) => ({
+    status: 'committed',
+    stored: args.rows,
+    removed: [],
+  }),
+  invalidatePreviews: async () => ({
+    status: 'committed',
+    removed: [],
+    generations: {},
+  }),
   verify: () => {},
 };
 export const locks: LockStore = {
@@ -130,18 +146,22 @@ export const locks: LockStore = {
   extend: async () => true,
   release: async () => true,
 };
-// The directive sits on the property: TypeScript reports a wrong member type there.
-export const voidAppendMedia: MediaStore = {
+// Atomic results require a status and both row arrays.
+export const invalidCommitMedia: MediaStore = {
   loadMedia: async () => null,
-  // @ts-expect-error — appendPreviews resolves with the stored rows, never with nothing.
-  appendPreviews: async () => {},
-  replacePreviews: async () => ({ stored: [], removed: [] }),
+  // @ts-expect-error — a commit never resolves with no result.
+  commit: async () => {},
+  invalidatePreviews: async () => ({
+    status: 'gone',
+    removed: [],
+    generations: {},
+  }),
 };
-export const oldMedia: MediaStore = {
+export const invalidInvalidateMedia: MediaStore = {
   loadMedia: async () => null,
-  appendPreviews: async (_id, previews) => previews,
-  // @ts-expect-error — replacePreviews resolves with { stored, removed }, never with the stored rows alone.
-  replacePreviews: async (_id, _identities, rows) => rows,
+  commit: async () => ({ status: 'gone', stored: [], removed: [] }),
+  // @ts-expect-error — invalidation includes the new persistent generation snapshot.
+  invalidatePreviews: async () => ({ status: 'committed', removed: [] }),
 };
 // @ts-expect-error — a media store is not a lock store.
 export const locklessMedia: LockStore = media;

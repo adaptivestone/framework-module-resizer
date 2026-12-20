@@ -33,12 +33,12 @@ jobs:
       # mongodb-memory-server downloads a ~150 MB mongod binary on the first test run.
       # v11 defaults to PREFER_GLOBAL_PATH=true, so the download lands in
       # ~/.cache/mongodb-binaries. Restore it BEFORE install + test so a cache hit skips
-      # the download entirely. Keyed on runner OS + the mongodb-memory-server major (11).
+      # the download entirely. Keyed on runner OS + the mongodb-memory-server major (12).
       - name: Cache mongod binary (mongodb-memory-server)
         uses: actions/cache@v4
         with:
           path: ~/.cache/mongodb-binaries
-          key: mongod-${{ runner.os }}-mms11
+          key: mongod-${{ runner.os }}-mms12
 
       # sharp needs no special handling: `npm ci` pulls the prebuilt @img/sharp-linux-*
       # platform package via sharp's optionalDependencies on ubuntu-latest.
@@ -88,9 +88,11 @@ jobs:
 
       # Read the minimums from package.json, so this job follows the peer ranges. A range's first
       # version is its lowest, also in one that excludes some, such as `^3.572.0 <3.729.0 || ^3.735.0`.
+      # Framework 5.1.0 requires mongodb-memory-server 11 when this optional test peer is
+      # installed. The regular CI job exercises the latest framework with version 12.
       - name: Install the minimum peer versions
         run: |
-          npm install --no-save $(node -p "Object.entries(require('./package.json').peerDependencies).map(([name, range]) => name + '@' + range.match(/\d+\.\d+\.\d+/)[0]).join(' ')")
+          npm install --no-save mongodb-memory-server@11 $(node -p "Object.entries(require('./package.json').peerDependencies).map(([name, range]) => name + '@' + range.match(/\d+\.\d+\.\d+/)[0]).join(' ')")
 
       # Shipped code and the type pins against the minimum peers; tests compile against the dev versions they run with.
       - run: node --run types:check:src

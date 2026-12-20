@@ -12,7 +12,7 @@ import {
 } from '../errors.ts';
 import { Resizer, resetResizerForTests } from '../resizer.ts';
 import { type FakeS3, fakeS3 } from '../testHelpers/fakeS3.ts';
-import { fakeMedia, silentLogger } from '../testHelpers/fakes.ts';
+import { docMedia, fakeMedia, silentLogger } from '../testHelpers/fakes.ts';
 import type { MediaLike } from '../types.d.ts';
 
 const jpeg = await sharp({
@@ -105,9 +105,16 @@ test('the fake server stores a PUT, records raw targets and answers a missing ke
 test('an adopted object with a hostile key renders: previews land on clean keys, and a read serves them', async () => {
   const key = 'legacy/фото/my cat (1)+%20#?.jpg';
   s3.objects.set(`priv/${key}`, jpeg);
+  const docs = new Map<string, MediaLike>();
   const resizer = new Resizer({
     storage: s3.storage(),
-    media: fakeMedia(),
+    profiles: {
+      thumb: {
+        geometry: { mode: 'cover', width: 16, height: 16 },
+        formats: ['webp'],
+      },
+    },
+    media: docMedia(docs),
     logger: silentLogger,
   });
   const original = await resizer.adoptOriginal({
@@ -116,25 +123,16 @@ test('an adopted object with a hostile key renders: previews land on clean keys,
   assert.deepEqual(original.storageRef, { bucket: 'priv', key }); // raw, as signed into every origin
   assert.equal(original.format, 'jpeg');
   const media: MediaLike = { id: 'm1', original, previews: [] };
-  const sizes = [{ width: 16, height: 16 }];
-  const { created, failed } = await resizer.generate({
-    media,
-    sizes,
-    formats: ['webp'],
-  });
-  assert.equal(failed, 0);
+  docs.set('m1', media);
+  const [result] = await resizer.ensure('m1', ['thumb'], { mode: 'inline' });
+  assert.equal(result.status, 'created');
   assert.match(
-    (created[0].storageRef as { key: string }).key,
+    (result.preview.storageRef as { key: string }).key,
     /^previews\/[0-9a-f]{32}\.webp$/,
   );
-  const { decision } = await resizer.resolve({
-    media,
-    sizes,
-    formats: ['webp'],
-    enqueueMissing: false,
-  });
-  assert.equal(decision.missing.length, 0);
-  assert.equal((await fetch(decision.ready[0].url)).status, 200);
+  const [row] = resizer.read(media, ['thumb']);
+  assert.equal(row.status, 'ready');
+  assert.equal((await fetch(row.url)).status, 200);
 });
 
 test("adoptOriginal's maxBytes on S3: over it the object's body is not read and its connection closes", {

@@ -1,4 +1,4 @@
-// Test-only fakes for the driver contracts: a MediaStore built from parts; locks that honour owners
+// Test-only fakes for the driver contracts: atomic media commands; locks that honour owners
 // (memoryLocks never expire, clockLocks expire on a clock the test controls); and in-memory task
 // queues that share one row store (oldest-first claims, fenced leases, retry times and dead tasks).
 // MemoryTaskQueue behaves like the database queue: it gates by task (one active task per Resizer,
@@ -19,7 +19,11 @@ import type {
   StorageDriver,
 } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
-import type { MediaStore } from '../contracts/media.ts';
+import type {
+  MediaCommit,
+  MediaInvalidation,
+  MediaStore,
+} from '../contracts/media.ts';
 import type {
   MetricContext,
   MetricLabels,
@@ -34,7 +38,11 @@ import {
   type TaskAddResult,
   TaskQueue,
 } from '../contracts/taskQueue.ts';
+import { ResizeSetupError } from '../errors.ts';
 import { storedDims } from '../freshness.ts';
+import { generationKeys } from '../helpers/mediaRevision.ts';
+import { randomHex } from '../helpers/random.ts';
+import { canonicalizeVariants } from '../images.ts';
 import type {
   EnqueueReceipt,
   MediaLike,
@@ -179,87 +187,181 @@ export function clockLocks(now: () => number = () => Date.now()): ClockLocks {
   };
 }
 
-/**
- * The replacePreviews contract over one media's rows, in place (a test that holds the array sees
- * the swap): remove every row whose stored `identity` is in `identities` or is the identity of one
- * of `previews`, then store `previews` (of rows sharing an identity, only the first).
- */
-function replaceRows(
-  media: Preview[],
-  identities: string[],
-  previews: Preview[],
-): { stored: Preview[]; removed: Preview[] } {
-  const stored: Preview[] = [];
-  const seen = new Set<string>();
-  for (const preview of previews) {
-    if (preview.identity !== undefined) {
-      if (seen.has(preview.identity)) {
-        continue;
-      }
-      seen.add(preview.identity);
-    }
-    stored.push(preview);
-  }
-  const remove = new Set([...identities, ...seen]);
-  const kept: Preview[] = [];
-  const removed: Preview[] = [];
-  for (const row of media) {
-    (row.identity !== undefined && remove.has(row.identity)
-      ? removed
-      : kept
-    ).push(row);
-  }
-  media.splice(0, media.length, ...kept, ...stored);
-  return { stored, removed };
+export interface FakeMediaOptions {
+  docs?: Map<string, MediaLike>;
+  load?: MediaStore['loadMedia'];
+  commit?: MediaStore['commit'];
+  invalidatePreviews?: MediaStore['invalidatePreviews'];
+  pendingCleanup?: MediaStore['pendingCleanup'];
+  acknowledgeCleanup?: MediaStore['acknowledgeCleanup'];
+  verify?: MediaStore['verify'];
 }
 
-/**
- * A MediaStore from optional parts; missing parts are harmless in-memory stand-ins. The default
- * appendPreviews and replacePreviews follow the media contract on `previews` (rows per media id;
- * pass a map to seed or inspect it; every media id counts as present). appendPreviews keeps one
- * row per preview identity and resolves with the previews it stored; a preview without an identity
- * is always stored. replacePreviews removes the rows whose identity is given or is one of the new
- * rows', stores the first new row per identity, and resolves with both lists.
- */
-export function fakeMedia(
-  parts: {
-    load?: (mediaId: string) => Promise<MediaLike | null>;
-    appendPreviews?: MediaStore['appendPreviews'];
-    replacePreviews?: MediaStore['replacePreviews'];
-    previews?: Map<string, Preview[]>;
-    verify?: () => void | Promise<void>;
-  } = {},
-): MediaStore {
-  const rows = parts.previews ?? new Map<string, Preview[]>();
-  const appendPreviews = async (mediaId: string, previews: Preview[]) => {
-    const media = rows.get(mediaId) ?? [];
-    rows.set(mediaId, media);
-    const stored: Preview[] = [];
-    for (const preview of previews) {
-      if (
-        preview.identity !== undefined &&
-        media.some((row) => row.identity === preview.identity)
-      ) {
-        continue;
-      }
-      media.push(preview);
-      stored.push(preview);
-    }
-    return stored;
-  };
-  const replacePreviews = async (
-    mediaId: string,
-    identities: string[],
-    previews: Preview[],
+/** Own function properties remain present in the type when a test spreads this object. */
+export interface FakeMediaStore {
+  loadMedia: MediaStore['loadMedia'];
+  commit: MediaStore['commit'];
+  invalidatePreviews: MediaStore['invalidatePreviews'];
+  pendingCleanup: NonNullable<MediaStore['pendingCleanup']>;
+  acknowledgeCleanup: NonNullable<MediaStore['acknowledgeCleanup']>;
+  verify?: MediaStore['verify'];
+}
+
+/** In-memory media commands with the same source/generation fences as Mongo. */
+export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
+  const docs = parts.docs ?? new Map<string, MediaLike>();
+  const schedule = (
+    doc: MediaLike,
+    rows: Preview[],
+    resizer: string,
+    notBefore?: Date,
   ) => {
-    const media = rows.get(mediaId) ?? [];
-    rows.set(mediaId, media);
-    return replaceRows(media, identities, previews);
+    if (!notBefore) {
+      return;
+    }
+    doc.resizeCleanup = [
+      ...(doc.resizeCleanup ?? []),
+      ...rows
+        .filter((row) => row.storageRef != null)
+        .map((row) => ({
+          id: randomHex(),
+          resizer,
+          pipeline: row.pipeline ?? 'default',
+          ref: row.storageRef,
+          notBefore,
+        })),
+    ];
   };
   return {
-    loadMedia: parts.load ?? (async () => null),
-    appendPreviews: parts.appendPreviews ?? appendPreviews,
-    replacePreviews: parts.replacePreviews ?? replacePreviews,
+    loadMedia: parts.load ?? (async (id) => docs.get(id) ?? null),
+    commit:
+      parts.commit ??
+      (async (args) => {
+        const doc = docs.get(args.mediaId);
+        if (!doc) {
+          return { status: 'gone', stored: [], removed: [] };
+        }
+        const { expected } = args;
+        if (!expected.sourceRevision) {
+          throw new ResizeSetupError('commit requires sourceRevision', {
+            code: 'RESIZE_MEDIA_REVISION_MISSING',
+          });
+        }
+        const keys = generationKeys(expected.scope);
+        const identities = new Set<string>();
+        const rows = args.rows.filter((row) => {
+          if (typeof row.identity !== 'string' || row.identity.length === 0) {
+            throw new ResizeSetupError('preview identity is required', {
+              code: 'RESIZE_MEDIA_ROW_NOT_KEPT',
+            });
+          }
+          if (identities.has(row.identity)) {
+            return false;
+          }
+          identities.add(row.identity);
+          return true;
+        });
+        const changed = (doc.previews ?? []).some(
+          (row) =>
+            row != null &&
+            typeof row.identity === 'string' &&
+            identities.has(row.identity) &&
+            !expected.previews.some(
+              (seen) =>
+                seen.identity === row.identity &&
+                (seen.origin ?? null) === (row.origin ?? null) &&
+                (seen.encodeSig ?? null) === (row.encodeSig ?? null),
+            ),
+        );
+        if (
+          doc.original?.sourceRevision !== expected.sourceRevision ||
+          (doc.resizeGenerations?.[keys.resizer] ?? 0) !==
+            expected.resizerGeneration ||
+          (doc.resizeGenerations?.[keys.pipeline] ?? 0) !==
+            expected.pipelineGeneration ||
+          changed
+        ) {
+          return { status: 'superseded', stored: [], removed: [] };
+        }
+        const removed = (doc.previews ?? []).filter(
+          (row) =>
+            row != null &&
+            typeof row.identity === 'string' &&
+            identities.has(row.identity),
+        );
+        doc.previews = [
+          ...(doc.previews ?? []).filter((row) => !removed.includes(row)),
+          ...rows.map((row) => ({ ...row })),
+        ];
+        if (args.backfillDims && doc.original && !storedDims(doc.original)) {
+          Object.assign(doc.original, args.backfillDims);
+        }
+        schedule(doc, removed, expected.scope.resizer, args.cleanup?.notBefore);
+        return { status: 'committed', stored: rows, removed };
+      }),
+    invalidatePreviews:
+      parts.invalidatePreviews ??
+      (async (args) => {
+        const doc = docs.get(args.mediaId);
+        if (!doc) {
+          return { status: 'gone', removed: [], generations: {} };
+        }
+        const keys = generationKeys({
+          resizer: args.resizer,
+          pipeline: args.pipeline ?? 'default',
+        });
+        const key = args.pipeline === undefined ? keys.resizer : keys.pipeline;
+        const removed = (doc.previews ?? []).filter(
+          (row) =>
+            row != null &&
+            (row.resizer ?? 'default') === args.resizer &&
+            (args.pipeline === undefined ||
+              (row.pipeline ?? 'default') === args.pipeline),
+        );
+        doc.previews = (doc.previews ?? []).filter(
+          (row) => !removed.includes(row),
+        );
+        doc.resizeGenerations = {
+          ...doc.resizeGenerations,
+          [key]: (doc.resizeGenerations?.[key] ?? 0) + 1,
+        };
+        if (args.revoke && args.cleanup) {
+          for (const entry of doc.resizeCleanup ?? []) {
+            if (
+              entry.resizer === args.resizer &&
+              (args.pipeline === undefined ||
+                (entry.pipeline ?? 'default') === args.pipeline)
+            ) {
+              entry.notBefore = args.cleanup.notBefore;
+            }
+          }
+        }
+        schedule(doc, removed, args.resizer, args.cleanup?.notBefore);
+        return {
+          status: 'committed',
+          removed,
+          generations: { ...doc.resizeGenerations },
+        };
+      }),
+    pendingCleanup:
+      parts.pendingCleanup ??
+      (async (id, resizer, now, limit) =>
+        (docs.get(id)?.resizeCleanup ?? [])
+          .filter(
+            (entry) =>
+              entry.resizer === resizer && +new Date(entry.notBefore) <= +now,
+          )
+          .slice(0, limit)),
+    acknowledgeCleanup:
+      parts.acknowledgeCleanup ??
+      (async (id, ids) => {
+        const doc = docs.get(id);
+        if (doc) {
+          doc.resizeCleanup = (doc.resizeCleanup ?? []).filter(
+            (entry) => !ids.includes(entry.id),
+          );
+        }
+      }),
     ...(parts.verify ? { verify: parts.verify } : {}),
   };
 }
@@ -277,6 +379,7 @@ interface Row {
   /** MemoryTaskQueue only: a dead row holds the gate until this time. */
   cooldownUntil?: number;
   error?: string;
+  demandVersion?: number;
 }
 
 export interface RowQueueOptions {
@@ -335,6 +438,7 @@ abstract class RowQueue extends TaskQueue {
       leaseUntil: 0,
       availableAt: 0,
       active: true,
+      demandVersion: 0,
     };
     this.rows.push(row);
     return { status: 'added', taskId: row.id };
@@ -382,9 +486,11 @@ abstract class RowQueue extends TaskQueue {
       previews: row.task.previews,
       token: row.token,
       attempts: row.attempts,
+      demandVersion: row.demandVersion ?? 0,
       ...(row.task.gateOwner === undefined
         ? {}
         : { gateOwner: row.task.gateOwner }),
+      ...(row.task.gateKey === undefined ? {} : { gateKey: row.task.gateKey }),
     };
     this.leases.push(leased);
     return leased;
@@ -424,7 +530,7 @@ abstract class RowQueue extends TaskQueue {
     if (!row) {
       return false;
     }
-    row.leaseUntil = Date.now() + leaseMs;
+    row.leaseUntil = Math.max(row.leaseUntil, Date.now() + leaseMs);
     return true;
   }
 
@@ -507,6 +613,17 @@ export class MemoryTaskQueue extends RowQueue {
         (gate.cooldownUntil === undefined || gate.cooldownUntil <= this.#now());
       if (!cooledDown) {
         this.added.push(task);
+        if (gate.status === 'pending' || gate.status === 'processing') {
+          const merged = canonicalizeVariants([
+            ...gate.task.previews,
+            ...task.previews,
+          ]);
+          if (merged.length > canonicalizeVariants(gate.task.previews).length) {
+            gate.task = { ...gate.task, previews: merged };
+            gate.demandVersion = (gate.demandVersion ?? 0) + 1;
+            return { status: 'added', taskId: gate.id };
+          }
+        }
         return { status: 'in-flight', taskId: gate.id };
       }
       // The dead task's cooldown is over: it stops being the gate, and this task takes its place.
@@ -536,6 +653,14 @@ export class MemoryTaskQueue extends RowQueue {
     opts?: FailOptions,
   ): Promise<boolean> {
     const row = this.held(task);
+    if (
+      row &&
+      next === 'dead' &&
+      (row.demandVersion ?? 0) !== (task.demandVersion ?? 0)
+    ) {
+      this.#continueDemand(row);
+      return true;
+    }
     if (!row || !(await super.fail(task, next, error))) {
       return false;
     }
@@ -543,6 +668,22 @@ export class MemoryTaskQueue extends RowQueue {
       row.cooldownUntil = this.#now() + (opts?.cooldownMs ?? 0);
     }
     return true;
+  }
+
+  #continueDemand(row: Row): void {
+    row.status = 'pending';
+    row.token = null;
+    row.attempts = 0;
+    row.availableAt = 0;
+  }
+
+  async complete(task: ClaimedTask): Promise<boolean> {
+    const row = this.held(task);
+    if (row && (row.demandVersion ?? 0) !== (task.demandVersion ?? 0)) {
+      this.#continueDemand(row);
+      return true;
+    }
+    return super.complete(task);
   }
 
   /** Give a held task back; it keeps the gate. */
@@ -745,76 +886,32 @@ export function memoryStorageDriver(): StorageDriver & {
   };
 }
 
-/** The calls a docMedia() store received, in order. */
 export interface DocMediaCalls {
-  appendCalls: Array<{
-    mediaId: string;
-    previews: Preview[];
-    backfillDims?: { width: number; height: number };
-  }>;
-  replaceCalls: Array<{
-    mediaId: string;
-    identities: string[];
-    rows: Preview[];
-    expected?: Preview[];
-  }>;
+  commitCalls: MediaCommit[];
+  invalidateCalls: MediaInvalidation[];
 }
 
-/**
- * A MediaStore over the media documents in `docs`: loadMedia returns the document, and stored
- * previews land on its `previews` (one row per preview identity), so a test that holds the
- * document sees what a worker stored. appendPreviews sets `backfillDims` on the document's
- * original before it stores any row, also when it stores none, and only while storedDims() finds
- * no stored pair, as MongoMediaStore does; replacePreviews follows the media contract on the
- * document but applies no fence (it records `opts.expected` and ignores it, as a 0.4 store does).
- * Every call is kept in `appendCalls` and `replaceCalls`.
- */
+/** One implementation for recording fixtures and ordinary fake media stores. */
 export function docMedia(
   docs: Map<string, MediaLike>,
-): MediaStore & DocMediaCalls {
-  const appendCalls: DocMediaCalls['appendCalls'] = [];
-  const replaceCalls: DocMediaCalls['replaceCalls'] = [];
-  const store = fakeMedia({
-    load: async (id) => docs.get(id) ?? null,
-    appendPreviews: async (id, previews: Preview[], backfillDims) => {
-      appendCalls.push({
-        mediaId: id,
-        previews,
-        ...(backfillDims ? { backfillDims } : {}),
-      });
-      const doc = docs.get(id);
-      if (!doc) {
-        return [];
-      }
-      if (backfillDims && doc.original && !storedDims(doc.original)) {
-        doc.original.width = backfillDims.width;
-        doc.original.height = backfillDims.height;
-      }
-      const rows = doc.previews ?? [];
-      const stored = previews.filter(
-        (preview) =>
-          preview.identity === undefined ||
-          !rows.some((row) => row.identity === preview.identity),
-      );
-      doc.previews = [...rows, ...stored];
-      return stored;
+): FakeMediaStore & DocMediaCalls {
+  const store = fakeMedia({ docs });
+  const commitCalls: MediaCommit[] = [];
+  const invalidateCalls: MediaInvalidation[] = [];
+  const commit = store.commit.bind(store);
+  const invalidate = store.invalidatePreviews.bind(store);
+  return Object.assign(store, {
+    commitCalls,
+    invalidateCalls,
+    commit: async (args: MediaCommit) => {
+      commitCalls.push(args);
+      return commit(args);
     },
-    replacePreviews: async (id, identities, rows, opts) => {
-      replaceCalls.push({
-        mediaId: id,
-        identities,
-        rows,
-        expected: opts?.expected,
-      });
-      const doc = docs.get(id);
-      if (!doc) {
-        return { stored: [], removed: [] };
-      }
-      doc.previews ??= [];
-      return replaceRows(doc.previews, identities, rows);
+    invalidatePreviews: async (args: MediaInvalidation) => {
+      invalidateCalls.push(args);
+      return invalidate(args);
     },
   });
-  return Object.assign(store, { appendCalls, replaceCalls });
 }
 
 /**

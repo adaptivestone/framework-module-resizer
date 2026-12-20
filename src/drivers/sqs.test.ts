@@ -110,8 +110,12 @@ function makeFakeSqsClient(
   };
 }
 const variant = (over: Partial<MissingPreview> = {}): MissingPreview => ({
-  sizeKey: '300x300',
+  profile: 'thumb',
+  sizeKey: '@thumb',
   format: 'jpeg',
+  recipe: 'thumb-v1',
+  sourceRevision: 'source-1',
+  generation: '0:0',
   ...over,
 });
 const newTask = (over: Partial<NewTask> = {}): NewTask => ({
@@ -245,10 +249,16 @@ describe('SqsTaskQueue.add', () => {
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     assert.deepEqual(await tasks.add(newTask()), { status: 'unconfirmed' });
   });
-  test('prewarm accepts a successful SQS MessageId receipt; the message carries the gate lock owner', async () => {
+  test('profile ensure accepts a successful SQS MessageId receipt; the message carries the gate lock owner', async () => {
     const { client, sent } = makeFakeSqsClient({ messageId: 'mid-strict' });
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const resizer = new Resizer({
+      profiles: {
+        thumb: {
+          geometry: { mode: 'cover', width: 300, height: 300 },
+          formats: ['jpeg'],
+        },
+      },
       config: makeImageConfig(),
       storage: {
         download: async () => Buffer.alloc(0),
@@ -259,22 +269,39 @@ describe('SqsTaskQueue.add', () => {
       locks: memoryLocks(),
       tasks,
     });
-    const result = await resizer.prewarm({
-      media: { id: 'm1', original: { storageRef: { key: 'original.jpg' } } },
-      sizes: [{ width: 300, height: 300 }],
-      formats: ['jpeg'],
-    });
-    assert.equal(result.status, 'accepted');
-    assert.equal(result.tasks[0].taskId, 'mid-strict');
+    const { demand: result } = await resizer.readAndQueue(
+      {
+        id: 'm1',
+        original: {
+          storageRef: { key: 'original.jpg' },
+          sourceRevision: 'source-1',
+          format: 'jpeg',
+          width: 640,
+          height: 480,
+        },
+        previews: [],
+      },
+      ['thumb'],
+    );
+    assert.equal(result[0].status, 'accepted');
+    if (result[0].status === 'accepted') {
+      assert.equal(result[0].taskId, 'mid-strict');
+    }
     assert.match(
       JSON.parse(String(sent[0].input.MessageBody)).gateOwner,
       /^[0-9a-f]{32}$/,
     );
   });
-  test('prewarm with a held gate lock is RESIZE_ENQUEUE_LOCK_CONTENDED and sends nothing (SQS has no lookup)', async () => {
+  test('profile ensure with a held gate lock is RESIZE_ENQUEUE_LOCK_CONTENDED and sends nothing (SQS has no lookup)', async () => {
     const { client, sent } = makeFakeSqsClient({ messageId: 'unused' });
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const resizer = new Resizer({
+      profiles: {
+        thumb: {
+          geometry: { mode: 'cover', width: 300, height: 300 },
+          formats: ['jpeg'],
+        },
+      },
       config: makeImageConfig(),
       storage: {
         download: async () => Buffer.alloc(0),
@@ -289,14 +316,25 @@ describe('SqsTaskQueue.add', () => {
       },
       tasks,
     });
-    const result = await resizer.prewarm({
-      media: { id: 'm1', original: { storageRef: { key: 'original.jpg' } } },
-      sizes: [{ width: 300, height: 300 }],
-      formats: ['jpeg'],
-    });
-    assert.equal(result.status, 'incomplete');
-    assert.equal(result.issues[0].code, 'RESIZE_ENQUEUE_LOCK_CONTENDED');
-    assert.equal(result.issues[0].retryable, true);
+    const { demand: result } = await resizer.readAndQueue(
+      {
+        id: 'm1',
+        original: {
+          storageRef: { key: 'original.jpg' },
+          sourceRevision: 'source-1',
+          format: 'jpeg',
+          width: 640,
+          height: 480,
+        },
+        previews: [],
+      },
+      ['thumb'],
+    );
+    assert.equal(result[0].status, 'unconfirmed');
+    if (result[0].status === 'unconfirmed') {
+      assert.equal(result[0].reason, 'RESIZE_ENQUEUE_LOCK_CONTENDED');
+      assert.equal(result[0].retryable, true);
+    }
     assert.equal(sent.length, 0);
   });
   test('add sends gateOwner in the body and claim returns it; the dead-letter body leaves it out', async () => {
@@ -911,7 +949,7 @@ describe('Consumer with SqsTaskQueue', () => {
     const polls = receiveParams.length;
     await sleep(5);
     assert.equal(receiveParams.length, polls);
-    assert.equal(receiveOptions[0].abortSignal, ctrl.signal);
+    assert.equal(receiveOptions[0].abortSignal?.aborted, true);
   });
   test('the core heartbeat renews visibility at half the lease while processing', async (t) => {
     const { client, changeVis, deletes } = makeFakeSqsClient({

@@ -26,7 +26,9 @@ import type { QueueDriverContext, QueueEntry } from '../contracts/drivers.ts';
 import {
   type ClaimedTask,
   type ClaimOptions,
+  type FailOptions,
   type NewTask,
+  type QueueOperationOptions,
   type TaskAddResult,
   TaskQueue,
 } from '../contracts/taskQueue.ts';
@@ -66,6 +68,7 @@ interface TaskBody {
   pipeline: string;
   previews: MissingPreview[];
   gateOwner?: string;
+  gateKey?: string;
 }
 
 const MAX_VISIBILITY_SECONDS = 43_200; // SQS limit: 12 hours
@@ -183,7 +186,10 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
     return this.#opts.getTiming?.(queue) ?? this.#opts.timing ?? {};
   }
 
-  async add(task: NewTask): Promise<TaskAddResult> {
+  async add(
+    task: NewTask,
+    opts?: QueueOperationOptions,
+  ): Promise<TaskAddResult> {
     const body: TaskBody = {
       resizer: task.resizer,
       queue: task.queue,
@@ -191,12 +197,14 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
       pipeline: task.pipeline,
       previews: task.previews,
       ...(task.gateOwner !== undefined ? { gateOwner: task.gateOwner } : {}),
+      ...(task.gateKey !== undefined ? { gateKey: task.gateKey } : {}),
     };
     const out = await this.#sqs().send(
       new SendMessageCommand({
         QueueUrl: this.#queueUrl(task.queue),
         MessageBody: JSON.stringify(body),
       }),
+      opts?.signal ? { abortSignal: opts.signal } : {},
     );
     return typeof out.MessageId === 'string'
       ? { status: 'added', taskId: out.MessageId }
@@ -226,7 +234,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
     if (!message?.ReceiptHandle) {
       return null;
     }
-    const task = await this.#read(queue, queueUrl, message);
+    const task = await this.#read(queue, queueUrl, message, signal);
     return typeof task === 'string' ? null : task;
   }
 
@@ -248,25 +256,38 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
   async taskOfDelivery(
     message: DeliveredMessage,
     queue: string,
+    opts?: QueueOperationOptions,
   ): Promise<DeliveredTask> {
-    return this.#read(queue, this.#queueUrl(queue), {
-      MessageId: message.id,
-      ReceiptHandle: message.receipt,
-      Body: message.body,
-      ...(message.receiveCount === undefined
-        ? {}
-        : { Attributes: { ApproximateReceiveCount: message.receiveCount } }),
-    });
+    return this.#read(
+      queue,
+      this.#queueUrl(queue),
+      {
+        MessageId: message.id,
+        ReceiptHandle: message.receipt,
+        Body: message.body,
+        ...(message.receiveCount === undefined
+          ? {}
+          : { Attributes: { ApproximateReceiveCount: message.receiveCount } }),
+      },
+      opts?.signal,
+    );
   }
 
-  async renew(task: ClaimedTask, leaseMs: number): Promise<boolean> {
-    return this.#setVisibility(task, Math.max(1, seconds(leaseMs)));
+  async renew(
+    task: ClaimedTask,
+    leaseMs: number,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return this.#setVisibility(task, Math.max(1, seconds(leaseMs)), opts);
   }
 
   // SQS fences less than Mongo: it accepts a delete with an outdated receipt handle and keeps the
   // message. After a lost lease this may report true and the task runs again; the worker skips
   // previews that already exist.
-  async complete(task: ClaimedTask): Promise<boolean> {
+  async complete(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
     const [queueUrl, receiptHandle] = parseToken(task.token);
     try {
       await this.#sqs().send(
@@ -274,6 +295,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
           QueueUrl: queueUrl,
           ReceiptHandle: receiptHandle,
         }),
+        opts?.signal ? { abortSignal: opts.signal } : {},
       );
       return true;
     } catch (err) {
@@ -288,11 +310,13 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
     task: ClaimedTask,
     next: { retryAt: Date } | 'dead',
     error: string,
+    opts?: FailOptions,
   ): Promise<boolean> {
     if (next !== 'dead') {
       return this.#setVisibility(
         task,
         seconds(next.retryAt.getTime() - Date.now()),
+        opts,
       );
     }
     const [queueUrl, receiptHandle] = parseToken(task.token);
@@ -313,6 +337,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
             error,
           }),
         }),
+        opts?.signal ? { abortSignal: opts.signal } : {},
       );
     } else {
       this.#logger.error(
@@ -325,6 +350,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
           QueueUrl: queueUrl,
           ReceiptHandle: receiptHandle,
         }),
+        opts?.signal ? { abortSignal: opts.signal } : {},
       );
       return true;
     } catch (err) {
@@ -338,13 +364,17 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
   // Visible again at once. SQS cannot lower a message's receive count, so unlike the database
   // queue this delivery still counts as an attempt: a task released on its last allowed delivery
   // is dead-lettered by the next claim without running.
-  async release(task: ClaimedTask): Promise<boolean> {
-    return this.#setVisibility(task, 0);
+  async release(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return this.#setVisibility(task, 0, opts);
   }
 
   async #setVisibility(
     task: ClaimedTask,
     visibilitySeconds: number,
+    opts?: QueueOperationOptions,
   ): Promise<boolean> {
     const [queueUrl, receiptHandle] = parseToken(task.token);
     try {
@@ -354,6 +384,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
           ReceiptHandle: receiptHandle,
           VisibilityTimeout: visibilitySeconds,
         }),
+        opts?.signal ? { abortSignal: opts.signal } : {},
       );
       return true;
     } catch (err) {
@@ -370,6 +401,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
     queue: string,
     queueUrl: string,
     message: Message,
+    signal?: AbortSignal,
   ): Promise<DeliveredTask> {
     const body = parseBody(message);
     if (!body) {
@@ -377,6 +409,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
         queueUrl,
         message,
         'malformed task body',
+        signal,
       );
       return moved ? 'discarded' : 'left';
     }
@@ -404,6 +437,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
       ...(typeof body.gateOwner === 'string'
         ? { gateOwner: body.gateOwner }
         : {}),
+      ...(typeof body.gateKey === 'string' ? { gateKey: body.gateKey } : {}),
     };
   }
 
@@ -413,6 +447,7 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
     queueUrl: string,
     message: Message,
     reason: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     this.#logger.error(`resize sqs: ${reason} in message ${message.MessageId}`);
     if (!this.#opts.deadLetterQueueUrl || !message.ReceiptHandle) {
@@ -423,12 +458,14 @@ export class SqsTaskQueue extends TaskQueue implements DeliveryQueue {
         QueueUrl: this.#opts.deadLetterQueueUrl,
         MessageBody: message.Body ?? '',
       }),
+      signal ? { abortSignal: signal } : {},
     );
     await this.#sqs().send(
       new DeleteMessageCommand({
         QueueUrl: queueUrl,
         ReceiptHandle: message.ReceiptHandle,
       }),
+      signal ? { abortSignal: signal } : {},
     );
     return true;
   }

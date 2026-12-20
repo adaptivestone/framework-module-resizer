@@ -17,6 +17,7 @@ import { SharpDecoder } from './decoders/sharp.ts';
 import { SvgDecoder } from './decoders/svg.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import { S3Storage } from './drivers/s3.ts';
+import { SharpEngine } from './engines/sharp.ts';
 import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import {
   ResizeConfigError,
@@ -27,17 +28,27 @@ import {
   ResizeSetupError,
   ResizeStorageError,
 } from './errors.ts';
+import { writeExpectation } from './helpers/mediaRevision.ts';
 import { importDriver } from './helpers/peers.ts';
-import { getSizeKey, requireMediaId } from './images.ts';
+import { requireMediaId } from './images.ts';
+import { PipelineRegistry } from './pipelines.ts';
+import { Profiles } from './profiles.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
-import { Resizer, resetResizerForTests } from './resizer.ts';
+import {
+  processorOf,
+  Resizer,
+  type ResizerOptions,
+  resetResizerForTests,
+} from './resizer.ts';
 import { errorTableRows } from './testHelpers/errorTable.ts';
 import {
   asS3Client,
+  docMedia,
   fakeMedia,
   memoryStorage,
   silentLogger,
 } from './testHelpers/fakes.ts';
+import { previewProfiles, profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { DeepPartial, MediaLike, ResizeConfig } from './types.d.ts';
 import { Uploader } from './uploader.ts';
@@ -118,7 +129,10 @@ const uploadThrough = (
     visibility: 'private',
   });
 let names = 0;
-const generate = async (input = {}, parts = {}) => {
+const renderInline = async (
+  input: { media?: MediaLike; pipeline?: string } = {},
+  parts: Partial<ResizerOptions> = {},
+) => {
   const { storage } = memoryStorage();
   const storageRef = await storage.upload({
     key: 'k',
@@ -126,26 +140,48 @@ const generate = async (input = {}, parts = {}) => {
     contentType: 'image/png',
     visibility: 'private',
   });
-  return new Resizer({
+  const media = input.media ?? {
+    id: 'm',
+    original: {
+      storageRef,
+      sourceRevision: 'r1',
+      format: 'png',
+      width: 64,
+      height: 64,
+    },
+    previews: [],
+  };
+  const config = makeImageConfig({ formats: ['webp'] });
+  const resizer = new Resizer({
     name: `r${++names}`,
+    register: false,
+    profiles: previewProfiles,
     logger: silentLogger,
     storage,
-    media: fakeMedia(),
+    media: docMedia(new Map([['m', media]])),
+    config,
     ...parts,
-  }).generate({
-    media: {
-      id: 'm',
-      original: { storageRef, format: 'png', width: 64, height: 64 },
-    },
-    sizes: [{ width: 2 }],
-    ...input,
   });
+  await resizer.ready();
+  const variants = new Profiles(
+    previewProfiles,
+    resizer.config,
+    new PipelineRegistry(),
+    parts.engine ?? new SharpEngine(),
+  ).select(['preview'])[0].variants;
+  return processorOf(resizer).generate(
+    media,
+    input.pipeline ?? 'default',
+    variants,
+  );
 };
 // deleteMedia() of media m, whose document the load finds or not, on a storage with or without
 // delete().
 const deleteMedia = (stored: MediaLike | null, withDelete = true) =>
   new Resizer({
     name: `r${++names}`,
+    register: false,
+    profiles: previewProfiles,
     logger: silentLogger,
     storage: memoryStorage({ withDelete }).storage,
     media: fakeMedia({ load: async () => stored }),
@@ -237,9 +273,25 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
       ),
   ],
   // A task or generate(), false: no later delivery of the same input can succeed.
-  ['RESIZE_NO_ORIGINAL', false, () => generate({ media: { id: 'm' } })],
+  ['RESIZE_NO_ORIGINAL', false, () => renderInline({ media: { id: 'm' } })],
   ['RESIZE_MEDIA_NO_ID', false, () => requireMediaId({} as MediaLike)],
-  ['RESIZE_SIZE_INVALID', false, () => getSizeKey({})],
+  [
+    'RESIZE_SIZE_INVALID',
+    false,
+    async () =>
+      (await profileWorld()).images.ensure('m', ['missing'], {
+        mode: 'inline',
+      }),
+  ],
+  [
+    'RESIZE_MEDIA_REVISION_MISSING',
+    false,
+    () =>
+      writeExpectation(
+        { original: { storageRef: { key: 'k' } } },
+        { resizer: 'r', pipeline: 'p' },
+      ),
+  ],
   [
     'RESIZE_SOURCE_DAMAGED',
     false,
@@ -298,8 +350,7 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
         decoder({ inspect: async () => ({ format: 'pdf' }) }),
       ]).identify(png, limits),
   ],
-  ['RESIZE_PIPELINE_UNKNOWN', true, () => generate({ pipeline: 'nope' })],
-  ['RESIZE_FORMAT_NOT_CONFIGURED', true, () => generate({ formats: ['jpg'] })],
+  ['RESIZE_PIPELINE_UNKNOWN', true, () => renderInline({ pipeline: 'nope' })],
   [
     'RESIZE_PEER_MISSING',
     true,
@@ -315,7 +366,7 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     'RESIZE_SOURCE_DECODE_FAILED',
     true,
     () =>
-      generate(
+      renderInline(
         {},
         {
           decoders: [
@@ -588,19 +639,18 @@ const elsewhere: [code: string, retryable: boolean, file: string][] = [
   ['RESIZE_SVG_RENDER_TIMEOUT', false, 'helpers/svgRaster.test.ts'],
   ['RESIZE_TASK_MAX_ATTEMPTS', false, 'consumer.test.ts'],
   ['RESIZE_TASK_TIMEOUT', true, 'consumer.test.ts'],
-  ['RESIZE_WORKER_INCOMPLETE', true, 'worker.test.ts'], // false only when every missing variant failed with false
+  ['RESIZE_QUEUE_TIMEOUT', true, 'profiles.test.ts'],
+  ['RESIZE_WORKER_INCOMPLETE', true, 'steps.test.ts'], // false only when every missing variant failed with false
   ['RESIZE_SVG_RENDER_UNAVAILABLE', true, 'helpers/svgRaster.test.ts'],
   ['RESIZE_PIPELINE_STEP_INVALID', true, 'processor.test.ts'],
   ['RESIZE_STORAGE_DOWNLOAD_INVALID', true, 'processor.test.ts'],
-  ['RESIZE_SVG_PUBLIC_PREVIEW', true, 'processor.test.ts'], // a custom engine's output: a deploy can fix it
+  ['RESIZE_SVG_PUBLIC_PREVIEW', true, 'render.test.ts'], // a custom engine's output: a deploy can fix it
   ['RESIZE_ENGINE_INVALID', true, 'render.test.ts'],
   ['RESIZE_PREVIEW_STORAGE_REF_INVALID', true, 'processor.test.ts'],
-  ['RESIZE_MEDIA_APPEND_RESULT_INVALID', true, 'previewRecorder.test.ts'],
-  ['RESIZE_MEDIA_REPLACE_MISSING', true, 'previewRecorder.test.ts'],
-  ['RESIZE_MEDIA_REPLACE_RESULT_INVALID', true, 'previewRecorder.test.ts'],
+  ['RESIZE_MEDIA_COMMIT_RESULT_INVALID', false, 'processor.test.ts'],
   // The one exception to "a deploy included" (design C1): a deploy that fixes the store would help,
   // but every retry until then costs a render, an upload and an orphaned file.
-  ['RESIZE_MEDIA_ROW_NOT_KEPT', false, 'regenerate.test.ts'],
+  ['RESIZE_MEDIA_ROW_NOT_KEPT', false, 'processor.test.ts'],
 ];
 test('each code asserted elsewhere is in the test file named', () => {
   for (const [code, , file] of elsewhere) {
@@ -637,10 +687,8 @@ const NOT_READ = [
   'RESIZE_DUPLICATE_RESIZER',
   'RESIZE_ENGINE_FORMAT_UNSUPPORTED',
   'RESIZE_ENQUEUE_CONFIRM_FAILED',
-  'RESIZE_ENQUEUE_INTERNAL_ERROR',
   'RESIZE_ENQUEUE_LOCK_CONTENDED',
   'RESIZE_ENQUEUE_LOCK_FAILED',
-  'RESIZE_ENQUEUE_NO_ORIGINAL',
   'RESIZE_ENQUEUE_NO_QUEUE',
   'RESIZE_ENQUEUE_QUEUE_FAILED',
   'RESIZE_ENQUEUE_UNCONFIRMED',
@@ -649,6 +697,7 @@ const NOT_READ = [
   'RESIZE_LOCKS_REQUIRED',
   'RESIZE_MEDIA_REQUIRED',
   'RESIZE_METRICS_INVALID',
+  'RESIZE_MEDIA_COMMIT_MISSING',
   'RESIZE_MONGO_INDEX_MISSING',
   'RESIZE_MONGO_LOCK_MODEL_OUTDATED',
   'RESIZE_MONGO_MEDIA_MODEL_OUTDATED',

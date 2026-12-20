@@ -23,6 +23,7 @@ import {
   reduceToBox,
   renderSize,
   runBeforeSteps,
+  runRenderPlans,
   SizedRasters,
   straightAlpha,
 } from './render.ts';
@@ -31,6 +32,47 @@ import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 const config = makeImageConfig();
 const { limits } = config;
 const engine = new SharpEngine();
+
+test('renderSize clips each animation and its delays to its independent frame limit', async () => {
+  const out = await renderSize(
+    threeFrames(),
+    { ...sizePlan(10, 10, 'fill', true), frames: 2 },
+    engine,
+    { limits },
+  );
+  assert.equal(out.info.frames, 2);
+  assert.deepEqual(out.info.delay, [100, 200]);
+  assert.equal(out.data.length, 10 * 10 * 3 * 2);
+  const still = await renderSize(
+    threeFrames(),
+    { ...sizePlan(10, 10, 'fill', true), frames: 1 },
+    engine,
+    { limits },
+  );
+  assert.equal(still.info.frames ?? 1, 1);
+  assert.equal(still.info.delay, undefined);
+});
+
+test('render scheduling bounds summed pixel costs and runs oversized outputs alone', async () => {
+  const plans = [10, 10, 30, 10].map((n) =>
+    variantPlan(sizePlan(n, n), 'webp'),
+  );
+  let pixels = 0;
+  let peak = 0;
+  await runRenderPlans(
+    plans,
+    { concurrency: 4, pixelBudget: 200, steps: false },
+    async (plan) => {
+      const cost = plan.size.width * plan.size.height;
+      pixels += cost;
+      peak = Math.max(peak, pixels);
+      assert.ok(pixels <= 200 || (cost > 200 && pixels === cost));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      pixels -= cost;
+    },
+  );
+  assert.equal(peak, 900);
+});
 
 /** A raster of one solid colour per frame (one value per channel), frames stacked. */
 function solid(width: number, height: number, ...colours: number[][]): Raster {
@@ -107,16 +149,24 @@ function sizePlan(
 }
 
 function variantPlan(size: SizePlan, format: string): VariantPlan {
+  const profile = `p${size.width}x${size.height}`;
   return {
-    variant: { sizeKey: `${size.width}x${size.height}`, format },
-    identity: `default:default:${size.width}x${size.height}:${format}:`,
+    variant: {
+      profile,
+      sizeKey: `@${profile}`,
+      format,
+      geometry: { mode: 'cover', width: size.width, height: size.height },
+      recipe: 'recipe',
+      profileStamp: 'stamp',
+    },
+    identity: `default:default:@${profile}:${format}`,
     size,
   };
 }
 
-function encodeOptions(variantSteps: VariantStep[] = []): EncodeOptions {
+function encodeOptions(steps: VariantStep[] = []): EncodeOptions {
   return {
-    variantSteps,
+    steps,
     ctx: {},
     encode: config.encode,
     limits,
@@ -290,7 +340,7 @@ test('encodeVariant flattens alpha onto the background for the listed formats', 
   assertNear(await encodedPixel(encoded.data, 5, 5), [255, 255, 255], 5);
 });
 
-test('encodeVariant runs variantSteps on the sized pixels, in order', async () => {
+test('encodeVariant runs steps on the sized pixels, in order', async () => {
   const seen: [string, number | undefined][] = [];
   const record =
     (name: string): VariantStep =>

@@ -17,33 +17,22 @@ what a new integration needs. The rest is one link away, in this folder:
 - For people: the guide, https://framework.adaptivestone.com/docs/resize. The guide and GitHub show
   the newest release; this file matches the version you have installed.
 
-**What it is:** image resizing for `@adaptivestone/framework`. Uploads store only the
-original. Three modes share one core and one stored shape: eager (`generate()` inline,
-no queue/worker — start here), lazy (on read, worker fills `previews[]`), pre-warm
-(`prewarm()` queues the catalog at upload). The read path decides per size + format +
-filters whether a preview is ready or missing. The main entry imports no framework code and no
-mongoose. Shipped drivers live under `drivers/*` and need no framework; the framework
-integration is the `@adaptivestone/framework-module-resize/framework.js` adapter, which only wraps
-those drivers with framework models and config.
+**What it does.** Store the original once. Declare preview profiles in code and share the catalog
+between the API and worker. `read` is a synchronous snapshot. `ensure` loads by id and renders
+inline or queues work. `readAndQueue` combines the snapshot with bounded dispatch. The main
+entry imports neither framework code nor Mongoose. The framework adapter is
+`@adaptivestone/framework-module-resize/framework.js`.
 
-**Queues.** Named (`'default'` unless set). A framework host defines each name once, in `queues` of
-`src/config/resize.ts`. Queued work has one gate per Resizer, media, pipeline and queue: at most one
-of their tasks is active (queued, running, waiting for a retry, or cooling down for
-`coordination.cooldownMs` after a dead-letter), whatever variants it covers. While it is, a read that
-finds variants missing queues nothing; the next read after the task ends queues them. A request on
-another queue is a separate task (a `prewarm({ queue: 'bulk' })` never blocks reads on `'default'`).
+**Queues.** Define named queues in `src/config/resize.ts`. MongoDB merges added variants into
+the active task and reschedules work added during a claim. Broker queues deduplicate each exact
+payload. Distinct requests can overlap. Queue timeouts leave delivery unconfirmed.
 See [Coordination](./README.md#coordination).
 
-**Previews.** Stored previews are separate per Resizer and per pipeline, so different renderings of
-the same media keep separate previews (rename a pipeline, e.g. `watermark-v2`, to regenerate its
-images). The original is never served: `resolve()` returns stored previews only. To hand the private
-original to its owner, call `storage.signedUrl(original.storageRef, ttlSeconds)` yourself
-(`S3Storage` has it; `LocalFsStorage` has none, see **`LocalFsStorage`** under
-[Drivers](./README.md#drivers)). A size key
-does not promise a size: a raster that fits inside a `WxH` box keeps its own size, a width-only or
-height-only size larger than the source enlarges it, and so does a box the source exceeds on one side
-only; a pipeline with `variantSteps` always gets the full box. Read `width` and `height` from
-`formatPictureUrls`.
+**Previews.** Only stored previews are served. For cards use `geometry: { mode: 'cover',
+width: 360, height: 270 }` and a matching frame. Use `inside` for the whole photo in a gallery.
+Both preserve proportions. Enlargement is opt-in. Read actual dimensions from the returned entries.
+Use `storage.signedUrl(original.storageRef, ttlSeconds)` for an authorized owner when using S3.
+Keep all SVG originals private.
 
 ## Integrate (in order)
 
@@ -81,7 +70,10 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    ```ts
    import { FrameworkResizer } from '@adaptivestone/framework-module-resize/framework.js';
 
-   export const resizer = new FrameworkResizer({ pipelines: { default: {} } });
+   export const resizer = new FrameworkResizer({
+     profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp'] } },
+     pipelines: { default: {} },
+   });
    ```
 
    Nothing is read from the framework until first use, so this file can be imported statically
@@ -93,10 +85,8 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    `RoutingTaskQueue`: ask `carrierOf(resizer.tasks, name)` for a name's backend, and do not test
    `instanceof MongoTaskQueue`. A custom driver extends the exported abstract class (`ResizeStorage`,
    `MediaStore`, `LockStore`, `TaskQueue`) or is any object of the same shape, with no `app`
-   parameter; a custom decoder extends `SourceDecoder`. Each contract is in the README. A subclass
-   of a shipped driver passes every argument of a method it overrides on to `super`: a
-   `replacePreviews` override that drops `opts` turns off the late-write check, and TypeScript
-   accepts it.
+   parameter; a custom decoder extends `SourceDecoder`. Each contract is in the README. For profiles,
+   custom media drivers implement [revisioned commits](./docs/0.6-storage.md).
 
    Without the framework: one config object and one call, `createResizer(config, { drivers })`
    from the main entry (or wire the parts by hand, see
@@ -105,24 +95,22 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    ```ts
    import mongoose from 'mongoose';
    import { createResizer } from '@adaptivestone/framework-module-resize';
+   // First connect and run the index migration. Pass resizers: [resizer] to runWorker.
    // File is your media model; its schema spreads resizeMediaSchemaFragment (…/drivers/mongo.js).
 
-   export const resizer = createResizer({
+   export const resizer = await createResizer({
      formats: ['webp', 'avif'], // image settings, merged over the package defaults
      storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
      database: { driver: 'mongo', connection: mongoose.connection, mediaModel: File },
      queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl }
-   });
+   }, { profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp'] } } });
    ```
 
-4. Import `src/resizer.ts` wherever you need the Resizer. Call `await getResizer().verify()` after
+4. Import `src/resizer.ts` wherever you need the Resizer. In Framework call `await getResizer().verify()` after
    `Server.init()` (or `startServer()`), so a bad config fails at boot. It sends no request to
-   storage: a misspelt bucket or wrong credentials show at the first upload. Without it, a config
-   error appears at the first call: `resolve()`, which never throws, logs it once as an `error`, and
-   every read then serves nothing, previews stored earlier included. A task queue passed in code that
-   cannot be used does not fail calls: it is logged once, reads serve stored previews and queue
-   nothing, uploads and `generate()` work, and only `verify()`, `prewarm()` and worker start report
-   it.
+   storage. Check bucket names and credentials separately. Synchronous `read` requires a ready
+   instance. A failed initialization rejects the async call. Once ready, check per-format outcomes
+   and keep the current view available when queue confirmation fails.
 
 5. The scaffolded `src/config/resize.ts` spreads `defaultFrameworkResizeConfig` (the image settings)
    from `@adaptivestone/framework-module-resize/framework.js` and `satisfies FrameworkResizeConfig`.
@@ -138,7 +126,7 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
    and the PROCESS-WIDE sections, read only from `src/config/resize.ts`:
    - `queues`: every queue, by name: `{ driver: 'database', …timing }` or
      `{ driver: 'sqs', queueUrl, deadLetterQueueUrl?, waitTimeSeconds?, region?, endpoint?, …timing }`,
-     where timing is any of `leaseMs`, `retryBackoffMs`, `maxAttempts`, `idlePollMs`, `taskTimeoutMs`;
+     where timing is any of `leaseMs`, `retryBackoffMs`, `maxAttempts`, `idlePollMs`, `taskTimeoutMs`, `enqueueTimeoutMs`, `operationTimeoutMs`;
    - `coordination`: `{ gateTtlMs, cooldownMs }` (each `600000` by default);
    - `worker`: the worker process's `enabled` switch, Sharp tuning and `stopGraceMs`, the bound on a
      stop ([Stopping a worker](./README.md#stopping-a-worker)); `worker: { enabled: true }` is enough.
@@ -185,8 +173,8 @@ only; a pipeline with `variantSteps` always gets the full box. Read `width` and 
 
 7. Prepare queue infrastructure outside the resizer runtime. The `ResizeTask` model declares its
    indexes (the framework's `Lock` model too, used only beside a task queue without `gatesByTask`,
-   such as SQS). The host's normal lifecycle or a migration must create them before `resolve`,
-   `prewarm` or the worker can run: the module does not create, synchronize or repair indexes.
+   such as SQS). Create them in the host migration before requesting queued work or starting a
+   worker. The module never repairs indexes.
    `verify()` and worker start reject with `RESIZE_MONGO_INDEX_MISSING` until the gate index exists.
    The worker runs on the framework CLI, which turns `autoIndex` off, so it builds none and waits for
    none: create them through a migration that runs before the API and the workers, or, on a new
@@ -227,8 +215,8 @@ const original = await getResizer().uploadOriginal({
 });
 ```
 
-Input bytes are stored unchanged. Persist every original privately, then call `prewarm()` or
-`generate()` the same way for raster and SVG: SVG is an input format only, rendered in a child
+Input bytes are stored unchanged. Persist every original privately, then call `ensure`
+the same way for raster and SVG. SVG is an input format only, rendered in a child
 process, and a public SVG upload is rejected. Persist `original.storageRef` and
 `previews[].storageRef` through the host media schema. Previews inherit a `namespace`, so it appears
 in their public URLs: put nothing in it you would not publish, such as a user id.
@@ -251,78 +239,28 @@ ref regenerates that media's previews. Its limits and refusals are in
 [`adoptOriginal()`](./README.md#adoptoriginal); the guide's how-to is
 https://framework.adaptivestone.com/docs/resize#adopting
 
-Read path (DTO builders / controllers). `resolve` NEVER throws and never runs sharp — missing
-variants are enqueued and the decision is returned immediately. A stale stored preview is still
-served, with `stale: true` on its `ReadyEntry`, unless its pipeline sets `serveStale: false`, which
-lists the cell in `decision.missing` instead, and its replacement is requested with the missing
-variants; after the `beforeEnqueue` hook the replacements are in `decision.stale`, the rest in
-`decision.missing`. Being listed there does not confirm a task was queued (the gate, a cooldown or a
-queue error can leave it unqueued). See [Freshness](./README.md#freshness):
+**Use profiles.** Import the verified instance to preserve TypeScript name checks.
 
 ```ts
-import { formatPictureUrls, getResizer } from '@adaptivestone/framework-module-resize';
+import { formatPictureUrls } from '@adaptivestone/framework-module-resize';
 
-const { decision, output } = await getResizer().resolve({
-  media: fileDoc,
-  pipeline: 'default',
-  sizes: [{ width: 620 }, { fit: true }, { width: 300, height: 300 }],
-});
-// `output` is your formatPublicUrls hook (undefined if no hook / hook throws).
-// formatPictureUrls skips filtered variants — map `decision` for those.
-const picture = output ?? formatPictureUrls(decision, { id: String(fileDoc.id) });
+const id = String(fileDoc.id);
+const picture = formatPictureUrls(resizer.read(fileDoc, ['thumb']), { id });
+const { view, demand } = await resizer.readAndQueue(fileDoc, ['thumb']);
+const queued = await resizer.ensure(id, ['thumb'], { mode: 'queue' });
+const inline = await resizer.ensure(id, ['thumb'], { mode: 'inline' });
 ```
 
-Upload handler, pre-warm mode (non-blocking; the worker fills the cache before the first read).
-`prewarm` reports every requested variant and never throws. A variant is accepted only when a task
-holds it; one the active task does not cover stays `unconfirmed` with a retryable issue, so call
-`prewarm()` again after that task ends. Delivery is at-least-once. Each code is in
-[`prewarm()` issues](./README.md#prewarm-issues):
+These are alternative workflows. Synchronous reads return ready, stale, missing or unavailable
+per format. Stale delivery is opt-in for a quality-only change. Commands load by ID and report
+each variant. Check failures and unconfirmed deliveries. Reload after a write. Persist the whole
+original, including its new `sourceRevision`, on every replacement. Use the same profiles and
+versioned steps in each process. See [Profiles](./README.md#profiles-in-06).
 
-```ts
-const result = await getResizer().prewarm({ media: fileDoc, sizes: catalog });
-// result.status: ready | accepted | not-required | incomplete
-// result.unconfirmed: variants without a confirmed task; result.issues: why, and issue.retryable
-```
-
-Upload handler, eager mode (blocking; a Resizer with a task queue is also supported):
-
-```ts
-const { created, failed } = await getResizer().generate({
-  media: fileDoc,
-  sizes: catalog,
-});
-```
-
-No original throws `ResizeNoOriginalError`; every requested variant failing throws
-`ResizeGenerateError`. A source the engine refuses rejects before any variant runs, as
-`ResizeMediaError` `RESIZE_SOURCE_DAMAGED`, so a handler catching only `ResizeGenerateError` returns
-500 on a user's upload: catch `ResizeError`, or refuse the file at upload with
-`upload.verify: 'decode'`. `created` is only this call; `failed > 0` means a partial success. Reload
-the media before saving it after `generate()` or `invalidate()`: the module wrote the rows itself.
-
-Errors: EVERY throw from this module extends `ResizeError`, so one check separates a module
-rejection from a sharp/S3/mongo failure. Subclasses say what to do — `ResizeSetupError` (wiring
-is wrong), `ResizeConfigError` (crash at boot), `ResizeMediaError` (skip this record in the
-request path; `ResizeNoOriginalError` and `ResizeOriginalError` extend it), `ResizeGenerateError`
-(eager produced nothing or queued coverage is incomplete),
-`ResizeStorageError` (storage failed; a retry may help, unless `retryable` is `false`: the driver
-refused an upload), `ResizeSecurityError` (refusal; never retry).
-Every instance carries a stable `err.code` and `err.retryable`, and `false` means no later delivery
-of the same input can succeed: a worker dead-letters the task at once. A retryable error gave no
-verdict on the file, and its message can be raw engine text, so answer it in your own words. Use
-`ResizeError.isResizeError(err)` when the error may cross a package boundary.
-
-```ts
-import { ResizeError, ResizeNoOriginalError } from '@adaptivestone/framework-module-resize';
-
-try {
-  await getResizer().generate({ media: fileDoc, sizes: catalog });
-} catch (err) {
-  if (err instanceof ResizeNoOriginalError) return badRequest('upload the image first');
-  if (ResizeError.isResizeError(err)) return err.retryable ? tryAgainLater() : badRequest(err.message);
-  throw err; // not ours
-}
-```
+**Errors.** Setup and invalid profile selection can throw a `ResizeError`. Check `error.code` and
+`error.retryable`. Inline failures and queue failures can also appear as individual results.
+`accepted` confirms a task, `alreadyReady` confirms a stored preview, and `superseded` tells you
+to discard that attempt and reload. Use `ResizeError.isResizeError(error)` across package copies.
 
 Listing queries:
 
@@ -331,16 +269,11 @@ import { resizeMediaPaths } from '@adaptivestone/framework-module-resize/framewo
 File.find().select(['mediaType', ...resizeMediaPaths]);
 ```
 
-Remove a media's stored previews. `invalidate` deletes no file and never queues: delete the
-returned refs with `await getResizer().storage.delete?.(ref)` (a storage without `delete` keeps
-them; never the non-optional call, which fails to compile in a strict host). New bytes under the
-same `original.storageRef` and at the same size are not detected as stale, so call it after such a
-replacement:
-
-```ts
-const refs = await getResizer().invalidate({ media: fileDoc, pipeline: 'default' }); // omit pipeline: every pipeline
-for (const ref of refs) await getResizer().storage.delete?.(ref); // the next read or prewarm() queues new ones
-```
+To retire previews call `await resizer.invalidate({ mediaId: id, pipeline: 'default' })`.
+Omit pipeline for every pipeline. This fences work even when the list was empty. With revisioned
+storage and cleanup enabled, retired files are eligible after 24 hours by default. Schedule
+`await resizer.drainCleanup({ mediaId: id })` for due records. For urgent removal call
+`await resizer.revoke({ mediaId: id })` and purge the CDN.
 
 Delete a media's files after its document, with the document `findOneAndDelete()` returns: it holds
 every row stored up to the delete. A host that cannot (another store, a custom `MediaStore`) passes
@@ -354,23 +287,19 @@ if (deleted) {
 ```
 
 Hooks are typed — register at construction (`hooks:`) or later via `getResizer().hook(name, fn)`.
-Waterfalls (read path, real `ctx`): `resolveSizes`, `beforeEnqueue`, `formatPublicUrls`.
-Observers (worker side, and for the first two `generate()` too): `onPreviewGenerated`,
+The two preview observers also run for inline generation. Available hooks are `onPreviewGenerated`,
 `onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. Do not wait in an
-observer. With `cleanup` on (the default) the module deletes a replaced row's file itself, once a
-fresh read shows no row names it, before `onPreviewReplaced` fires (a task detached at the stop
-deadline keeps it: see [Stopping a worker](./README.md#stopping-a-worker)); delete from that observer
-only with `cleanup: false` or a storage without `delete`, and keep a sweep either way, as
-[Deleting files](./README.md#deleting-files) says.
+observer. The revisioned store schedules cleanup before `onPreviewReplaced`. Keep a sweep
+for abandoned uploads. See [Deleting files](./README.md#deleting-files).
 
-Pipelines: `beforeSteps` run once on the decoded first frame, and `variantSteps` once per variant
+Pipelines: `beforeSteps` run once on the decoded first frame, and `steps` once per variant
 on that size's pixels, after the resize and before the encode; both take a `Raster` and return a
 `Raster`. A variantStep reads the preview's size from `raster.info` and owns its copy of the pixels.
-A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in `generate()`
+A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in inline `ensure()`
 and under push delivery. An optional pipeline `version` (string) is part of each preview row's
 `encodeSig`: bump it when a step's output changes, and the pipeline's stored previews are
-regenerated on their next read. Until then the old ones are served, as stale. For a change that must
-hide them (a blur, a redaction), set `serveStale: false` on the pipeline, or rename it: see
+regenerated by the next command or lazy read. A version change hides old profile output.
+For a blur or redaction, set `serveStale: false` on the pipeline too. See
 [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 
 ```ts
@@ -384,15 +313,13 @@ still logged. See [Metrics](./README.md#metrics).
 
 ## Rules (violations cause real incidents)
 
-- `sizes` is an ALLOWLIST. Never pass client-supplied dimensions through — resolve them against
-  a fixed per-entity catalog first (otherwise: arbitrary-resize resource abuse).
+- Select names from a fixed profile catalog. Never create profiles from client input.
 - Construct each Resizer ONCE, at one construction site, with `new FrameworkResizer`. Most
   hosts need one (`getResizer()`); for more, give each a `name` (`getResizer('listings')`). The same
-  name twice throws. A worker serves every Resizer constructed in its process before it starts.
-- `ctx` does NOT cross the queue: worker-side steps and observers see `ctx === {}`. Only eager
-  `generate()` passes the caller's `ctx` to steps. Persist per-media data on the media doc; a step
-  reads it from `meta.media`, read only.
-- Watermarks belong in `variantSteps`, never in `beforeSteps` (baked once onto the original, a
+  name twice throws in Framework. Pass isolated factory instances explicitly to `runWorker`.
+- Steps and observers see an empty `ctx`. Persist per-media data on the document and treat
+  `meta.media` as read-only.
+- Watermarks belong in `steps`, never in `beforeSteps` (baked once onto the original, a
   watermark scales away to unreadable on small variants). Fit the logo on both sides: Sharp refuses
   an overlay larger than the preview on either side, so one scaled by `r.info.width` alone fails on a
   banner. `withoutEnlargement` keeps a smaller logo at its own size:
@@ -417,18 +344,17 @@ still logged. See [Metrics](./README.md#metrics).
   `beforeStep` can get pixels larger than the source, so multiply coordinates stored in the source's
   units by `meta.scale`.
 - Register every pipeline in `src/resizer.ts`, so the API and the worker both have it
-  (`resizer.hasPipeline(name)` checks). A process that reads a pipeline it does not know serves its
-  stored previews as fresh, since it cannot judge them. When you add or rename a pipeline, deploy
+  (`resizer.hasPipeline(name)` checks). An unknown pipeline serves nothing. When you add or rename a pipeline, deploy
   the worker before the API requests it, and the indexes before both.
 - The API and the workers must run the same image settings and pipeline versions: two worker versions
   with different settings re-make each other's rows. Deploy every worker at once, or change the
   settings only after the old workers have stopped.
-- `formats` controls generated outputs, `upload.formats` accepted originals, and `encode.formats[id]`
+- Each profile's `formats` controls generated outputs, `upload.formats` accepted originals, and `encode.formats[id]`
   is passed to the engine. A requested format without an `encode.formats` key is never generated.
   `original.format` should be the decoder's id (`jpeg`, not `jpg` or a MIME type), as
   `uploadOriginal()` returns it.
-- Never resize/encode with sharp on the request path: a read (`resolve()`, a DTO builder, a list
-  route) never runs it. Eager `generate()` on an upload route is the documented exception.
+- Use `read` for DTOs and `readAndQueue` for lazy previews. Render inline only on upload or
+  in a background job.
 - The scaffolded model/command shims re-use the package: do not vendor or fork them. Extending the
   command is allowed, for a host check before `super.run()` (see
   [Operations](./README.md#checking-a-host-precondition-at-worker-start)). The command must keep its
@@ -436,9 +362,8 @@ still logged. See [Metrics](./README.md#metrics).
 - SVG originals stay private, and no original is ever served, so uploaded SVG markup never reaches a
   reader. The module does not sanitize SVG markup.
 - On its own, the module deletes only preview files: those of the rows its writes remove, and its
-  own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). For a live
-  media the host deletes what `invalidate()` returns, and it calls `deleteMedia()` only after the
-  document is gone. A host where two documents can name the same preview file (it copies
+  own uploads, once a fresh read shows no row names them (`cleanup: false` keeps them). Call `deleteMedia()` only after the document is gone. Include pending
+  `resizeCleanup` entries in the deletion snapshot. A host where two documents can name the same preview file (it copies
   `previews` between them, or old or imported data does) sets `cleanup: false` and never calls
   `deleteMedia()`, and so does a second database that names the same files (a staging copy of
   production on its bucket), unless it gets storage of its own. Never adopt a preview's own file as
@@ -457,7 +382,7 @@ message, not the code, so find its row by the message's words.
 
 | Symptom | Cause → fix |
 |---|---|
-| ``resize config: `mediaModelName` is required``, `RESIZE_CONFIG_MEDIA_MODEL_MISSING`, or `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` | set `mediaModelName` in the host `src/config/resize.ts` (or the `configName` file named in the message) to your media model's registered name: the scaffold guesses `'File'`. `…_MISSING` is thrown when the file is read, so every call fails, `uploadOriginal()` too. `…_UNKNOWN` comes from `verify()`, worker start and the first call in the API that uses the model, such as `generate()`; `uploadOriginal()` still succeeds |
+| ``resize config: `mediaModelName` is required``, `RESIZE_CONFIG_MEDIA_MODEL_MISSING`, or `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` | set `mediaModelName` in the host `src/config/resize.ts` (or the `configName` file named in the message) to your media model's registered name: the scaffold guesses `'File'`. `…_MISSING` is thrown when the file is read, so every call fails, `uploadOriginal()` too. `…_UNKNOWN` comes from `verify()`, worker start and the first call in the API that uses the model, such as inline `ensure()`; `uploadOriginal()` still succeeds |
 | `RESIZE_APP_NOT_INITIALIZED` | a `FrameworkResizer` read the framework app before the `Server` was constructed — construct the Server before the first call (importing `src/resizer.ts` earlier is fine); in tests, install a fake app with `setAppInstance` from `@adaptivestone/framework/helpers/appInstance.js` |
 | `RESIZE_CONFIG_QUEUE_UNKNOWN` on first use or from `verify()` | the Resizer's queue name is not an entry of `queues` in `src/config/resize.ts` — add `queues.<name>`, set `queue`/`queueName` to a defined name, or `queue: false` (`tasks: false` when the name came from the option) for eager only |
 | `RESIZE_CONFIG_STORAGE_MISSING` | add `storage: { driver: 'local', … }` (or `'s3'`) to the config named in the message, or pass `storage` to `new FrameworkResizer()` |
@@ -468,15 +393,15 @@ message, not the code, so find its row by the message's words.
 | `RESIZE_MONGO_NOT_CONNECTED` from `verify()` or at worker start | call `verify()` after the connection has opened (after `Server.init()` in a framework host) |
 | `RESIZE_PIPELINE_UNKNOWN` | the pipeline is not registered in that process — register it in `src/resizer.ts`; deploy the worker before the API requests a new or renamed pipeline |
 | `RESIZE_PIPELINE_STEP_INVALID` | a step resolved with something that is not a one-frame `Raster` — return `{ data, info }`, or `sharpToRaster(…)` from a Sharp chain |
-| `formats [...] have no encode.formats entry`, `RESIZE_FORMAT_NOT_CONFIGURED` | use an id the defaults hold, such as `jpeg`, or add `encode.formats.<id>`, or request only configured ids |
+| `formats [...] have no encode.formats entry`, `RESIZE_CONFIG_FORMATS_INVALID` | use an id the defaults hold, such as `jpeg`, or add `encode.formats.<id>`, or request only configured ids |
 | `ERR_MODULE_NOT_FOUND: @aws-sdk/...` at your driver import, or `RESIZE_PEER_MISSING` | optional peer not installed — install the packages named, see step 1 |
 | `a Resizer named '…' already exists`, `RESIZE_DUPLICATE_RESIZER` | each name is constructed once per process — import the single construction site; elsewhere `getResizer(name)`. A test runner that evaluates `src/resizer.ts` twice: [reuse the first](./README.md#tests-that-evaluate-srcresizerts-twice) |
 | `RESIZE_NO_RESIZER` at worker start | `src/commands/ResizeWorker.ts` does not import `../resizer.ts` — delete it and re-run `npx --no -- resize-scaffold` |
 | `RESIZE_SOURCE_DAMAGED` | the source is cut or unreadable: dead-lettered on its first delivery, since no retry can help — replace the original. Damage the module does not classify is the retryable `RESIZE_SOURCE_DECODE_FAILED` |
-| the warning `resize resolve: media … was loaded without its stored …` (once per Resizer) | the query's projection dropped `original` or `previews` — add `...resizeMediaPaths` to the query |
-| reads count `no-original` though `uploadOriginal()` succeeded | step 6 was skipped: the media schema has no `original`, so `save()` dropped it, and `verify()` passes — spread `resizeMediaSchemaFragment`, then store the original again |
+| `unavailable` with reason `projection` | Include `resizeMediaPaths` and persist `original.sourceRevision`. |
+| `unavailable` with reason `no-original` though `uploadOriginal()` succeeded | Save the complete original on your media document. Check `resizeMediaSchemaFragment` and the projection, then run `verify()`. |
 | `resize worker: task … is dead (…)` at `error` | the line holds the code, the reason and the cause — fix the cause first; the next read after `coordination.cooldownMs` queues the media again |
 | a variant stays missing for ~10 min after its task was dead-lettered | `coordination.cooldownMs` (default 600000): the dead task holds the gate until the cooldown ends — fix the cause in the logs first |
 | tasks stay `pending` on one queue | no worker consumes that queue — start `npm run cli ResizeWorker -- --queue=<name>` |
 | previews never appear | the worker process isn't running, or `worker.enabled` is `false` in that process (it logs a `warn`, and the command resolves `false`) |
-| `resolve` `output` is `undefined` | no `formatPublicUrls` hook (or it threw) — map `decision` or use `formatPictureUrls` |
+| `unavailable` with reason `url` | Check `storage.publicUrl` and the stored preview reference. |

@@ -10,9 +10,13 @@
 import { FrameworkResizer } from '@adaptivestone/framework-module-resize/framework.js';
 
 export const resizer = new FrameworkResizer({
-  pipelines: {
-    default: {}, // add named pipelines, e.g. listing: { beforeSteps: [...] }, premium: { variantSteps: [...] }
+  profiles: {
+    thumb: { geometry: { mode: 'inside', width: 320, height: 320, upscale: false }, formats: ['webp'] },
   },
-  // hooks: { formatPublicUrls: (decision, ctx) => formatPictureUrls(decision, { id: String(ctx.id) }) },
+  pipelines: {
+    default: {}, // add named pipelines, e.g. listing: { beforeSteps: [...] }, premium: { steps: [...] }
+  },
+  // Read with resizer.read(file, ['thumb']) after verify(). Generate with
+  // await resizer.ensure(String(file.id), ['thumb'], { mode: 'inline' }).
   // Code wins over config, e.g. `storage: new S3Storage({ …, client })` to reuse your own S3 client.
 });

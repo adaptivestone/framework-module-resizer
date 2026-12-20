@@ -26,12 +26,12 @@ export function resizeTaskFields(mediaModelName: string) {
     // The requested variants (MissingPreview shape); the worker computes the stored Preview rows.
     previews: [
       {
+        profile: { type: String, required: true },
         sizeKey: { type: String, required: true },
-        filters: { type: 'Mixed' },
-        requestedWidth: { type: Number },
-        requestedHeight: { type: Number },
         format: { type: String, required: true },
-        fit: { type: Boolean },
+        recipe: { type: String, required: true },
+        sourceRevision: { type: String, required: true },
+        generation: { type: String, required: true },
       },
     ],
     status: {
@@ -40,6 +40,7 @@ export function resizeTaskFields(mediaModelName: string) {
       default: 'pending',
     },
     attempts: { type: Number, default: 0 },
+    demandVersion: { type: Number, default: 0 },
     // When the task may next be claimed: now for a new or released task, the retry time after a
     // failure, the end of the lease while a worker holds it. Claims take the earliest due task.
     availableAt: { type: Date, default: Date.now },

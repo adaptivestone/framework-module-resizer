@@ -31,7 +31,16 @@ const taskOn = (queue: string, mediaId = 'm1') => ({
   queue,
   mediaId,
   pipeline: 'default',
-  previews: [{ sizeKey: '10x10', format: 'webp' }],
+  previews: [
+    {
+      profile: 'thumb',
+      sizeKey: '@thumb',
+      format: 'webp',
+      recipe: 'thumb-v1',
+      sourceRevision: 'source-1',
+      generation: '0:0',
+    },
+  ],
 });
 
 const setupError = (code: string) => (err: unknown) =>
@@ -155,6 +164,12 @@ test("a builder route's timing is the router's option before and after the build
   assert.equal(await router.routeOf('bulk'), plain);
   assert.equal(timingOf(router, 'bulk').maxAttempts, 2);
   const resizer = new Resizer({
+    profiles: {
+      thumb: {
+        geometry: { mode: 'cover', width: 10, height: 10 },
+        formats: ['webp'],
+      },
+    },
     config: makeImageConfig({ formats: ['webp'] }),
     logger: silent,
     queueName: 'bulk',
@@ -168,14 +183,23 @@ test("a builder route's timing is the router's option before and after the build
     media: fakeMedia({
       load: async (id) => ({
         id,
-        original: { storageRef: { key: 'o' } },
+        original: {
+          storageRef: { key: 'o' },
+          sourceRevision: 'source-1',
+          format: 'png',
+          width: 20,
+          height: 20,
+        },
         previews: [],
       }),
     }),
     locks: memoryLocks(),
     tasks: router,
   });
-  await plain.add(taskOn('bulk'));
+  assert.equal(
+    (await resizer.ensure('m1', ['thumb'], { mode: 'queue' }))[0].status,
+    'accepted',
+  );
   const [row] = plain.rows;
   await workUntil(
     { queue: 'bulk', logger: silent, resizers: [resizer] },
@@ -200,6 +224,12 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
     return getTiming(queue);
   };
   const resizer = new Resizer({
+    profiles: {
+      thumb: {
+        geometry: { mode: 'cover', width: 10, height: 10 },
+        formats: ['webp'],
+      },
+    },
     config: makeImageConfig({ formats: ['webp'] }),
     logger: silent,
     storage: {
@@ -210,11 +240,21 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
     media: fakeMedia(),
     tasks: new RoutingTaskQueue({ default: memory }),
   });
-  const result = await resizer.prewarm({
-    media: { id: 'm1', original: { storageRef: { key: 'o' } }, previews: [] },
-    sizes: [{ width: 10, height: 10 }],
-  });
-  assert.equal(result.status, 'accepted');
+  const { demand } = await resizer.readAndQueue(
+    {
+      id: 'm1',
+      original: {
+        storageRef: { key: 'o' },
+        sourceRevision: 'source-1',
+        format: 'png',
+        width: 20,
+        height: 20,
+      },
+      previews: [],
+    },
+    ['thumb'],
+  );
+  assert.equal(demand[0].status, 'accepted');
   const [row] = memory.rows;
   await workUntil(
     { logger: silent, resizers: [resizer] },

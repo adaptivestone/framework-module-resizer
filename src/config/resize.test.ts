@@ -629,9 +629,11 @@ describe('config split: core validation vs framework loading', () => {
   test('defaultQueueOptions has no lockTtlMs', () => {
     assert.equal('lockTtlMs' in defaultQueueOptions, false);
     assert.deepEqual(Object.keys(defaultQueueOptions).sort(), [
+      'enqueueTimeoutMs',
       'idlePollMs',
       'leaseMs',
       'maxAttempts',
+      'operationTimeoutMs',
       'retryBackoffMs',
       'taskTimeoutMs',
     ]);

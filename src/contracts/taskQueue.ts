@@ -11,10 +11,13 @@ import type {
   QueueTimingOptions,
 } from '../types.d.ts';
 
+export interface QueueOperationOptions {
+  signal?: AbortSignal;
+}
+
 /**
  * A task to store: variants of one media and pipeline, for one Resizer, on one queue. `gateOwner`
- * is set only for a queue without `gatesByTask`; such a queue stores it with the task and hands it
- * back from `claim()`.
+ * and `gateKey` are set for a queue without `gatesByTask`; preserve both in `claim()`.
  */
 export interface NewTask {
   resizer: string;
@@ -23,6 +26,7 @@ export interface NewTask {
   pipeline: string;
   previews: MissingPreview[];
   gateOwner?: string;
+  gateKey?: string;
 }
 
 /**
@@ -46,23 +50,27 @@ export interface LeasedTask {
 export interface ClaimedTask extends LeasedTask {
   token: string;
   gateOwner?: string;
+  gateKey?: string;
+  /** The durable demand revision captured by this claim. */
+  demandVersion?: number;
 }
 
 /**
  * What `add()` did with a task:
- * - `added`: the task is stored under `taskId`;
+ * - `added`: the complete requested payload is retained under `taskId`, either newly inserted or
+ *   unioned into an active task;
  * - `in-flight`: only from a queue with `gatesByTask`: an active task of this Resizer, media,
  *   pipeline and queue exists, so nothing was stored. Give its `taskId` whenever the queue knows
- *   it (prewarm confirms variants through it; an `in-flight` without an id is logged once);
+ *   it (dispatch confirms variants through it; an `in-flight` without an id is logged once);
  * - `unconfirmed`: the queue cannot say whether the task was stored (a write error, a response
  *   lost after the write). The core counts nothing as queued: the read path logs it (once, until
- *   an add is confirmed again) and queues nothing more, and prewarm reports the variants with
+ *   an add is confirmed again) and queues nothing more, and queued ensure reports the variants with
  *   RESIZE_ENQUEUE_UNCONFIRMED. On a queue with `gatesByTask` the gate is the queue's
  *   own: if the task was stored, its row is the active one and the next `add()` reports it
  *   `in-flight`. Beside a queue without `gatesByTask` the core keeps its gate lock for one lease
  *   (at most gateTtlMs), not released: a stored task is claimed and extends it within that time;
  *   otherwise it lapses and a later read queues the task. `retryable: false` means calling again
- *   cannot help until someone fixes what `causeCode` names; prewarm passes both on in its issue.
+ *   cannot help until someone fixes what `causeCode` names; dispatch retains both in its issue.
  */
 export type TaskAddResult =
   | { status: 'added'; taskId: string }
@@ -81,6 +89,7 @@ export interface ClaimOptions {
 
 /** Options for `fail()`. */
 export interface FailOptions {
+  signal?: AbortSignal;
   /**
    * With `'dead'`: how long a queue with `gatesByTask` must keep the dead task as the gate, from
    * now (the core always passes the cooldown of the task's Resizer; absent counts as 0, the gate
@@ -112,7 +121,9 @@ export abstract class TaskQueue {
    *   `cooldownMs`; the NEXT `add()` after that must take it over: store the new task as the
    *   active one (the dead one stops being the gate). A queue that keeps a dead task active
    *   blocks its media for good;
-   * - while a task is active, `add()` stores nothing and reports `in-flight` with its id;
+   * - while a task is active, `add()` retains additional canonical payloads and reports `added`;
+   *   identical demand reports `in-flight` with its id. A claimed payload is a snapshot: additional
+   *   demand must survive completion of that delivery and become claimable without another read;
    * - `findActive` returns the active task while it is pending or processing, and `[]` while a
    *   dead one cools down.
    *
@@ -129,13 +140,15 @@ export abstract class TaskQueue {
   declare readonly claimFilters?: true;
 
   /**
-   * Store a task: the result says whether it was added, another task is in flight, or the write
-   * is unconfirmed (see TaskAddResult). A queue with `gatesByTask` stores nothing while an active
-   * task of the same Resizer, media, pipeline and queue exists, whatever variants either asks for,
-   * and reports `in-flight` (with that task's id when it knows it); see `gatesByTask`. A queue
-   * without it stores every task it is given, with its `gateOwner`.
+   * Retain the complete canonical payload, by insertion or durable union. `in-flight` means it
+   * was already retained, or a dead task is cooling down; `unconfirmed` gives no storage verdict.
+   * A broker without `gatesByTask` stores every task with its `gateOwner` and `gateKey`.
+   * Cancellation is best effort: an abort or absent response does not prove a write did not land.
    */
-  abstract add(task: NewTask): Promise<TaskAddResult>;
+  abstract add(
+    task: NewTask,
+    opts?: QueueOperationOptions,
+  ): Promise<TaskAddResult>;
 
   /**
    * Atomically claim the oldest due task of `queue` for `leaseMs`: a waiting task whose retry time
@@ -160,14 +173,21 @@ export abstract class TaskQueue {
     opts?: ClaimOptions,
   ): Promise<ClaimedTask | null>;
 
-  /** Extend the lease (the heartbeat). `false` means the lease was lost to another worker. */
-  abstract renew(task: ClaimedTask, leaseMs: number): Promise<boolean>;
+  /** Extend the lease monotonically. `false` means ownership is lost; never shorten a newer lease. */
+  abstract renew(
+    task: ClaimedTask,
+    leaseMs: number,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean>;
 
   /**
-   * Mark the task done; on a queue with `gatesByTask` it stops being the gate, so the next `add()`
-   * stores a new task. `false` means the lease was lost (the result is dropped).
+   * Finish this claim. If additional durable demand arrived after its snapshot, make that demand
+   * claimable again instead of retiring the task. Otherwise release its gate. `false`: lease lost.
    */
-  abstract complete(task: ClaimedTask): Promise<boolean>;
+  abstract complete(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean>;
 
   /**
    * Retry later (`{ retryAt }`; on a queue with `gatesByTask` the task stays active) or give up
@@ -190,21 +210,24 @@ export abstract class TaskQueue {
    * delivery counts, and a task of a Resizer the worker does not serve fails with
    * RESIZE_NO_RESIZER (it retries, then dead-letters).
    */
-  release?(task: ClaimedTask): Promise<boolean>;
+  release?(task: ClaimedTask, opts?: QueueOperationOptions): Promise<boolean>;
 
   /**
    * Optional: the active tasks (pending or processing) of this Resizer, media, pipeline and
    * queue, each with the previews it covers; `[]` when there are none. A queue with `gatesByTask`
    * returns at most one, and `[]` while a dead task holds the gate. The Dispatcher reads it only
-   * after an `in-flight` add: prewarm then accepts the variants the active task holds. Omit when
+   * after an `in-flight` add: dispatch then accepts the variants the active task holds. Omit when
    * tasks can't be queried (e.g. SQS).
    */
-  findActive?(query: {
-    resizer: string;
-    mediaId: string;
-    pipeline: string;
-    queue: string;
-  }): Promise<EnqueueReceipt[]>;
+  findActive?(
+    query: {
+      resizer: string;
+      mediaId: string;
+      pipeline: string;
+      queue: string;
+    },
+    opts?: QueueOperationOptions,
+  ): Promise<EnqueueReceipt[]>;
 
   /**
    * Optional: whether the queue name `queue` can be used here. Omit it to serve every name;

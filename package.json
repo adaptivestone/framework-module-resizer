@@ -1,6 +1,6 @@
 {
   "name": "@adaptivestone/framework-module-resize",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Adaptive stone node js framework module: image resize (sharp)",
   "main": "./dist/index.js",
   "type": "module",
@@ -51,7 +51,10 @@
     "dist",
     "AGENTS.md",
     "UPGRADING.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs/0.6-render.md",
+    "docs/0.6-storage.md",
+    "docs/0.6-queue.md"
   ],
   "author": "Andrei Lahunou",
   "license": "MIT",
@@ -83,16 +86,16 @@
     }
   },
   "devDependencies": {
-    "@adaptivestone/framework": "^5.7.3",
-    "@aws-sdk/client-s3": "^3.1185.0",
-    "@aws-sdk/client-sqs": "^3.1185.0",
-    "@aws-sdk/s3-request-presigner": "^3.1185.0",
-    "@biomejs/biome": "^2.6.10",
+    "@adaptivestone/framework": "^5.7.5",
+    "@aws-sdk/client-s3": "^3.1194.0",
+    "@aws-sdk/client-sqs": "^3.1194.0",
+    "@aws-sdk/s3-request-presigner": "^3.1194.0",
+    "@biomejs/biome": "^2.6.11",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "express": "^5.3.0",
-    "mongodb-memory-server": "^11.4.0",
-    "mongoose": "^9.13.2",
-    "typescript": "^7.0.2"
+    "mongodb-memory-server": "^12.1.0",
+    "mongoose": "^9.13.6",
+    "typescript": "^7.1.2"
   }
 }

@@ -1,11 +1,9 @@
 // The signatures a stored preview row records: `origin` (the original it was made from) and
 // `encodeSig` (the encode settings and pipeline version it was made with). Rows keep them, so a
 // later check can tell whether a preview still matches its original and the current settings. The
-// recipes are fixed: changing what goes into one changes every signature already stored, and every
-// stored preview would then look stale. canonicalizeFilterValue (src/images.ts), which orders the
-// keys, is part of the recipe too. Pure: no I/O, no Sharp.
+// recipes are versioned: 0.6 deliberately makes older renderings stale with geometry/frame policy
+// markers. Ordering object keys recursively is part of the recipe too.
 import { createHash } from 'node:crypto';
-import { canonicalizeFilterValue } from './images.ts';
 import type { ResizeConfig, StorageRef } from './types.d.ts';
 
 /**
@@ -26,7 +24,7 @@ export function locatorJson(ref: StorageRef): StorageRef | undefined {
 const ANIMATED_FORMATS: readonly string[] = Object.freeze(['gif', 'webp']);
 
 /** The first 16 hex digits of the SHA-256 of `text`. */
-function shortHash(text: string): string {
+export function shortHash(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
 
@@ -35,9 +33,20 @@ function shortHash(text: string): string {
  * values always give one string whatever their key order. The value goes through JSON first, so
  * it is signed by its JSON form.
  */
-export function canonicalJson(value: object): string {
+export function canonicalJson(value: unknown): string {
   return JSON.stringify(
-    canonicalizeFilterValue(JSON.parse(JSON.stringify(value))),
+    JSON.parse(JSON.stringify(value)),
+    (_, item: unknown) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return item;
+      }
+      const record = item as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.keys(record)
+          .sort()
+          .map((key) => [key, record[key]]),
+      );
+    },
   );
 }
 
@@ -45,15 +54,21 @@ export function canonicalJson(value: object): string {
 export function previewOrigin(
   storageRef: StorageRef,
   dims: { width: number; height: number },
+  sourceRevision?: string,
 ): string {
   return shortHash(
-    canonicalJson({ storageRef, width: dims.width, height: dims.height }),
+    canonicalJson({
+      storageRef,
+      width: dims.width,
+      height: dims.height,
+      sourceRevision,
+    }),
   );
 }
 
 /**
  * The settings a preview of `row.format` was encoded with. Each input is signed only for the rows
- * it changes: the flatten background for flattened formats, `maxSize` for fit rows, the sharpen
+ * it changes: the flatten background for flattened formats, the sharpen
  * flag of the row's own fit mode (`sharpen.fit` for fit rows, `sharpen.cover` for the others),
  * and, for animated formats, `animated` with `limits.animationFrames` and the pixel budget
  * `min(limits.sourcePixels, limits.inputPixels)`, which also caps the frames rendered. An input
@@ -62,6 +77,7 @@ export function previewOrigin(
 export function encodeSignature(
   config: ResizeConfig,
   row: { format: string; fit: boolean; version?: string },
+  codec = config.encode.formats[row.format] ?? {},
 ): string {
   const { format, fit, version } = row;
   // The flag that decides whether this row is sharpened: `sharpen: false` sharpens no row.
@@ -69,16 +85,19 @@ export function encodeSignature(
   return shortHash(
     canonicalJson({
       format,
-      encode: config.encode.formats[format] ?? {},
+      geometryPolicy: 'step-independent-v1',
+      encode: codec,
       sharpen: sharpen !== false && (fit ? sharpen.fit : sharpen.cover),
       flatten: config.encode.flatten.formats.includes(format)
         ? config.encode.flatten.background
         : null,
-      maxSize: fit ? config.maxSize : null,
       resultDimension: config.limits.resultDimension,
       animated: ANIMATED_FORMATS.includes(format)
         ? {
             animated: config.animated,
+            // 0.6 budgets frames per output. An older row may be a still
+            // solely because a larger sibling shared the decode.
+            ...(config.animated ? { framePolicy: 'per-size' } : {}),
             animationFrames: config.limits.animationFrames,
             // The budget that also caps the frames rendered, at the larger of the source's and
             // the preview's size (framesToDecode in src/plan.ts).
@@ -91,4 +110,14 @@ export function encodeSignature(
       version: version ?? null,
     }),
   );
+}
+
+/** Compatibility for stale delivery permits a change in encoder quality alone. */
+export function qualityIndependentSignature(
+  config: ResizeConfig,
+  row: { format: string; fit: boolean; version?: string },
+): string {
+  const { quality: _quality, ...codec } =
+    config.encode.formats[row.format] ?? {};
+  return encodeSignature(config, row, codec);
 }

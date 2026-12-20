@@ -10,8 +10,7 @@ import {
 export default {
   ...defaultFrameworkResizeConfig,
   // The name of your media model. 'File' is a guess: change it if yours has another name. With a wrong
-  // name, verify() and generate() throw RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN, uploadOriginal() succeeds,
-  // and resolve() returns the variants as missing.
+  // name, verify() throws RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN.
   mediaModelName: 'File',
   // Files on the local disk. The framework serves no static files, so run something that serves
   // exactly `rootDir` at `publicBaseUrl` (guide: "Serve local files"). Never serve a folder above

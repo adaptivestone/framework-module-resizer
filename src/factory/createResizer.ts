@@ -1,8 +1,8 @@
 // createResizer: a whole Resizer from one config object and the drivers registered by name. The
 // config holds the image settings (merged over the package defaults) and the sections: `storage`,
 // `database`, `queue`, `queues` and `coordination`; each section names its driver, a built-in one
-// (src/factory/builtins.ts) or one the host registers in `drivers`. The Resizer is returned at
-// once; its parts are built on first use, and options given in code win over the config.
+// (src/factory/builtins.ts) or one the host registers in `drivers`. The public factory verifies the complete instance.
+// The Framework adapter defers driver construction until first use.
 // configuredOptions turns any config source into Resizer options; the framework adapter passes it
 // a source over its config files.
 import type {
@@ -24,6 +24,8 @@ import { Resizer, type ResizerOptions, sharedPart } from '../resizer.ts';
 import { isRouter } from '../routing.ts';
 import type {
   CoordinationOptions,
+  DeepPartial,
+  ProfileCatalog,
   ResizeConfig,
   ResizeLogger,
 } from '../types.d.ts';
@@ -51,6 +53,7 @@ export interface CreateResizerOptions<
     | 'tasks'
     | 'coordination'
     | 'queueName'
+    | 'register'
   > {
   // The host's drivers by kind and name; each must have a fromConfig function. A host driver
   // under a built-in name ('local', 's3', 'mongo', 'database', 'sqs') replaces that one.
@@ -111,6 +114,59 @@ export interface ConfiguredOptions
 
 const WHERE = 'the config passed to createResizer()';
 
+export type ProfileOptions<P extends ProfileCatalog = ProfileCatalog> = Omit<
+  ResizerOptions,
+  'config' | 'tasks' | 'profiles' | 'register'
+> & {
+  profiles: P;
+  queue?: TaskQueue;
+  config?: DeepPartial<ResizeConfig>;
+};
+
+export function createResizer<const P extends ProfileCatalog>(
+  input: ProfileOptions<P>,
+): Promise<Resizer<keyof P & string>>;
+export function createResizer<
+  // biome-ignore lint/complexity/noBannedTypes: default empty driver registry
+  D extends DriverRegistry = {},
+  const P extends ProfileCatalog = ProfileCatalog,
+>(
+  config: ResizerConfig<D> | (() => ResizerConfig<D>),
+  opts?: CreateResizerOptions<D> & { profiles?: P },
+): Promise<Resizer<keyof P & string>>;
+export async function createResizer(
+  input:
+    | ProfileOptions
+    | ResizerConfig<DriverRegistry>
+    | (() => ResizerConfig<DriverRegistry>),
+  opts: CreateResizerOptions<DriverRegistry> = {},
+): Promise<Resizer> {
+  let instance: Resizer;
+  if (typeof input === 'object' && input !== null && 'profiles' in input) {
+    const { config, queue, profiles, media, ...rest } = input;
+    if (!profiles) {
+      throw invalidConfig('profiles are required');
+    }
+    const formats = [
+      ...new Set(Object.values(profiles).flatMap((p) => p?.formats ?? [])),
+    ];
+    instance = new Resizer({
+      ...rest,
+      register: false,
+      profiles,
+      media,
+      tasks: queue,
+      config: mergeImageConfig(
+        formats.length ? { ...config, formats } : (config ?? {}),
+      ) as ResizeConfig,
+    });
+  } else {
+    instance = buildLazyResizer(input, opts);
+  }
+  await instance.verify();
+  return instance;
+}
+
 const KINDS = ['storage', 'database', 'queue'] as const;
 type Kind = (typeof KINDS)[number];
 
@@ -156,7 +212,7 @@ const mediaRequired = (where: string): ResizeSetupError =>
  * one in `opts.drivers`; options given in code win over the config.
  */
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
-export function createResizer<D extends DriverRegistry = {}>(
+export function buildLazyResizer<D extends DriverRegistry = {}>(
   config: ResizerConfig<D> | (() => ResizerConfig<D>),
   opts: CreateResizerOptions<D> = {},
 ): Resizer {
@@ -522,14 +578,10 @@ function databasePartsOf(
   const check = (parts: unknown): DatabaseParts => {
     if (
       !isRecord(parts) ||
-      !hasMethods(parts.media, [
-        'loadMedia',
-        'appendPreviews',
-        'replacePreviews',
-      ])
+      !hasMethods(parts.media, ['loadMedia', 'commit', 'invalidatePreviews'])
     ) {
       throw driverInvalid(
-        `\`drivers.database.${name}\` (\`database\` in ${ctx.where}) built no media store (loadMedia, appendPreviews and replacePreviews)`,
+        `\`drivers.database.${name}\` (\`database\` in ${ctx.where}) built no media store (loadMedia, commit and invalidatePreviews)`,
       );
     }
     return parts as unknown as DatabaseParts;

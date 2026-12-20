@@ -35,6 +35,7 @@ import {
 import { workUntil } from '../testHelpers/work.ts';
 import type { MediaLike } from '../types.d.ts';
 import {
+  buildLazyResizer,
   type ConfigSource,
   configuredOptions,
   createResizer,
@@ -43,7 +44,12 @@ import {
 import { resolveQueueEntries } from './queues.ts';
 
 const WHERE = 'the config passed to createResizer()';
-const sizes = [{ width: 16, height: 16 }];
+const profiles = {
+  thumb: {
+    geometry: { mode: 'cover', width: 16, height: 16 },
+    formats: ['webp'],
+  },
+} as const;
 const png = await sharp({
   create: { width: 64, height: 48, channels: 3, background: '#3366cc' },
 })
@@ -86,10 +92,10 @@ async function storedMedia(
   return media;
 }
 
-test('a config object and one call: custom storage and database drivers registered by name run upload, prewarm, the worker and resolve', async () => {
+test('a config object and one call: custom storage and database drivers registered by name run upload, lazy dispatch, the worker and read', async () => {
   const memory = memoryStorageDriver();
   const fake = fakeDatabaseDriver();
-  const resizer = createResizer(
+  const resizer = await createResizer(
     {
       formats: ['webp'],
       storage: { driver: 'memory' },
@@ -98,28 +104,28 @@ test('a config object and one call: custom storage and database drivers register
     },
     {
       drivers: { storage: { memory }, database: { fake } },
+      profiles,
       logger: silentLogger,
     },
   );
-  assert.strictEqual(getResizer(), resizer);
-  // Nothing is built before first use.
-  assert.equal(memory.built.length, 0);
-  assert.equal(fake.built.length, 0);
+  assert.throws(() => getResizer(), { code: 'RESIZE_NO_RESIZER' });
+  assert.equal(memory.built.length, 1);
+  assert.equal(fake.built.length, 1);
   const media = await storedMedia(resizer, fake.docs);
   assert.strictEqual(resizer.storage, memory.built[0]);
   assert.strictEqual(resizer.media, fake.built[0].media);
   assert.strictEqual(resizer.tasks, fake.built[0].built[0]);
   assert.equal(resizer.queueName, 'default');
 
-  const warm = await resizer.prewarm({ media, sizes });
+  const {
+    demand: [warm],
+  } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(warm.status, 'accepted');
   await workUntil(
     { resizers: [resizer], logger: silentLogger },
     () => (media.previews?.length ?? 0) === 1,
   );
-  const { decision } = await resizer.resolve({ media, sizes });
-  assert.equal(decision.ready.length, 1);
-  assert.deepEqual(decision.missing, []);
+  assert.equal(resizer.read(media, ['thumb'])[0].status, 'ready');
   assert.equal(memory.built.length, 1);
   assert.equal(fake.built.length, 1);
 });
@@ -128,7 +134,7 @@ for (const option of ['engine', 'decoders']) {
   test(`a \`${option}\` key in the config is refused, naming the option`, () => {
     assert.throws(
       () =>
-        createResizer(
+        buildLazyResizer(
           {
             formats: ['webp'],
             [option]: [],
@@ -155,7 +161,7 @@ for (const option of ['engine', 'decoders']) {
 test('createResizer passes the engine option to the Resizer', () => {
   assert.throws(
     () =>
-      createResizer(
+      buildLazyResizer(
         {
           formats: ['webp'],
           storage: { driver: 'memory' },
@@ -176,7 +182,7 @@ test('createResizer passes the engine option to the Resizer', () => {
 test('a custom queue driver registered by name: queues on two backends route, and the plain backend is built on first need', async () => {
   const fake = fakeDatabaseDriver();
   const plain = fakeQueueDriver();
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {
       formats: ['webp'],
       storage: { driver: 'memory' },
@@ -192,6 +198,7 @@ test('a custom queue driver registered by name: queues on two backends route, an
         database: { fake },
         queue: { plain },
       },
+      profiles,
       logger: silentLogger,
     },
   );
@@ -201,21 +208,21 @@ test('a custom queue driver registered by name: queues on two backends route, an
   assert.equal(resizer.tasks.servesQueue('bulk'), true);
   const media = await storedMedia(resizer, fake.docs);
 
-  const onDefault = await resizer.prewarm({ media, sizes });
+  const {
+    demand: [onDefault],
+  } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(onDefault.status, 'accepted');
   assert.equal(plain.built.length, 0);
   assert.equal(fake.built[0].built[0].rows.length, 1);
-  const onBulk = await resizer.prewarm({ media, sizes, queue: 'bulk' });
+  const {
+    demand: [onBulk],
+  } = await resizer.readAndQueue(media, ['thumb'], 'bulk');
   assert.equal(onBulk.status, 'accepted');
   assert.equal(plain.built.length, 1);
   assert.equal(plain.built[0].rows.length, 1);
   assert.equal(plain.built[0].rows[0].task.queue, 'bulk');
   // The second call on 'bulk' uses the backend already built.
-  await resizer.prewarm({
-    media: { ...media, id: 'm2' },
-    sizes,
-    queue: 'bulk',
-  });
+  await resizer.readAndQueue({ ...media, id: 'm2' }, ['thumb'], 'bulk');
   assert.equal(plain.built.length, 1);
 });
 
@@ -225,7 +232,7 @@ test('backends are told apart by driver and backend, whatever characters their n
     String(section.backend);
   const a = { ...fakeQueueDriver(), backendOf };
   const ab = { ...fakeQueueDriver(), backendOf };
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       queues: {
@@ -254,7 +261,7 @@ test('backends are told apart by driver and backend, whatever characters their n
 test("a queue named '__proto__' routes like any other name", async () => {
   const fake = fakeDatabaseDriver();
   const plain = fakeQueueDriver();
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     JSON.parse(
       '{"storage":{"driver":"memory"},"database":{"driver":"fake"},"queues":{"default":{"driver":"database"},"__proto__":{"driver":"plain"}}}',
     ),
@@ -288,7 +295,7 @@ test("a database-only Resizer gets no lock store; a router gets the database par
     queue: { plain: fakeQueueDriver() },
   });
   const databaseOnly = drivers();
-  const single = createResizer(
+  const single = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -301,7 +308,7 @@ test("a database-only Resizer gets no lock store; a router gets the database par
   assert.equal(single.locks, undefined);
 
   const routed = drivers();
-  const twoBackends = createResizer(
+  const twoBackends = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -317,7 +324,7 @@ test("a database-only Resizer gets no lock store; a router gets the database par
 
   // A single backend without gatesByTask takes the parts' lock store for its gate locks.
   const plainOnly = drivers();
-  const plain = createResizer(
+  const plain = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -334,7 +341,7 @@ test("a database-only Resizer gets no lock store; a router gets the database par
   const inCode = drivers();
   const router = new RoutingTaskQueue({ default: new MemoryTaskQueue() });
   assert.equal(router.gatesByTask, true);
-  const given = createResizer(
+  const given = buildLazyResizer(
     { storage: { driver: 'memory' }, database: { driver: 'fake' } },
     { name: 'given', drivers: inCode, tasks: router, logger: silentLogger },
   );
@@ -345,7 +352,7 @@ test("a database-only Resizer gets no lock store; a router gets the database par
 test('a function config reads its database section on first use and runs upload, enqueue and the worker', async () => {
   const fake = fakeDatabaseDriver();
   let reads = 0;
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     () => {
       reads += 1;
       return {
@@ -360,6 +367,7 @@ test('a function config reads its database section on first use and runs upload,
         storage: { memory: memoryStorageDriver() },
         database: { fake },
       },
+      profiles,
       logger: silentLogger,
     },
   );
@@ -368,21 +376,22 @@ test('a function config reads its database section on first use and runs upload,
   const media = await storedMedia(resizer, fake.docs);
   assert.equal(fake.built.length, 1);
   assert.deepEqual(resizer.config.formats, ['webp']);
-  const warm = await resizer.prewarm({ media, sizes });
+  const {
+    demand: [warm],
+  } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(warm.status, 'accepted');
   await workUntil(
     { resizers: [resizer], logger: silentLogger },
     () => (media.previews?.length ?? 0) === 1,
   );
-  const { decision } = await resizer.resolve({ media, sizes });
-  assert.equal(decision.ready.length, 1);
+  assert.equal(resizer.read(media, ['thumb'])[0].status, 'ready');
   // The function is read once, and its value kept.
   assert.equal(reads, 1);
 });
 
 test('image settings merge over the package defaults', async () => {
   const drivers = { storage: { memory: memoryStorageDriver() } };
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     { formats: ['webp'], limits: { sourcePixels: 1000 } },
     { drivers, storage: memoryStorage().storage, media: fakeMedia() },
   );
@@ -393,7 +402,7 @@ test('image settings merge over the package defaults', async () => {
     sourcePixels: 1000,
   });
   assert.deepEqual(resizer.config.encode, defaultResizeConfig.encode);
-  const lazy = createResizer(() => ({ formats: ['avif'] }), {
+  const lazy = buildLazyResizer(() => ({ formats: ['avif'] }), {
     name: 'lazy',
     storage: memoryStorage().storage,
     media: fakeMedia(),
@@ -404,7 +413,7 @@ test('image settings merge over the package defaults', async () => {
   // A wrong image setting fails at construction for an object config.
   assert.throws(
     () =>
-      createResizer(
+      buildLazyResizer(
         { formats: 'webp' as unknown as string[] },
         { name: 'bad', media: fakeMedia() },
       ),
@@ -413,20 +422,20 @@ test('image settings merge over the package defaults', async () => {
       err.code === 'RESIZE_CONFIG_FORMATS_INVALID',
   );
   assert.throws(
-    () => createResizer('x' as never, { name: 'bad', media: fakeMedia() }),
+    () => buildLazyResizer('x' as never, { name: 'bad', media: fakeMedia() }),
     fails(ResizeConfigError, 'RESIZE_CONFIG_INVALID', WHERE, 'an object'),
   );
 });
 
 test('cleanup in a createResizer config reaches the Resizer config', () => {
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     { formats: ['webp'], cleanup: false },
     { storage: memoryStorage().storage, media: fakeMedia() },
   );
   assert.equal(resizer.config.cleanup, false);
 });
 
-test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINATION_INVALID from verify() and prewarm()', async () => {
+test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINATION_INVALID from verify() and readAndQueue()', async () => {
   const drivers = () => ({
     storage: { memory: memoryStorageDriver() },
     database: { fake: fakeDatabaseDriver() },
@@ -436,27 +445,29 @@ test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINA
     database: { driver: 'fake' },
     queues: { default: { driver: 'database' } },
   } as const;
-  const defaults = createResizer(config, {
+  const defaults = buildLazyResizer(config, {
     drivers: drivers(),
     logger: silentLogger,
   });
   await defaults.verify();
   const nulled = drivers();
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     { ...config, coordination: null as never },
-    { name: 'nulled', drivers: nulled, logger: silentLogger },
+    { name: 'nulled', drivers: nulled, profiles, logger: silentLogger },
   );
   await assert.rejects(
     resizer.verify(),
     fails(ResizeConfigError, 'RESIZE_CONFIG_COORDINATION_INVALID'),
   );
   const media = await storedMedia(resizer, nulled.database.fake.docs);
-  const warm = await resizer.prewarm({ media, sizes });
-  assert.equal(warm.status, 'incomplete');
-  assert.match(warm.issues[0].message, /coordination/);
-  assert.equal(warm.issues[0].retryable, false);
+  const {
+    demand: [warm],
+  } = await resizer.readAndQueue(media, ['thumb']);
+  assert.equal(warm.status, 'unconfirmed');
+  assert.equal(warm.retryable, false);
+  assert.equal(warm.reason, 'RESIZE_CONFIG_COORDINATION_INVALID');
   // A coordination option wins over the config.
-  const given = createResizer(
+  const given = buildLazyResizer(
     { ...config, coordination: null as never },
     {
       name: 'given',
@@ -481,19 +492,19 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
       bulk: { driver: 'database' },
     },
   } as const;
-  const implied = createResizer(base, { drivers: drivers() });
+  const implied = buildLazyResizer(base, { drivers: drivers() });
   await implied.ready();
   assert.equal(implied.queueName, 'default');
   assert.ok(implied.tasks);
 
-  const bulk = createResizer(
+  const bulk = buildLazyResizer(
     { ...base, queue: 'bulk' },
     { name: 'bulk', drivers: drivers() },
   );
   await bulk.ready();
   assert.equal(bulk.queueName, 'bulk');
 
-  const unknown = createResizer(
+  const unknown = buildLazyResizer(
     { ...base, queue: 'nope' },
     { name: 'unknown', drivers: drivers() },
   );
@@ -506,7 +517,7 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
       'set `queue` to a defined name, or queue: false for eager only',
     ),
   );
-  const noDefault = createResizer(
+  const noDefault = buildLazyResizer(
     { ...base, queues: { bulk: { driver: 'database' } } },
     { name: 'noDefault', drivers: drivers() },
   );
@@ -519,13 +530,13 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
     ),
   );
 
-  const eager = createResizer(
+  const eager = buildLazyResizer(
     { ...base, queue: false },
     { name: 'eager', drivers: drivers() },
   );
   await eager.ready();
   assert.equal(eager.tasks, undefined);
-  const noQueues = createResizer(
+  const noQueues = buildLazyResizer(
     { storage: base.storage, database: base.database },
     { name: 'noQueues', drivers: drivers() },
   );
@@ -533,7 +544,7 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
   assert.equal(noQueues.tasks, undefined);
   assert.equal(noQueues.queueName, 'default');
 
-  const old = createResizer(
+  const old = buildLazyResizer(
     { ...base, queue: { driver: 'database' } as never },
     { name: 'old', drivers: drivers() },
   );
@@ -545,7 +556,7 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
       `\`queue\` in ${WHERE} is now a queue name`,
     ),
   );
-  const blank = createResizer(
+  const blank = buildLazyResizer(
     { ...base, queue: ' ' },
     { name: 'blank', drivers: drivers() },
   );
@@ -559,7 +570,7 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
   );
 });
 
-test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing the registered names; resolve() still never throws', async () => {
+test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing the registered names on setup and first use', async () => {
   const unregistered = fails(
     ResizeConfigError,
     'RESIZE_CONFIG_INVALID',
@@ -570,7 +581,7 @@ test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing t
   // stays free.
   assert.throws(
     () =>
-      createResizer(
+      buildLazyResizer(
         { storage: { driver: 'gcs' } as never },
         { drivers, media: fakeMedia(), logger: silentLogger },
       ),
@@ -578,7 +589,7 @@ test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing t
   );
   assert.throws(
     () =>
-      createResizer(
+      buildLazyResizer(
         { storage: { driver: 'gcs' } as never },
         {
           drivers,
@@ -592,21 +603,17 @@ test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing t
     unregistered,
   );
   // A config function is read on first use.
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     () => ({ storage: { driver: 'gcs' } as never }),
-    { drivers, media: fakeMedia(), logger: silentLogger },
+    { drivers, media: fakeMedia(), profiles, logger: silentLogger },
   );
   await assert.rejects(resizer.ready(), unregistered);
   const media: MediaLike = {
     id: 'm1',
     original: { storageRef: { key: 'k' }, format: 'png' },
   } as MediaLike;
-  assert.deepEqual(await resizer.resolve({ media, sizes }), {
-    decision: { ready: [], missing: [] },
-    output: undefined,
-  });
-
-  const queued = createResizer(
+  await assert.rejects(resizer.readAndQueue(media, ['thumb']), unregistered);
+  const queued = buildLazyResizer(
     {
       queues: { default: { driver: 'database' }, bulk: { driver: 'redis' } },
     } as never,
@@ -625,11 +632,10 @@ test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing t
       `resize config: \`queues.bulk\` in ${WHERE} needs driver 'database' or 'sqs'`,
     ),
   );
-  assert.deepEqual((await queued.resolve({ media, sizes })).decision, {
-    ready: [],
-    missing: [],
+  await assert.rejects(queued.readAndQueue(media, ['thumb']), {
+    code: 'RESIZE_CONFIG_INVALID',
   });
-  const database = createResizer(
+  const database = buildLazyResizer(
     { database: { driver: 'postgres' } } as never,
     { name: 'database', storage: memoryStorage().storage },
   );
@@ -644,7 +650,7 @@ test('an unregistered storage or queue driver is RESIZE_CONFIG_INVALID listing t
 });
 
 test('with tasks in code, an unregistered queue driver still fails verify() through coordination', async () => {
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     { queues: { default: { driver: 'redis' } } } as never,
     {
       storage: memoryStorage().storage,
@@ -671,7 +677,7 @@ test('a drivers entry without fromConfig is RESIZE_DRIVER_INVALID at constructio
   ] as const) {
     assert.throws(
       () =>
-        createResizer(
+        buildLazyResizer(
           {},
           {
             drivers: drivers as never,
@@ -688,11 +694,14 @@ test('a drivers entry without fromConfig is RESIZE_DRIVER_INVALID at constructio
     );
   }
   // The name was never registered.
-  createResizer({}, { storage: memoryStorage().storage, media: fakeMedia() });
+  buildLazyResizer(
+    {},
+    { storage: memoryStorage().storage, media: fakeMedia() },
+  );
 });
 
 test('a driver that returns something that is not the part is RESIZE_DRIVER_INVALID at first use', async () => {
-  const noPublicUrl = createResizer(
+  const noPublicUrl = buildLazyResizer(
     { storage: { driver: 'odd' } },
     {
       drivers: {
@@ -713,7 +722,7 @@ test('a driver that returns something that is not the part is RESIZE_DRIVER_INVA
     noPublicUrl.ready(),
     fails(ResizeSetupError, 'RESIZE_DRIVER_INVALID', '`drivers.storage.odd`'),
   );
-  const noReplace = createResizer(
+  const noReplace = buildLazyResizer(
     { database: { driver: 'odd' } },
     {
       name: 'noReplace',
@@ -723,7 +732,11 @@ test('a driver that returns something that is not the part is RESIZE_DRIVER_INVA
             fromConfig: () => ({
               media: {
                 loadMedia: async () => null,
-                appendPreviews: async () => [],
+                commit: async () => ({
+                  status: 'gone',
+                  stored: [],
+                  removed: [],
+                }),
               } as never,
             }),
           },
@@ -736,7 +749,7 @@ test('a driver that returns something that is not the part is RESIZE_DRIVER_INVA
     noReplace.ready(),
     fails(ResizeSetupError, 'RESIZE_DRIVER_INVALID', '`drivers.database.odd`'),
   );
-  const elsewhere = createResizer(
+  const elsewhere = buildLazyResizer(
     { queues: { default: { driver: 'odd' } } },
     {
       name: 'elsewhere',
@@ -758,7 +771,7 @@ test('a driver that returns something that is not the part is RESIZE_DRIVER_INVA
       "'default'",
     ),
   );
-  const notQueue = createResizer(
+  const notQueue = buildLazyResizer(
     { queues: { default: { driver: 'odd' } } },
     {
       name: 'notQueue',
@@ -775,7 +788,7 @@ test('a driver that returns something that is not the part is RESIZE_DRIVER_INVA
 
 test('a host driver under a built-in name wins', async () => {
   const memory = memoryStorageDriver();
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {
       storage: { driver: 'local', rootDir: './never', publicBaseUrl: '/m' },
     },
@@ -786,7 +799,7 @@ test('a host driver under a built-in name wins', async () => {
 });
 
 test('without a database section or media, first use is RESIZE_MEDIA_REQUIRED naming the config', async () => {
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {},
     { storage: memoryStorage().storage, logger: silentLogger },
   );
@@ -797,7 +810,7 @@ test('without a database section or media, first use is RESIZE_MEDIA_REQUIRED na
 });
 
 test('without a storage section or option, first use is RESIZE_CONFIG_STORAGE_MISSING', async () => {
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {},
     { media: fakeMedia(), logger: silentLogger },
   );
@@ -812,7 +825,7 @@ test('without a storage section or option, first use is RESIZE_CONFIG_STORAGE_MI
 });
 
 test('a database queue without a database section is RESIZE_CONFIG_INVALID', async () => {
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     { queues: { default: { driver: 'database' } } },
     {
       storage: memoryStorage().storage,
@@ -835,7 +848,7 @@ test('options win over the config: storage, media, tasks: false, queueName', asy
   const memory = memoryStorageDriver();
   const { storage } = memoryStorage();
   const media = fakeMedia();
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -858,7 +871,7 @@ test('options win over the config: storage, media, tasks: false, queueName', asy
   assert.equal(memory.built.length, 0);
   assert.equal(fake.built.length, 0);
 
-  const named = createResizer(
+  const named = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -879,7 +892,7 @@ test('options win over the config: storage, media, tasks: false, queueName', asy
   await named.verify();
   // Tasks given in code: the queue set is never built.
   const tasks = new MemoryTaskQueue();
-  const given = createResizer(
+  const given = buildLazyResizer(
     {
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
@@ -901,7 +914,7 @@ test('a metrics option reaches the Resizer; without one it is a LogMetrics on it
   const memory = memoryStorageDriver();
   const config = { storage: { driver: 'memory' } } as const;
   const sink = recordingMetrics();
-  const metered = createResizer(config, {
+  const metered = buildLazyResizer(config, {
     name: 'metered',
     drivers: { storage: { memory } },
     media: fakeMedia(),
@@ -912,7 +925,7 @@ test('a metrics option reaches the Resizer; without one it is a LogMetrics on it
   metricsOf(metered).count('resize.read', 1);
   assert.deepEqual(sink.calls[0].labels, { resizer: 'metered' });
 
-  const plain = createResizer(config, {
+  const plain = buildLazyResizer(config, {
     drivers: { storage: { memory } },
     media: fakeMedia(),
     logger: silentLogger,
@@ -1043,7 +1056,7 @@ test('eagerDatabase with an async driver that rejects: construction does not cra
 
 test('a stale storage.publicUrl: construction succeeds, verify() rejects, and reads log one error and serve nothing', async () => {
   const errors: unknown[][] = [];
-  const resizer = createResizer(
+  const resizer = buildLazyResizer(
     {
       storage: {
         driver: 's3',
@@ -1061,16 +1074,8 @@ test('a stale storage.publicUrl: construction succeeds, verify() rejects, and re
     },
   );
   await assert.rejects(resizer.verify(), { code: 'RESIZE_CONFIG_REMOVED_KEY' });
-  for (let read = 0; read < 3; read += 1) {
-    const { decision } = await resizer.resolve({
-      media: { id: 'm1' },
-      sizes: [{ width: 10, height: 10 }],
-    });
-    assert.deepEqual(decision, { ready: [], missing: [] });
-  }
-  assert.equal(errors.length, 1);
-  assert.equal(
-    (errors[0][1] as { code: string }).code,
-    'RESIZE_CONFIG_REMOVED_KEY',
-  );
+  await assert.rejects(resizer.readAndQueue({ id: 'm1' }, ['thumb']), {
+    code: 'RESIZE_CONFIG_REMOVED_KEY',
+  });
+  assert.equal(errors.length, 0);
 });

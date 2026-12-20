@@ -1,414 +1,173 @@
 import assert from 'node:assert/strict';
-import { afterEach, describe, test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import {
   resetAppInstance,
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import mongoose from 'mongoose';
+import { resizeMediaSchemaFragment } from '../drivers/mongo/mediaFragment.ts';
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
+import { writeExpectation } from '../helpers/mediaRevision.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
-import type { Preview } from '../types.d.ts';
+import type { MediaLike, Preview } from '../types.d.ts';
 import { FrameworkLockStore } from './locks.ts';
 import { FrameworkMediaStore } from './media.ts';
 
-// The framework stores over a fake app. One stateless media store drives the media tests
-// (option-less constructor; every method reaches the model and the config through getApp() when
-// it runs); the lock store tests build their own stores.
 const mediaStore = new FrameworkMediaStore();
-
-// Install a fake ambient app whose getConfig('resize') carries mediaModelName and whose
-// getModel returns the given (recording) model. mediaModelName is required or
-// getResizeConfig throws — so it is always present here.
-function installApp(
-  model: unknown,
-  opts: { mediaModelName?: string } = {},
-): { errors: unknown[][] } {
-  const mediaModelName = opts.mediaModelName ?? 'File';
-  const errors: unknown[][] = [];
-  setAppInstance({
-    getConfig: () => makeResizeConfig({ mediaModelName }),
-    getModel: () => model,
-    logger: {
-      info() {},
-      warn() {},
-      error(...args: unknown[]) {
-        errors.push(args);
-      },
-    },
-  } as never);
-  return { errors };
-}
-
-afterEach(() => {
+const scope = { resizer: 'default', pipeline: 'default' };
+const original = {
+  sourceRevision: 'v1',
+  storageRef: { key: 'o' },
+  width: 64,
+  height: 48,
+};
+function installApp(model: unknown, name = 'File') {
   resetAppInstance();
+  setAppInstance({
+    getConfig: () => makeResizeConfig({ mediaModelName: name }),
+    getModel: () => model,
+    logger: { info() {}, warn() {}, error() {} },
+  } as never);
+}
+afterEach(resetAppInstance);
+const preview = (key: string): Preview => ({
+  identity: 'default:default:@thumb:jpeg',
+  resizer: 'default',
+  pipeline: 'default',
+  sourceRevision: 'v1',
+  generation: '0:0',
+  profileStamp: 'profile',
+  origin: 'origin',
+  encodeSig: 'recipe',
+  storageRef: { key },
+  sizeKey: '@thumb',
+  format: 'jpeg',
+  contentType: 'image/jpeg',
 });
 
-describe('FrameworkMediaStore.loadMedia', () => {
-  test('resolves the model by config.mediaModelName and returns findById(mediaId)', async () => {
-    const doc = { id: 'm1' };
-    const findByIdCalls: string[] = [];
-    let modelAsked = '';
-    setAppInstance({
-      getConfig: () => makeResizeConfig({ mediaModelName: 'Media' }),
-      getModel: (name: string) => {
-        modelAsked = name;
-        return {
-          findById(id: string) {
-            findByIdCalls.push(id);
-            return Promise.resolve(doc);
-          },
-        };
-      },
-      logger: { info() {}, warn() {}, error() {} },
-    } as never);
-
-    const out = await mediaStore.loadMedia('m1');
-    assert.equal(modelAsked, 'Media');
-    assert.deepEqual(findByIdCalls, ['m1']);
-    assert.equal(out, doc);
-  });
-
-  test('unknown model (getModel → false) is a config error, not missing media', async () => {
-    installApp(false, { mediaModelName: 'Nope' });
-    // A null here would let the worker complete every task as a deleted-media no-op.
-    await assert.rejects(
-      () => mediaStore.loadMedia('x'),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN' &&
-        err.message.includes("'Nope'"),
-    );
-    await assert.rejects(
-      () => mediaStore.appendPreviews('x', []),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN',
-    );
-    assert.throws(
-      () => mediaStore.verify(),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN',
-    );
-  });
-
-  test('an explicit modelName wins over the app config', async () => {
-    const asked: string[] = [];
-    resetAppInstance();
-    setAppInstance({
-      getConfig: () => makeResizeConfig({ mediaModelName: 'File' }),
-      getModel: (name: string) => {
-        asked.push(name);
-        return { findById: async () => null };
-      },
-      logger: { info() {}, warn() {}, error() {} },
-    } as never);
-    await new FrameworkMediaStore({ modelName: 'Photo' }).loadMedia('m1');
-    assert.deepEqual(asked, ['Photo']);
-  });
-
-  test('verify() passes when the configured media model is registered', () => {
-    installApp({}, { mediaModelName: 'Media' });
-    assert.doesNotThrow(() => mediaStore.verify());
-  });
+test('FrameworkMediaStore resolves the configured model at each load', async () => {
+  const doc = { id: 'm' };
+  const asked: string[] = [];
+  setAppInstance({
+    getConfig: () => makeResizeConfig({ mediaModelName: 'Photo' }),
+    getModel: (name: string) => {
+      asked.push(name);
+      return { findById: async () => doc };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  } as never);
+  assert.equal(await mediaStore.loadMedia('m'), doc);
+  assert.deepEqual(asked, ['Photo']);
 });
 
-describe('FrameworkMediaStore.appendPreviews', () => {
-  // A media model that records each findOneAndUpdate; `matched` decides whether a document is
-  // returned (null: nothing matched).
-  function recordingModel(
-    matched: (filter: Record<string, unknown>) => boolean,
-  ) {
-    const calls: Array<[Record<string, unknown>, Record<string, unknown>]> = [];
-    const options: unknown[] = [];
-    return {
-      calls,
-      options,
-      model: {
-        findOneAndUpdate(
-          filter: Record<string, unknown>,
-          update: Record<string, unknown>,
-          opts: unknown,
-        ) {
-          calls.push([filter, update]);
-          options.push(opts);
-          return Promise.resolve(matched(filter) ? { _id: 'm1' } : null);
-        },
-      },
-    };
-  }
-
-  test('pushes each preview unless its identity is already stored, and resolves with the stored ones', async () => {
-    const { calls, options, model } = recordingModel(
-      (filter) =>
-        (filter['previews.identity'] as { $ne?: string } | undefined)?.$ne !==
-        'taken',
-    );
-    installApp(model);
-    const fresh = { identity: 'fresh', sizeKey: '100x100' } as Preview;
-    const taken = { identity: 'taken', sizeKey: '200x200' } as Preview;
-    const legacy = { sizeKey: '300x300' } as Preview;
-
-    assert.deepEqual(
-      await mediaStore.appendPreviews('m1', [fresh, taken, legacy]),
-      [fresh, legacy],
-    );
-    assert.deepEqual(calls, [
-      [
-        { _id: 'm1', 'previews.identity': { $ne: 'fresh' } },
-        { $push: { previews: fresh } },
-      ],
-      [
-        { _id: 'm1', 'previews.identity': { $ne: 'taken' } },
-        { $push: { previews: taken } },
-      ],
-      // No identity: stored unconditionally.
-      [{ _id: 'm1' }, { $push: { previews: legacy } }],
-    ]);
-    // Only the id comes back, not the whole media document per preview, and the filter is kept
-    // whole whatever the schema's strictQuery says.
-    for (const opts of options) {
-      assert.deepEqual(opts, { projection: { _id: 1 }, strictQuery: false });
-    }
+test('an unknown framework model is a configuration failure on reads and commands', async () => {
+  installApp(undefined, 'Missing');
+  await assert.rejects(mediaStore.loadMedia('m'), {
+    code: 'RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN',
   });
+  await assert.rejects(
+    mediaStore.commit({
+      mediaId: 'm',
+      expected: writeExpectation({ original }, scope),
+      rows: [],
+    }),
+    (error: unknown) =>
+      error instanceof ResizeConfigError &&
+      error.code === 'RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN',
+  );
+});
 
-  test('sets the dotted original.width/height ONLY when backfillDims is passed, even with nothing to push', async () => {
-    const { calls, options, model } = recordingModel(() => true);
-    installApp(model);
+test('an explicit media model name takes precedence over configuration', async () => {
+  const asked: string[] = [];
+  setAppInstance({
+    getConfig: () => makeResizeConfig({ mediaModelName: 'File' }),
+    getModel: (name: string) => {
+      asked.push(name);
+      return { findById: async () => null };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  } as never);
+  await new FrameworkMediaStore({ modelName: 'Photo' }).loadMedia('m');
+  assert.deepEqual(asked, ['Photo']);
+});
 
-    assert.deepEqual(await mediaStore.appendPreviews('m1', []), []);
-    assert.equal(calls.length, 0);
-
-    assert.deepEqual(
-      await mediaStore.appendPreviews('m1', [] as Preview[], {
-        width: 800,
-        height: 600,
-      }),
-      [],
-    );
-    assert.deepEqual(calls, [
-      [
-        {
-          _id: 'm1',
-          $or: [
-            {
-              'original.width': { $not: { $type: ['double', 'int', 'long'] } },
-            },
-            {
-              'original.height': { $not: { $type: ['double', 'int', 'long'] } },
-            },
-          ],
-        },
-        { $set: { 'original.width': 800, 'original.height': 600 } },
-      ],
-    ]);
-    assert.deepEqual(options, [{ projection: { _id: 1 }, strictQuery: false }]);
+test('FrameworkMediaStore delegates one revision-fenced commit pipeline to host middleware', async () => {
+  const old = preview('old');
+  const next = preview('next');
+  const doc: MediaLike = { id: 'm', original, previews: [old] };
+  const calls: Array<{
+    filter: Record<string, unknown>;
+    update: unknown;
+    options: unknown;
+  }> = [];
+  installApp({
+    findOneAndUpdate: async (
+      filter: Record<string, unknown>,
+      update: unknown,
+      options: unknown,
+    ) => {
+      calls.push({ filter, update, options });
+      return { previews: [old] };
+    },
+  });
+  const result = await mediaStore.commit({
+    mediaId: 'm',
+    expected: writeExpectation(doc, scope),
+    rows: [next],
+    backfillDims: { width: 80, height: 60 },
+  });
+  assert.equal(result.status, 'committed');
+  assert.deepEqual(result.stored, [next]);
+  assert.deepEqual(result.removed, [old]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].filter['original.sourceRevision'], 'v1');
+  assert.ok(Array.isArray(calls[0].filter.$and));
+  assert.ok(Array.isArray(calls[0].update));
+  assert.deepEqual(calls[0].options, {
+    projection: { previews: 1 },
+    returnDocument: 'before',
+    updatePipeline: true,
+    lean: true,
+    strictQuery: false,
   });
 });
 
-describe('FrameworkMediaStore.replacePreviews', () => {
-  // A media model that records each findOneAndUpdate and resolves with `before` (the pre-image).
-  function pipelineModel(
-    before: unknown,
-    castObject?: (doc: { previews: Preview[] }) => { previews?: unknown[] },
-  ) {
-    const calls: Array<{ filter: unknown; update: unknown; options: unknown }> =
-      [];
-    return {
-      calls,
-      model: {
-        findOneAndUpdate(filter: unknown, update: unknown, options: unknown) {
-          calls.push({ filter, update, options });
-          return Promise.resolve(before);
-        },
-        ...(castObject ? { castObject } : {}),
-      },
-    };
-  }
-  const row = (identity: string | undefined, path: string) =>
-    ({
-      storageRef: { path },
-      ...(identity === undefined ? {} : { identity }),
-      sizeKey: '16x16',
-      format: 'webp',
-    }) as Preview;
-
-  test('FrameworkMediaStore.replacePreviews sends one update pipeline with returnDocument before', async () => {
-    const oldA = row('a', 'a1');
-    const oldB = row('b', 'b1');
-    const before = {
-      _id: 'm1',
-      previews: [row(undefined, 'x0'), oldA, oldB, row('c', 'c1')],
-    };
-    const casts: unknown[] = [];
-    const { calls, model } = pipelineModel(before, (doc) => {
-      casts.push(doc);
-      return { previews: doc.previews.map((p) => ({ ...p, cast: true })) };
-    });
-    installApp(model);
-    const next = row('a', 'a9');
-    const legacy = row(undefined, 'legacy');
-
-    const result = await mediaStore.replacePreviews(
-      'm1',
-      ['b', 'a'],
-      [next, row('a', 'a-repeat'), legacy],
-    );
-
-    // The first row per identity is cast; a row without an identity is kept.
-    assert.deepEqual(casts, [{ previews: [next, legacy] }]);
-    const written = [
-      { ...next, cast: true },
-      { ...legacy, cast: true },
-    ];
-    assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0].filter, { _id: 'm1' });
-    assert.deepEqual(calls[0].update, [
-      {
-        $set: {
-          previews: {
-            $concatArrays: [
-              {
-                $filter: {
-                  input: { $ifNull: ['$previews', []] },
-                  cond: {
-                    $not: [
-                      { $in: ['$$this.identity', { $literal: ['b', 'a'] }] },
-                    ],
-                  },
-                },
-              },
-              { $literal: written },
-            ],
-          },
-        },
-      },
-    ]);
-    assert.deepEqual(calls[0].options, {
-      projection: { previews: 1 },
-      returnDocument: 'before',
-      updatePipeline: true,
-      lean: true,
-      strictQuery: false,
-    });
-    assert.deepEqual(result, { stored: written, removed: [oldA, oldB] });
+test('FrameworkMediaStore invalidates an empty scope atomically', async () => {
+  const calls: unknown[] = [];
+  installApp({
+    findOneAndUpdate: async (...args: unknown[]) => {
+      calls.push(args);
+      return { previews: [], resizeGenerations: {} };
+    },
   });
-
-  test('a model without castObject gets the rows as given, minus undefined keys', async () => {
-    const { calls, model } = pipelineModel({ _id: 'm1', previews: [] });
-    installApp(model);
-    const given = {
-      ...row('a', 'a1'),
-      bytes: undefined,
-      origin: undefined,
-    } as Preview;
-
-    const result = await mediaStore.replacePreviews('m1', [], [given]);
-
-    const expected = row('a', 'a1');
-    const update = calls[0].update as Array<{
-      $set: { previews: { $concatArrays: [unknown, { $literal: Preview[] }] } };
-    }>;
-    const literal = update[0].$set.previews.$concatArrays[1].$literal;
-    assert.deepEqual(literal, [expected]);
-    assert.equal(Object.hasOwn(literal[0], 'bytes'), false);
-    assert.deepEqual(result, { stored: [expected], removed: [] });
-    // The caller's row is left as it was.
-    assert.equal(Object.hasOwn(given, 'bytes'), true);
+  const result = await mediaStore.invalidatePreviews({
+    mediaId: 'm',
+    ...scope,
   });
+  assert.equal(result.status, 'committed');
+  assert.deepEqual(result.removed, []);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Object.values(result.generations), [1]);
 });
 
-describe('FrameworkMediaStore.verify: the media schema', () => {
-  // A model-shaped object with a real schema whose preview rows are declared as given.
-  const withRows = (modelName: string, row: Record<string, unknown>) => ({
-    modelName,
-    schema: new mongoose.Schema({ previews: [row] }),
+test('FrameworkMediaStore verifies revision fields and numeric original dimensions', () => {
+  installApp({ schema: new mongoose.Schema({ ...resizeMediaSchemaFragment }) });
+  assert.doesNotThrow(() => mediaStore.verify());
+  const { generation: _generation, ...outdated } =
+    resizeMediaSchemaFragment.previews[0];
+  installApp({
+    schema: new mongoose.Schema({
+      ...resizeMediaSchemaFragment,
+      previews: [outdated],
+    }),
   });
-
-  test('a media model without previews.identity is a setup error naming the fragment', () => {
-    installApp(withRows('File', { storageRef: { type: 'Mixed' } }));
-    assert.throws(
-      () => mediaStore.verify(),
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
-        err.message.includes("'File'") &&
-        err.message.includes('resizeMediaSchemaFragment'),
-    );
-  });
-
-  test('a media model with strict rows without origin or encodeSig is a setup error naming them', () => {
-    installApp(withRows('File', { identity: { type: String } }));
-    assert.throws(
-      () => mediaStore.verify(),
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
-        err.message.includes("'File'") &&
-        err.message.includes('previews.origin') &&
-        err.message.includes('previews.encodeSig') &&
-        !err.message.includes('previews.identity'),
-    );
-  });
-
-  test('a media model with strict rows without sizeKey, format or contentType is a setup error naming them', () => {
-    installApp(
-      withRows('File', {
-        identity: { type: String },
-        origin: { type: String },
-        encodeSig: { type: String },
-      }),
-    );
-    assert.throws(
-      () => mediaStore.verify(),
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
-        err.message.includes('previews.sizeKey') &&
-        err.message.includes('previews.format') &&
-        err.message.includes('previews.contentType') &&
-        !err.message.includes('previews.origin'),
-    );
-  });
-
-  test('a media model with strict rows without storageRef is a setup error naming it', () => {
-    installApp(
-      withRows('File', {
-        identity: { type: String },
-        origin: { type: String },
-        encodeSig: { type: String },
-        sizeKey: { type: String },
-        format: { type: String },
-        contentType: { type: String },
-      }),
-    );
-    assert.throws(
-      () => mediaStore.verify(),
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
-        err.message.includes('previews.storageRef') &&
-        !err.message.includes('previews.contentType'),
-    );
-  });
-
-  test('a media model with previews.storageRef, identity, origin, encodeSig, sizeKey, format and contentType, or without a schema, passes', () => {
-    installApp(
-      withRows('File', {
-        storageRef: { type: 'Mixed' },
-        identity: { type: String },
-        origin: { type: String },
-        encodeSig: { type: String },
-        sizeKey: { type: String },
-        format: { type: String },
-        contentType: { type: String },
-      }),
-    );
-    assert.doesNotThrow(() => mediaStore.verify());
-    resetAppInstance();
-    installApp({ findById: async () => null });
-    assert.doesNotThrow(() => mediaStore.verify());
-  });
+  assert.throws(
+    () => mediaStore.verify(),
+    (error: unknown) =>
+      error instanceof ResizeSetupError &&
+      error.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
+      error.message.includes('previews.generation'),
+  );
 });
 
 test("FrameworkLockStore.verify() fails when the framework's Lock model is not registered", () => {

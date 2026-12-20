@@ -29,6 +29,7 @@ import {
   type ClaimedTask,
   type FailOptions,
   type LeasedTask,
+  type QueueOperationOptions,
   type TaskAddResult,
   TaskQueue,
 } from './contracts/taskQueue.ts';
@@ -127,12 +128,7 @@ function deliveryTiming(
 
 // How a delivery ended. Only 'completed', 'dead' and 'discarded' took the message out of the queue.
 type DeliveryEnd =
-  | 'completed'
-  | 'dead'
-  | 'retry'
-  | 'lease-lost'
-  | 'left'
-  | 'discarded';
+  'completed' | 'dead' | 'retry' | 'lease-lost' | 'left' | 'discarded';
 
 /**
  * Whether `promise` settled within `ms`, rethrowing its rejection. An answer already there wins, as
@@ -244,12 +240,19 @@ class OneShotQueue extends TaskQueue {
     return this.#task;
   }
 
-  renew(task: ClaimedTask, leaseMs: number): Promise<boolean> {
-    return this.#carrier.renew(task, leaseMs);
+  renew(
+    task: ClaimedTask,
+    leaseMs: number,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return this.#carrier.renew(task, leaseMs, opts);
   }
 
-  async complete(task: ClaimedTask): Promise<boolean> {
-    const held = await this.#carrier.complete(task);
+  async complete(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    const held = await this.#carrier.complete(task, opts);
     this.end = held ? 'completed' : 'lease-lost';
     return held;
   }
@@ -302,9 +305,10 @@ async function adopt(
   task: ClaimedTask,
   leaseMs: number,
   onFailure: (err: unknown) => void,
+  opts?: QueueOperationOptions,
 ): Promise<boolean> {
   try {
-    return await lane.carrier.renew(task, leaseMs);
+    return await lane.carrier.renew(task, leaseMs, opts);
   } catch (err) {
     onFailure(err);
     return true;
@@ -413,11 +417,14 @@ async function deliver(
     return 'left';
   }
   const receiveCount = record.attributes?.ApproximateReceiveCount;
+  const readingIo = new AbortController();
   const reading = lane.carrier.taskOfDelivery(
     { id, receipt, body, receiveCount },
     lane.queue,
+    { signal: readingIo.signal },
   );
   if (!(await settledWithin(reading, left() - margin))) {
+    readingIo.abort();
     settleLate(run, `reading message ${id}`);
     return 'left';
   }
@@ -434,10 +441,16 @@ async function deliver(
   // A record that will not start is not adopted, and an adoption's time comes out of the budget, not
   // out of the reserve, as the budget is read again after it.
   if (budget() >= needed) {
-    const adoption = adopt(lane, task, timing.leaseMs, (err) =>
-      run.onAdoptionFailure(id, err),
+    const adoptionIo = new AbortController();
+    const adoption = adopt(
+      lane,
+      task,
+      timing.leaseMs,
+      (err) => run.onAdoptionFailure(id, err),
+      { signal: adoptionIo.signal },
     );
     if (!(await settledWithin(adoption, left() - margin))) {
+      adoptionIo.abort();
       // No Consumer ran, so no later dead-letter line follows: this is the only report.
       run.expired = true;
       logNeverThrow(

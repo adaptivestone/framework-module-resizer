@@ -5,7 +5,7 @@
 // section reaches passes, so this says what stays out.
 //
 // Reached, each by a section below: a width, a height, a box, fit, and a source no larger than its
-// box; unstored previews; a variantStep, a beforeStep, and a beforeStep that changes the size, with
+// box; a variantStep, a beforeStep, and a beforeStep that changes the size, with
 // the reduction after it; an animation with its timing, and a format written from its first frame; a
 // grey source, with and without alpha; a decoder's premultiplied raster; an original with no stored
 // size, eager and queued; a queued task; a stale row replaced, eager and queued.
@@ -31,6 +31,7 @@ import type { DecoderSet } from '../decoderSet.ts';
 import { HookBus } from '../hooks.ts';
 import { PipelineRegistry } from '../pipelines.ts';
 import { Processor, type ProcessorDeps } from '../processor.ts';
+import { Profiles } from '../profiles.ts';
 import type { MediaLike, Preview, ResizeLogger } from '../types.d.ts';
 import { FakePngDecoder } from './fakeDecoder.ts';
 import { decodePng, encodePng, FakeEngine } from './fakeEngine.ts';
@@ -84,6 +85,7 @@ function processorOn(
     id: 'm1',
     original: {
       storageRef: { key: 'o' },
+      sourceRevision: 'source-1',
       format: 'png',
       contentType: 'image/png',
       size: source.length,
@@ -96,11 +98,53 @@ function processorOn(
   const config = makeImageConfig({ formats: ['jpeg', 'webp'], ...opts.config });
   const decoder = opts.decoder ?? new FakePngDecoder();
   const registry = new PipelineRegistry(pipelines);
+  const pipeline = Object.keys(pipelines)[0];
+  const formats = ['jpeg', 'webp'];
+  const profiles = new Profiles(
+    {
+      small: { pipeline, formats, geometry: { mode: 'width', width: 32 } },
+      thumb: {
+        pipeline,
+        formats,
+        geometry: { mode: 'cover', width: 16, height: 16 },
+      },
+      full: {
+        pipeline,
+        formats,
+        geometry: { mode: 'inside', width: 2000, height: 1200 },
+      },
+      short: {
+        pipeline,
+        formats: ['webp'],
+        geometry: { mode: 'height', height: 24 },
+      },
+      natural: {
+        pipeline,
+        formats: ['webp'],
+        geometry: { mode: 'inside', width: 100, height: 100 },
+      },
+      large: {
+        pipeline,
+        formats: ['webp'],
+        geometry: { mode: 'width', width: 128, upscale: true },
+      },
+      video: {
+        pipeline,
+        formats,
+        geometry: { mode: 'cover', width: 16, height: 12 },
+      },
+      square: {
+        pipeline,
+        formats: ['webp'],
+        geometry: { mode: 'cover', width: 20, height: 20 },
+      },
+    },
+    config,
+    registry,
+    engine,
+  );
   const deps: ProcessorDeps = {
-    catalog: new Catalog({
-      config,
-      versionOf: (p) => (registry.has(p) ? registry.get(p).version : undefined),
-    }),
+    catalog: new Catalog({ profiles }),
     media: store,
     storage,
     decoders: {
@@ -121,44 +165,36 @@ function processorOn(
     assert.ok(file, `${row.sizeKey}.${row.format} was uploaded`);
     return file;
   };
-  return {
-    processor: new Processor(deps),
-    engine,
-    store,
-    fileOf,
-    media,
-    // The caller's own copy of the document, as a host loads it: generate() changes this one.
-    loaded: () => structuredClone(media),
-  };
+  const processor = new Processor(deps);
+  const [square] = profiles.select(['square'])[0].variants;
+  const task = {
+    taskId: 't1',
+    resizer: 'default',
+    queue: 'default',
+    mediaId: 'm1',
+    pipeline,
+    attempts: 1,
+    previews: [{ ...square, generation: '0:0', sourceRevision: 'source-1' }],
+  } as LeasedTask;
+  const inline = (...names: string[]) =>
+    processor.generate(
+      structuredClone(media),
+      pipeline,
+      profiles.select(names).flatMap((p) => p.variants),
+    );
+  return { processor, inline, task, engine, store, fileOf, media };
 }
 
 const resizes = (engine: FakeEngine) =>
   engine.calls.filter((c) => c.op === 'resize');
 
-const task20x20 = {
-  taskId: 't1',
-  resizer: 'default',
-  queue: 'default',
-  mediaId: 'm1',
-  pipeline: 'default',
-  attempts: 1,
-  previews: [
-    {
-      sizeKey: '20x20',
-      format: 'webp',
-      requestedWidth: 20,
-      requestedHeight: 20,
-    },
-  ],
-} as unknown as LeasedTask;
-
 // Eager, with a watermark in plain JS: it paints the bottom-right corner of its own copy of the
 // pixels, in place, and every preview must show it.
 {
   const seenChannels: number[] = [];
-  const { processor, engine, fileOf, loaded } = processorOn({
+  const { inline, engine, fileOf } = processorOn({
     marked: {
-      variantSteps: [
+      steps: [
         (raster) => {
           const { width, height, channels } = raster.info;
           seenChannels.push(channels);
@@ -172,18 +208,14 @@ const task20x20 = {
       ],
     },
   });
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ width: 32 }, { width: 16, height: 16 }, { fit: true }],
-    pipeline: 'marked',
-  });
-  assert.equal(failed, 0);
+  const { created, variantFailures } = await inline('small', 'thumb', 'full');
+  assert.equal(variantFailures.size, 0);
   assert.equal(created.length, 6);
   // A row can agree with its file and both be wrong, so the sizes are named.
   const expected: Record<string, [number, number]> = {
-    '32w': [32, 24],
-    '16x16': [16, 16],
-    fit: [W, H],
+    '@small': [32, 24],
+    '@thumb': [16, 16],
+    '@full': [W, H],
   };
   for (const row of created) {
     const { data, info } = decodePng(fileOf(row));
@@ -215,58 +247,54 @@ const task20x20 = {
   assert.equal(engine.calls.filter((c) => c.op === 'encode').length, 6);
 }
 
-// The other sizes, unstored: a height alone, a source no larger than its box keeps its own size, and
+// The other profiles: a height alone, a source no larger than its box keeps its own size, and
 // a width larger than the source enlarges it.
 {
-  const { processor, store, fileOf, loaded } = processorOn({ default: {} });
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ height: 24 }, { width: 100, height: 100 }, { width: 128 }],
-    formats: ['webp'],
-    persist: false,
-  });
-  assert.equal(failed, 0);
+  const { inline, store, fileOf } = processorOn({ default: {} });
+  const { created, variantFailures } = await inline(
+    'short',
+    'natural',
+    'large',
+  );
+  assert.equal(variantFailures.size, 0);
   assert.deepEqual(
     created.map((row) => {
       const { info } = decodePng(fileOf(row));
       return [row.sizeKey, info.width, info.height];
     }),
     [
-      ['24h', 32, 24],
-      ['100x100', W, H],
-      ['128w', 128, 96],
+      ['@short', 32, 24],
+      ['@natural', W, H],
+      ['@large', 128, 96],
     ],
   );
-  assert.equal(store.appendCalls.length, 0);
+  assert.equal(store.commitCalls.length, 1);
 }
 
 // A beforeStep in plain JS: the raster goes through the reduction to the plan's box, then its size.
 {
-  const { processor, engine, fileOf, loaded } = processorOn({
+  const { inline, engine, fileOf } = processorOn({
     tinted: {
       beforeSteps: [
         ({ data, info }) => ({ data: Buffer.from(data).fill(77), info }),
       ],
     },
   });
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ width: 16, height: 16 }],
-    formats: ['webp'],
-    pipeline: 'tinted',
-  });
-  assert.equal(failed, 0);
+  const { created, variantFailures } = await inline('thumb');
+  assert.equal(variantFailures.size, 0);
   assert.deepEqual(
     resizes(engine).map((c) => c.mode),
     ['fill', 'cover'],
   );
-  const { data, info } = decodePng(fileOf(created[0]));
+  const unflattened = created.find((row) => row.format === 'webp');
+  assert.ok(unflattened);
+  const { data, info } = decodePng(fileOf(unflattened));
   assert.deepEqual([info.width, info.height, data[0]], [16, 16, 77]);
 }
 
 // A beforeStep that changes the size made a new image: the plan is made again from its pixels.
 {
-  const { processor, fileOf, loaded } = processorOn({
+  const { inline, fileOf } = processorOn({
     topHalf: {
       beforeSteps: [
         ({ data, info }) => ({
@@ -276,13 +304,8 @@ const task20x20 = {
       ],
     },
   });
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ fit: true }],
-    formats: ['webp'],
-    pipeline: 'topHalf',
-  });
-  assert.equal(failed, 0);
+  const { created, variantFailures } = await inline('full');
+  assert.equal(variantFailures.size, 0);
   const { info } = decodePng(fileOf(created[0]));
   assert.deepEqual([info.width, info.height], [W, H / 2]);
 }
@@ -308,15 +331,12 @@ const task20x20 = {
       };
     }
   }
-  const { processor, engine, fileOf, loaded } = processorOn(
+  const { inline, engine, fileOf } = processorOn(
     { default: {} },
     { decoder: new ThreeFrames(), config: { animated: true } },
   );
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ width: 16, height: 12 }],
-  });
-  assert.equal(failed, 0);
+  const { created, variantFailures } = await inline('video');
+  assert.equal(variantFailures.size, 0);
   assert.equal(resizes(engine).length, frames);
   const heightOf = (format: string) =>
     decodePng(fileOf(created.find((r) => r.format === format) as Preview)).info
@@ -336,18 +356,15 @@ for (const [channels, written] of [
     data: Buffer.alloc(W * H * channels, 120),
     info: { width: W, height: H, channels },
   });
-  const { processor, engine, fileOf, loaded } = processorOn(
-    { default: {} },
-    { source },
-  );
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ fit: true }],
-    formats: ['webp'],
-  });
-  assert.equal(failed, 0);
+  const { inline, engine, fileOf } = processorOn({ default: {} }, { source });
+  const { created, variantFailures } = await inline('full');
+  assert.equal(variantFailures.size, 0);
   assert.equal(resizes(engine).length, 1);
-  assert.equal(decodePng(fileOf(created[0])).info.channels, written);
+  assert.equal(
+    decodePng(fileOf(created.find((r) => r.format === 'webp') as Preview)).info
+      .channels,
+    written,
+  );
 }
 
 // A decoder's premultiplied raster reaches the steps and the engine as straight alpha.
@@ -362,54 +379,49 @@ for (const [channels, written] of [
     data: Buffer.from([100, 50, 25, 128]),
     info: { width: 1, height: 1, channels: 4 },
   });
-  const { processor, fileOf, loaded } = processorOn(
+  const { inline, fileOf } = processorOn(
     { default: {} },
     { decoder: new Premultiplied(), source },
   );
-  const { created, failed } = await processor.generate({
-    media: loaded(),
-    sizes: [{ fit: true }],
-    formats: ['webp'],
-  });
-  assert.equal(failed, 0);
+  const { created, variantFailures } = await inline('full');
+  assert.equal(variantFailures.size, 0);
   assert.deepEqual(
-    [...decodePng(fileOf(created[0])).data],
+    [
+      ...decodePng(fileOf(created.find((r) => r.format === 'webp') as Preview))
+        .data,
+    ],
     [199, 100, 50, 128],
   );
 }
 
-// An original with no stored size: the render measures it, and the store and the caller's copy get
+// An original with no stored size: the render measures it, and the stored record gets
 // the dimensions, eager and queued.
 {
-  const { processor, media } = processorOn(
+  const { processor, media, task } = processorOn(
     { default: {} },
     { storedSize: false },
   );
-  await processor.processTask(task20x20);
+  await processor.processTask(task);
   assert.deepEqual([media.original?.width, media.original?.height], [W, H]);
 }
 {
-  const { processor, store, media, loaded } = processorOn(
+  const { inline, store, media } = processorOn(
     { default: {} },
     { storedSize: false },
   );
-  const caller = loaded();
-  const { failed } = await processor.generate({
-    media: caller,
-    sizes: [{ width: 32 }],
-    formats: ['webp'],
-  });
-  assert.equal(failed, 0);
-  assert.deepEqual(store.appendCalls[0].backfillDims, { width: W, height: H });
-  for (const { original } of [media, caller]) {
-    assert.deepEqual([original?.width, original?.height], [W, H]);
-  }
+
+  const { variantFailures } = await inline('small');
+  assert.equal(variantFailures.size, 0);
+  assert.deepEqual(store.commitCalls[0].backfillDims, { width: W, height: H });
+  assert.deepEqual([media.original?.width, media.original?.height], [W, H]);
 }
 
 // Queued: the task path, which also reads the media back and checks what the store kept.
 {
-  const { processor, engine, fileOf, media } = processorOn({ default: {} });
-  assert.deepEqual(await processor.processTask(task20x20), {
+  const { processor, engine, fileOf, media, task } = processorOn({
+    default: {},
+  });
+  assert.deepEqual(await processor.processTask(task), {
     requested: 1,
     rendered: 1,
   });
@@ -423,7 +435,7 @@ for (const [channels, written] of [
 // and queued, and each removed row reaches its observer.
 {
   const removed: Preview[] = [];
-  const { processor, store, media, loaded } = processorOn(
+  const { processor, inline, store, media, task } = processorOn(
     { default: {} },
     {
       taps: {
@@ -438,21 +450,17 @@ for (const [channels, written] of [
     row.encodeSig = 'made with other settings';
     return row;
   };
-  await processor.processTask(task20x20);
+  await processor.processTask(task);
   const stale = makeStale();
-  const { created, replaced } = await processor.generate({
-    media: loaded(),
-    sizes: [{ width: 20, height: 20 }],
-    formats: ['webp'],
-  });
-  assert.deepEqual(replaced, [stale.storageRef]);
+  const { created } = await inline('square');
+  assert.equal(removed.length, 1);
   assert.deepEqual(media.previews, created);
   const staleAgain = makeStale();
-  assert.deepEqual(await processor.processTask(task20x20), {
+  assert.deepEqual(await processor.processTask(task), {
     requested: 1,
     rendered: 1,
   });
-  assert.equal(store.replaceCalls.length, 2);
+  assert.equal(store.commitCalls.length, 3);
   assert.deepEqual(removed, [stale, staleAgain]);
   assert.equal(media.previews?.length, 1);
   assert.notEqual(media.previews?.[0].encodeSig, 'made with other settings');

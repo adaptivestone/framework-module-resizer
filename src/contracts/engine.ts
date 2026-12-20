@@ -1,11 +1,11 @@
 // The image engine: the two pixel operations the core needs after a decode. A Raster goes in, and
 // a Raster or a preview's bytes come out, so nothing here names an image library.
-import type { ResizeLimits } from '../types.d.ts';
+import type { ResizeConfig, ResizeLimits } from '../types.d.ts';
 import type { DecodeBox, Raster } from './decoder.ts';
 
 export interface EngineCallOptions {
   limits: ResizeLimits; // the core sets no timer: the engine applies `processingTimeoutSeconds` itself
-  signal?: AbortSignal; // the task's; absent in generate(); an engine that cannot cancel ignores it, and one that stops on it stores no late row (see the README)
+  signal?: AbortSignal; // the task's; absent during inline generation; an engine that cannot cancel ignores it, and one that stops on it stores no late row (see the README)
 }
 
 export interface ResizeRequest {
@@ -66,5 +66,8 @@ export abstract class ImageEngine {
     req: EncodeRequest,
     opts: EngineCallOptions,
   ): Promise<EncodedImage>;
-  verify?(): void | Promise<void>;
+  /** Validate the selected encoder settings before any media is processed. */
+  verify?(
+    config: Pick<ResizeConfig, 'formats' | 'encode' | 'limits'>,
+  ): void | Promise<void>;
 }

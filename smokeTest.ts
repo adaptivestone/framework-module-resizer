@@ -41,10 +41,7 @@ const PKG = '@adaptivestone/framework-module-resize';
 const mod = await import(PKG);
 const expected = [
   'formatPictureUrls',
-  'getSizeKey',
   'hasOriginal',
-  'isCatalogCovered',
-  'parseSizeKey',
   'ResizeError',
   'ResizeSetupError',
   'ResizeConfigError',
@@ -212,8 +209,8 @@ const resizer = new mod.Resizer({
   // A plain object of the contract's shape works as well as a subclass.
   media: {
     loadMedia: async () => null,
-    appendPreviews: async (_id, previews) => previews,
-    replacePreviews: async () => ({ stored: [], removed: [] }),
+    commit: async () => ({ status: 'gone', stored: [], removed: [] }),
+    invalidatePreviews: async () => ({ status: 'gone', generations:{}, removed: [] }),
   },
 });
 assert.equal(resizer.name, 'default');
@@ -222,8 +219,8 @@ const mongo = await import(PKG + '/drivers/mongo.js');
 const fs = await import(PKG + '/drivers/fs.js');
 class MemoryMedia extends mod.MediaStore {
   async loadMedia() { return null; }
-  async appendPreviews(_id, previews) { return previews; }
-  async replacePreviews() { return { stored: [], removed: [] }; }
+  async commit() { return { status: 'gone', stored: [], removed: [] }; }
+  async invalidatePreviews() { return { status:'gone', generations:{}, removed:[] }; }
 }
 class MemoryLocks extends mod.LockStore {
   async acquire() { return true; }
@@ -255,11 +252,11 @@ const lambda = await import(PKG + '/lambda.js');
 assert.equal(typeof lambda.createSqsHandler, 'function');
 console.log('  ok  lambda.js loads with no peer at all: no framework, no mongoose, no AWS SDK');
 // createResizer builds the local storage through its built-in driver, imported on first use.
-const factory = mod.createResizer(
+const factory = await mod.createResizer(
   { formats: ['webp'], storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
   { name: 'factory', media: new MemoryMedia(), logger: { info() {}, warn() {}, error() {} } },
 );
-await factory.ready();
+
 assert.equal(factory.storage.constructor.name, 'LocalFsStorage');
 assert.deepEqual(factory.config.formats, ['webp']);
 // Without the AWS SDK, an s3 section is RESIZE_PEER_MISSING naming the package, not a crash.
@@ -269,7 +266,7 @@ const s3Factory = mod.createResizer(
 );
 let peerErr = null;
 try {
-  await s3Factory.ready();
+  await s3Factory;
 } catch (e) {
   peerErr = e;
 }
@@ -323,12 +320,11 @@ import {
   type InvalidateOpts,
   LockStore,
   type MediaInput,
+  type ResizeStorage,
   MediaStore,
   NoopMetrics,
-  type Preview,
   type QueueConfig,
   type QueueDriver,
-  type ReplacedPreviews,
   type ResizerConfig,
   type StorageDriver,
   type StorageRef,
@@ -413,7 +409,7 @@ const mediaSchema: {
   original: { storageRef: { type: 'Mixed' }; width: { type: NumberConstructor } };
   previews: readonly { identity: { type: StringConstructor } }[];
 } = { name: { type: String }, ...resizeMediaSchemaFragment };
-const mediaPaths: readonly ['original', 'previews'] = resizeMediaPaths;
+const mediaPaths: readonly ['original', 'previews', 'resizeGenerations'] = resizeMediaPaths;
 // A typed Mongoose model of such a schema is a media model, castObject included (never called
 // here: compiling it is the check).
 const typedMediaStore = () => {
@@ -433,37 +429,57 @@ const resolveDocument = async (resizer: Resizer) => {
   const doc = await File.findById('x').orFail();
   const lean = await File.findById('x').lean().orFail();
   const input: MediaInput = lean;
-  const sizes = [{ width: 300 }];
   for (const media of [doc, lean, input]) {
-    await resizer.prewarm({ media, sizes });
-    await resizer.generate({ media, sizes });
-    await resizer.invalidate({ media });
+    await resizer.readAndQueue(media, ['card']);
     await resizer.deleteMedia({ media });
   }
-  await resizer.resolve({ media: lean, sizes });
-  return resizer.resolve({ media: doc, sizes });
+  return resizer.read(doc, ['card']);
 };
 
 class MemoryMedia extends MediaStore {
   async loadMedia(): Promise<null> { return null; }
-  async appendPreviews(_id: string, previews: Preview[]): Promise<Preview[]> { return previews; }
-  async replacePreviews(_id: string, _identities: string[], rows: Preview[]): Promise<ReplacedPreviews> {
-    return { stored: rows, removed: [] };
-  }
+  async commit() { return {status: 'gone' as const, stored: [], removed: []}; }
+  async invalidatePreviews() { return {status:'gone' as const, generations:{}, removed:[]}; }
 }
 class MemoryLocks extends LockStore {
-  async acquire(): Promise<boolean> { return true; }
-  async extend(): Promise<boolean> { return true; }
-  async release(): Promise<boolean> { return true; }
+  async acquire() { return true; }
+  async extend() { return true; }
+  async release() { return true; }
 }
 const media: MediaStore = new MemoryMedia();
 const locks: LockStore = new MemoryLocks();
 // A plain object of the contract's shape type-checks as the contract.
 const plainMedia: MediaStore = {
   loadMedia: async () => null,
-  appendPreviews: async (_id, previews) => previews,
-  replacePreviews: async () => ({ stored: [], removed: [] }),
+  commit: async () => ({ status: 'gone', stored: [], removed: [] }),
+    invalidatePreviews: async () => ({ status: 'gone', generations:{}, removed: [] }),
 };
+const useProfiles = async (storage: ResizeStorage, file: MediaInput) => {
+  const images = await createResizer({
+    storage,
+    media: {
+      loadMedia: async () => null,
+      commit: async () => ({ status: 'gone', stored: [], removed: [] }),
+      invalidatePreviews: async () => ({ status: 'gone', generations: {}, removed: [] }),
+    },
+    profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp'] } },
+  });
+  const name: 'thumb' = images.read(file, ['thumb'])[0].profile;
+  const framework = new FrameworkResizer({ profiles: { card: { geometry: { mode:'width', width: 360 }, formats:['webp'] } } });
+  const direct = new Resizer({ storage, media:plainMedia, profiles:{ card: { geometry: { mode:'width', width:360 }, formats:['webp'] } } });
+  const workerInstances: Resizer[] = [images, direct, framework];
+  void workerInstances;
+  // @ts-expect-error framework profile names are checked
+  framework.read(file, ['crad']);
+  // @ts-expect-error direct construction checks profile names too
+  direct.read(file, ['crad']);
+  await images.ensure('id', [name], { mode: 'inline' });
+  // @ts-expect-error a misspelt profile is a type error
+  images.read(file, ['thmub']);
+  // @ts-expect-error raw sizes are no longer part of the public API
+  images.generate({ media: file, sizes: [{ width: 120 }] });
+};
+void useProfiles;
 // createResizer: one config object, each section through a built-in or registered driver.
 const factoryConfig = {
   formats: ['webp'],
@@ -471,7 +487,7 @@ const factoryConfig = {
   queues: { default: { driver: 'database' } },
 } satisfies ResizerConfig;
 const factoryOptions: CreateResizerOptions = { name: 'factory', media: plainMedia };
-const viaFactory = (): Resizer => createResizer(factoryConfig, factoryOptions);
+const viaFactory = (): Promise<Resizer> => createResizer(factoryConfig, factoryOptions);
 // Host drivers registered by name: their sections type-check through the registry generics.
 interface MemoryStorageSection { driver: 'memory'; prefix: string }
 const memoryStorageDriver: StorageDriver<MemoryStorageSection> = {
@@ -491,7 +507,7 @@ const hostDrivers = {
   storage: { memory: memoryStorageDriver },
   queue: { redis: redisQueueDriver },
 } satisfies DriverRegistry;
-const viaHostDrivers = (): Resizer =>
+const viaHostDrivers = (): Promise<Resizer> =>
   createResizer(
     {
       storage: { driver: 'memory', prefix: '/m' },
@@ -504,10 +520,10 @@ const viaHostDrivers = (): Resizer =>
     },
     { drivers: hostDrivers, media: plainMedia },
   );
-const missingPrefix = (): Resizer =>
+const missingPrefix = (): Promise<Resizer> =>
   // @ts-expect-error a registered storage section keeps its own required keys
   createResizer({ storage: { driver: 'memory' } }, { drivers: hostDrivers, media: plainMedia });
-const unregistered = (): Resizer =>
+const unregistered = (): Promise<Resizer> =>
   // @ts-expect-error a section whose driver is not registered is refused
   createResizer({ storage: { driver: 'gcs' } }, { media: plainMedia });
 // A core construction site (never called here: it would register a Resizer).
@@ -518,7 +534,7 @@ const core = () =>
     locks,
   });
 // Removing a media's previews of one pipeline resolves with the storage refs for the host to delete.
-const invalidateOpts: InvalidateOpts = { media: { id: 'm1' }, pipeline: 'watermark' };
+const invalidateOpts: InvalidateOpts = { mediaId:'m1', pipeline: 'watermark' };
 const invalidated = (): Promise<StorageRef[]> => core().invalidate(invalidateOpts);
 // NoopMetrics takes the ResizeMetrics arguments, and still takes none.
 new NoopMetrics().count();

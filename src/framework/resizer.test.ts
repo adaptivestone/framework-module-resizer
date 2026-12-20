@@ -27,6 +27,7 @@ import {
 } from '../resizer.ts';
 import { carrierOf, RoutingTaskQueue } from '../routing.ts';
 import {
+  docMedia,
   fakeMedia,
   fakeQueueDriver,
   MemoryTaskQueue,
@@ -36,7 +37,7 @@ import {
 } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import { timingOf } from '../timing.ts';
-import type { Preview, QueueConfig } from '../types.d.ts';
+import type { QueueConfig } from '../types.d.ts';
 import { flushAtShutdown } from './app.ts';
 import { FrameworkLockStore } from './locks.ts';
 import { FrameworkMediaStore } from './media.ts';
@@ -62,7 +63,12 @@ const databaseQueues = { default: { driver: 'database' as const } };
 
 const OVERRIDE = '(or its resize.<NODE_ENV>.ts override)';
 
-const sizes = [{ width: 10, height: 10 }];
+const profiles = {
+  card: {
+    geometry: { mode: 'cover', width: 10, height: 10 },
+    formats: ['webp'],
+  },
+} as const;
 const withOriginal = () => ({
   id: 'm1',
   original: { storageRef: { key: 'k' } },
@@ -156,7 +162,10 @@ test('the default sink of a FrameworkResizer writes no debug lines', () => {
   // The host's sink wins.
   resetResizerForTests();
   const sink = new NoopMetrics();
-  assert.equal(new FrameworkResizer({ storage, metrics: sink }).metrics, sink);
+  assert.equal(
+    new FrameworkResizer({ storage, profiles, metrics: sink }).metrics,
+    sink,
+  );
 });
 
 describe('flushAtShutdown', () => {
@@ -253,7 +262,7 @@ describe('flushAtShutdown', () => {
   test('a sink shared by two Resizers is flushed once', async () => {
     const { events } = installBus();
     const sink = withSink();
-    const a = new FrameworkResizer({ storage, metrics: sink });
+    const a = new FrameworkResizer({ storage, profiles, metrics: sink });
     const b = new FrameworkResizer({ name: 'b', storage, metrics: sink });
     await a.ready();
     await b.ready();
@@ -302,9 +311,9 @@ describe('flushAtShutdown', () => {
       getModel: () => ({ findById: async () => null }),
       logger: { info() {}, warn() {}, error() {} },
     } as never);
-    const r = new FrameworkResizer({ storage });
-    const { decision } = await r.resolve({ media: withOriginal(), sizes });
-    assert.ok(decision);
+    const r = new FrameworkResizer({ storage, profiles });
+    await r.ready();
+    assert.equal(r.read(withOriginal(), ['card']).length, 1);
   });
 
   test('a first call with no app at all still works', async () => {
@@ -324,22 +333,22 @@ describe('flushAtShutdown', () => {
   test('resizer.metrics stays the object the host passed', async () => {
     installBus();
     const sink = withSink();
-    const r = new FrameworkResizer({ storage, metrics: sink });
+    const r = new FrameworkResizer({ storage, profiles, metrics: sink });
     await r.ready();
     assert.equal(r.metrics, sink);
   });
 
-  test('the first generate() and the first resolve() both register the flush', async () => {
+  test('the first ensure() and the first readAndQueue() both register the flush', async () => {
     for (const call of [
-      (r: FrameworkResizer) => r.generate({ media: withOriginal(), sizes: [] }),
-      (r: FrameworkResizer) => r.resolve({ media: withOriginal(), sizes: [] }),
+      (r: FrameworkResizer) => r.ensure('m1', [], { mode: 'inline' }),
+      (r: FrameworkResizer) => r.readAndQueue(withOriginal(), []),
     ]) {
       resetResizerForTests();
       resetAppInstance();
       const { events } = installBus();
       const sink = withSink();
       const before = events.listenerCount('shutdown');
-      const r = new FrameworkResizer({ storage, metrics: sink });
+      const r = new FrameworkResizer({ storage, profiles, metrics: sink });
       // Nothing is registered until the first call, so importing src/resizer.ts stays free.
       assert.equal(events.listenerCount('shutdown'), before);
       await call(r);
@@ -449,7 +458,7 @@ test("an environment file's driver switch does not pass the other driver's keys"
   );
 });
 
-test('a missing storage section is a config error at verify(), and resolve() still never throws', async () => {
+test('a missing storage section is a config error at verify(), and readAndQueue()', async () => {
   const { logger } = installApp();
   const errors: unknown[][] = [];
   logger.error = (...args: unknown[]) => {
@@ -463,11 +472,8 @@ test('a missing storage section is a config error at verify(), and resolve() sti
       err.code === 'RESIZE_CONFIG_STORAGE_MISSING' &&
       err.message.includes('src/config/resize.ts'),
   );
-  const { decision } = await r.resolve({ media: withOriginal(), sizes });
-  assert.deepEqual(decision, { ready: [], missing: [] });
-  assert.ok(errors.length >= 1);
   await assert.rejects(
-    () => r.generate({ media: withOriginal(), sizes }),
+    () => r.readAndQueue(withOriginal(), ['card']),
     (err: unknown) =>
       err instanceof ResizeConfigError &&
       err.code === 'RESIZE_CONFIG_STORAGE_MISSING',
@@ -972,13 +978,17 @@ test('verify() fails when the task queue does not serve the Resizer queueName', 
   );
 });
 
-test('prewarm reports a config error as a non-retryable issue', async () => {
+test('ensure rejects invalid configuration', async () => {
   installApp({ resize: { mediaModelName: 'File', upload: null } });
-  const r = new FrameworkResizer({ storage, tasks: new MemoryTaskQueue() });
-  const result = await r.prewarm({ media: withOriginal(), sizes });
-  assert.equal(result.status, 'incomplete');
-  assert.equal(result.issues[0].code, 'RESIZE_ENQUEUE_INTERNAL_ERROR');
-  assert.equal(result.issues[0].retryable, false);
+  const r = new FrameworkResizer({
+    storage,
+    profiles,
+    tasks: new MemoryTaskQueue(),
+  });
+  await assert.rejects(
+    r.ensure('m1', ['card'], { mode: 'queue' }),
+    ResizeConfigError,
+  );
 });
 
 // --- named queues in src/config/resize.ts: one task queue per backend, routed by name -------
@@ -1013,7 +1023,7 @@ test('two Resizers on two database queue names share one task queue; each name k
 });
 
 // In a child process with the SQS SDK made missing, so importing the SQS driver would show.
-test('prewarm({ queue }) naming a queue whose backend lacks its SDK reports RESIZE_QUEUE_NOT_SERVED and touches no queue', async () => {
+test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUEUE_NOT_SERVED and touches no queue', async () => {
   const href = (path: string) =>
     JSON.stringify(new URL(path, import.meta.url).href);
   const { stdout } = await runNode(process.execPath, [
@@ -1056,18 +1066,10 @@ test('prewarm({ queue }) naming a queue whose backend lacks its SDK reports RESI
         },
         logger: { info() {}, warn() {}, error() {} },
       });
-      const resizer = new FrameworkResizer();
-      const result = await resizer.prewarm({
-        media: { id: 'm1', original: { storageRef: { key: 'k' }, format: 'png' } },
-        sizes: [{ width: 10, height: 10 }],
-        queue: 'bulk',
-      });
+      const resizer = new FrameworkResizer({profiles:{card:{geometry:{mode:'width',width:10},formats:['webp']}}});
+      const { demand } = await resizer.readAndQueue({ id:'m1', original:{storageRef:'key',sourceRevision:'a'}, previews:[] },['card'],'bulk');
       console.log(JSON.stringify({
-        status: result.status,
-        requested: result.requested.length,
-        unconfirmed: result.unconfirmed.length,
-        tasks: result.tasks.length,
-        issues: result.issues.map(({ code, retryable }) => ({ code, retryable })),
+        demand,
         queue: resizer.tasks.constructor.name,
         models,
         sqsDriver,
@@ -1075,19 +1077,21 @@ test('prewarm({ queue }) naming a queue whose backend lacks its SDK reports RESI
     `,
   ]);
   const seen = JSON.parse(stdout);
-  assert.equal(seen.status, 'incomplete');
-  assert.ok(seen.requested > 0);
-  assert.equal(seen.unconfirmed, seen.requested);
-  assert.equal(seen.tasks, 0);
-  assert.deepEqual(seen.issues, [
-    { code: 'RESIZE_QUEUE_NOT_SERVED', retryable: false },
+  assert.deepEqual(seen.demand, [
+    {
+      profile: 'card',
+      format: 'webp',
+      status: 'unconfirmed',
+      reason: 'RESIZE_QUEUE_NOT_SERVED',
+      retryable: false,
+    },
   ]);
   assert.equal(seen.queue, 'MongoTaskQueue'); // the Resizer's own queue, 'default'
   assert.equal(seen.models.includes('ResizeTask'), false);
   assert.deepEqual(seen.sqsDriver, []); // so no RESIZE_PEER_MISSING either
 });
 
-test('an old-shape queue section fails first use, verify() and worker start with RESIZE_CONFIG_REMOVED_KEY; resolve() still never throws', async () => {
+test('an old-shape queue section fails first use, verify() and worker start with RESIZE_CONFIG_REMOVED_KEY', async () => {
   const { logger } = installApp({
     resize: {
       ...makeResizeConfig({ storage: localStorage }),
@@ -1104,8 +1108,10 @@ test('an old-shape queue section fails first use, verify() and worker start with
   const r = new FrameworkResizer();
   await assert.rejects(() => r.ready(), removed);
   await assert.rejects(() => r.verify(), removed);
-  const { decision } = await r.resolve({ media: withOriginal(), sizes });
-  assert.deepEqual(decision, { ready: [], missing: [] });
+  await assert.rejects(
+    r.readAndQueue(withOriginal(), ['card']),
+    ResizeConfigError,
+  );
   // Another Resizer's queue is looked up in resize.ts, so it fails as well.
   const listings = new FrameworkResizer({
     name: 'listings',
@@ -1165,8 +1171,10 @@ test("a file without queue uses 'default'; without a 'default' entry that is RES
       `resize config: Resizer 'default' queues to 'default' (the default when src/config/resize.ts ${OVERRIDE} sets no \`queue\`), which \`queues\` in src/config/resize.ts does not define — add queues.default, set \`queue\` to a defined name, or queue: false for eager only`,
     ),
   );
-  const { decision } = await implied.resolve({ media: withOriginal(), sizes });
-  assert.deepEqual(decision, { ready: [], missing: [] });
+  await assert.rejects(
+    implied.readAndQueue(withOriginal(), ['card']),
+    ResizeConfigError,
+  );
 });
 
 test('a queues entry set to undefined (an environment file removing it) is not defined: a Resizer naming it is RESIZE_CONFIG_QUEUE_UNKNOWN', async () => {
@@ -1284,7 +1292,7 @@ test('tasks from code never choose a lane from queues: an undefined queue name i
   assert.equal(coded.queueName, 'default');
 });
 
-test('with tasks in code, a broken process section is the degraded mode: stored previews are served, nothing is queued, generate() and invalidate() work, prewarm() and verify() report it', async () => {
+test('with tasks in code, a broken process section is the degraded mode: stored previews are served, nothing is queued, inline generation and invalidation work, queue demand is unconfirmed', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1297,60 +1305,45 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
     .png()
     .toBuffer();
   const tasks = new MemoryTaskQueue();
-  // The media store holds the rows generate() writes, and loads them back for invalidate().
-  const stored = new Map<string, Preview[]>();
-  const store = fakeMedia({
-    previews: stored,
-    load: async (id) =>
-      stored.has(id) ? { id, previews: [...(stored.get(id) ?? [])] } : null,
-  });
-  const replace = mock.method(store, 'replacePreviews');
-  const r = new FrameworkResizer({
-    storage: {
-      download: async () => red,
-      upload: async ({ key }) => ({ key }),
-      publicUrl: () => '',
-    },
-    media: store,
-    tasks,
-  });
-  await r.ready();
   const media = {
     id: 'm1',
     original: {
-      storageRef: { key: 'k' },
+      storageRef: 'source',
+      sourceRevision: 'a',
       format: 'png',
       width: 32,
       height: 32,
     },
+    previews: [],
   };
-
-  const { created, failed } = await r.generate({
-    media,
-    sizes,
-    formats: ['webp'],
+  const store = docMedia(new Map([['m1', media]]));
+  const r = new FrameworkResizer({
+    profiles: {
+      ...profiles,
+      large: { geometry: { mode: 'width', width: 20 }, formats: ['webp'] },
+    },
+    storage: {
+      download: async () => red,
+      upload: async ({ key }) => ({ key }),
+      publicUrl: () => '/picture',
+    },
+    media: store,
+    tasks,
   });
-  assert.equal(created.length, 1);
-  assert.equal(failed, 0);
-  assert.equal(stored.get('m1')?.length, 1);
-
-  const { decision } = await r.resolve({
-    media,
-    sizes: [...sizes, { width: 20, height: 20 }],
-    formats: ['webp'],
-  });
-  assert.equal(decision.ready.length, 1);
-  assert.equal(decision.missing.length, 1);
+  const [created] = await r.ensure('m1', ['card'], { mode: 'inline' });
+  assert.equal(created.status, 'created');
+  const { view, demand } = await r.readAndQueue(media, ['card', 'large']);
+  assert.deepEqual(
+    view.map((v) => v.status),
+    ['ready', 'missing'],
+  );
+  assert.equal(demand[1].status, 'unconfirmed');
+  assert.equal(demand[1].retryable, false);
   assert.deepEqual(tasks.added, []);
-  // prewarm() reports it; invalidate() works.
-  const warmed = await r.prewarm({ media, sizes: [{ width: 20, height: 20 }] });
-  assert.equal(warmed.status, 'incomplete');
-  assert.equal(warmed.issues[0]?.retryable, false);
-  assert.match(warmed.issues[0]?.message ?? '', /`worker\.enabled`/);
-  assert.deepEqual(tasks.added, []);
-  assert.deepEqual(await r.invalidate({ media }), [created[0].storageRef]);
-  assert.equal(replace.mock.callCount(), 1);
-  assert.deepEqual(stored.get('m1'), []);
+  assert.deepEqual(await r.invalidate({ mediaId: 'm1' }), [
+    created.preview.storageRef,
+  ]);
+  assert.deepEqual(media.previews, []);
 
   await assert.rejects(
     r.verify(),
@@ -1665,6 +1658,7 @@ test('a partial config file is merged over the package defaults; a complete one 
   // `encode.formats` replaces as a whole: a per-call jpeg is not configured.
   const webp = new FrameworkResizer({
     name: 'webp',
+    profiles: { card: { ...profiles.card, formats: ['jpeg'] } },
     configName: 'resizeWebp',
     tasks: new MemoryTaskQueue(),
   });
@@ -1672,13 +1666,7 @@ test('a partial config file is merged over the package defaults; a complete one 
     webp.config.encode.sharpen,
     defaultResizeConfig.encode.sharpen,
   );
-  const result = await webp.prewarm({
-    media: withOriginal(),
-    sizes,
-    formats: ['jpeg'],
-  });
-  assert.equal(result.issues[0]?.code, 'RESIZE_FORMAT_NOT_CONFIGURED');
-  assert.equal(result.unconfirmed.length, result.requested.length);
+  await assert.rejects(webp.ready(), { code: 'RESIZE_CONFIG_INVALID' });
 });
 
 test('resizer.media is readable before first use, as before', async () => {

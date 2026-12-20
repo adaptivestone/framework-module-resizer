@@ -71,9 +71,7 @@ for (const file of CORE_FILES) {
   });
 }
 
-// Which stored rows count is one rule, kept in images.ts: callers use storedPreviews /
-// storedIdentities. isUsablePreview is not exported; this text check is a second net should the
-// export come back.
+// All reads use storedPreviewRows. Keep its usability check private to images.ts.
 test('only images.ts decides which stored rows count', () => {
   const users = sourceFiles().filter(
     (f) => f !== 'images.ts' && read(f).includes('isUsablePreview('),

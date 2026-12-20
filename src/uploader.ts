@@ -449,6 +449,7 @@ export class Uploader {
     }
     return {
       storageRef: ref,
+      sourceRevision: randomHex(),
       format: measured.format,
       contentType: measured.contentType,
       size: body.byteLength,
@@ -541,6 +542,7 @@ export class Uploader {
     await this.#decodeCheck(measured, body, 'adoptOriginal');
     return {
       storageRef: ref,
+      sourceRevision: randomHex(),
       format: measured.format,
       contentType: measured.contentType,
       size: body.byteLength,

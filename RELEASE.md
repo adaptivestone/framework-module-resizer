@@ -89,7 +89,7 @@ developer deciding whether to upgrade: what breaks, what is new, and what they m
 
 ## 3. Publish
 
-**Before the next publish:** read [§6](#6-the-owners-checks-for-050). The checks 0.4.0 shipped
+**Before the next publish:** read [§6](#6-deployment-checks). The checks 0.4.0 shipped
 without are still open there.
 
 This is a **scoped** package (`@adaptivestone/…`). npm defaults scoped packages to **restricted**
@@ -121,8 +121,8 @@ harmless; point it at the final release with `npm dist-tag add
 @adaptivestone/framework-module-resize@X.Y.Z next` if you want `@next` to stay the newest.
 
 `prepublishOnly` runs `npm run build` automatically, so `dist/` is always rebuilt from source at
-publish time; `files: ["dist", "AGENTS.md", "UPGRADING.md", "CHANGELOG.md"]` (plus the
-auto-included `README.md` + `LICENSE`) is all that ships.
+publish time. Check `npm pack --dry-run` for `dist/`, the package manifest, README,
+license, agent guide, upgrade notes, changelog and the 0.6 guides under `docs/`.
 
 > If the org later decides to standardize access in-manifest, add `"publishConfig": { "access":
 > "public" }` to `package.json` and drop the flag. As of this release the siblings rely on the
@@ -176,26 +176,28 @@ gh release create vX.Y.0-rc.N --prerelease --title "X.Y.0-rc.N" \
 
 ## 5. Manual post-publish verification — try in a real host backend
 
-_Placeholder — the one check the automated smoke can't do: wire the published package into an
-actual framework host and run it against real infra._
+Use fresh test media and an isolated database and storage prefix. Test the published
+version in a host with the API and worker running the same profile catalog.
 
-- [ ] In a real `@adaptivestone/framework` host: `npm i @adaptivestone/framework-module-resize`
-      (`@next` for a release candidate), run `npx --no -- resize-scaffold`, and in
-      `src/config/resize.ts` set `mediaModelName` and `storage` (S3), keep `queue: 'default'` and
-      `queues: { default: { driver: 'database' } }`, and set `worker: { enabled: true }`.
-      `src/resizer.ts` stays
-      `new FrameworkResizer({ pipelines })`. Create the `ResizeTask` indexes through the host's
-      migration, and call `await resizer.verify()` after `server.init()`.
-- [ ] `npx --no -- resize-scaffold --check` passes, and `npm run gen` (the framework's AST
-      codegen) types `getModel('ResizeTask')` through the scaffolded shim.
-- [ ] Boot the server, upload an image, confirm a `resolve()` read queues the missing variants and
-      `npm run cli ResizeWorker` generates and persists the previews (database queue + S3
-      storage). If the host uses SQS, repeat with
-      `queues: { default: { driver: 'sqs', queueUrl, … } }`.
-- [ ] Stop the worker during a task (SIGTERM): the task goes back to `pending` and the next
-      worker finishes it.
-- [ ] Confirm eager mode (`generate()`, no `queue` or `queues` in the config) on a host scaffolded with
-      `--eager`; `npx --no -- resize-scaffold --check --eager` passes.
+- [ ] Install the version under test. For a new host run `npx --no -- resize-scaffold`,
+      configure storage, media and queues, spread `resizeMediaSchemaFragment` and create the
+      task indexes via a migration. Run `npm run gen` and `npx --no -- resize-scaffold --check`.
+- [ ] For an upgrade follow [UPGRADING.md](./UPGRADING.md). Stop producers, drain old tasks,
+      migrate the schema and backfill `original.sourceRevision`. The new worker must never
+      receive raw-size jobs. Check that no deployed config uses `variantSteps`.
+- [ ] Call `await resizer.verify()` at boot. Save a private upload, call
+      `await resizer.readAndQueue(file, ['thumb'])` and check both the snapshot and the receipt.
+      Run `npm run cli ResizeWorker`. Reload the document and confirm that
+      `resizer.read(current, ['thumb'])` returns ready URLs with actual dimensions.
+- [ ] Check both portrait and panoramic inputs in a `cover` card and an `inside` full view.
+      Verify the public DTO still selects the correct 1x and 2x assets, including masked photos.
+- [ ] Stop a worker during a task and check recovery on the next worker. Invalidate the pipeline
+      during a render and confirm that the old attempt cannot publish a row.
+- [ ] Use `await resizer.ensure(id, ['thumb'], { mode: 'inline' })` in a host scaffolded with
+      `--eager`. Check `created` and then `alreadyReady`. Repeat with `mode: 'queue'` on a
+      queued host, checking the result for every profile and format.
+- [ ] Replace a preview, confirm the previous URL works throughout retention, run `drainCleanup`
+      after the deadline and check that only retired objects disappear. Test `revoke` separately.
 
 ### Push delivery (needs an AWS account)
 
@@ -216,7 +218,13 @@ timeout, and only for a task that names its pipeline:
 ```js
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-createResizer(config, {
+const preview = { geometry: { mode: 'width', width: 620 }, formats: ['jpeg'] };
+const resizer = await createResizer(config, {
+  profiles: {
+    thumb: preview,
+    blocking: { ...preview, pipeline: 'block' },
+    hanging: { ...preview, pipeline: 'hang' },
+  },
   pipelines: {
     default: {},
     // Blocks the event loop, so no timer fires and REPORT says `Status: timeout`.
@@ -243,6 +251,7 @@ createResizer(config, {
     onTaskDeadLettered: (task) => console.log('onTaskDeadLettered', task.mediaId),
   },
 });
+export const handler = createSqsHandler({ resizers: [resizer] });
 ```
 
 ```bash
@@ -288,11 +297,11 @@ UUID=$(aws lambda create-event-source-mapping --function-name resize-check \
   --scaling-config MaximumConcurrency=2 --metrics-config Metrics=EventCount \
   --query UUID --output text)
 
-# Feed it with resizer.prewarm() from a process with the same config. To name a step, or to send a
-# body of your own, use a task's JSON. Its gateOwner takes the gate when the delivery starts.
-aws sqs send-message --queue-url "$QUEUE_URL" --message-body '{
-  "resizer":"default","queue":"default","mediaId":"<MEDIA_ID>","pipeline":"block",
-  "previews":[{"sizeKey":"620w","format":"jpeg","requestedWidth":620}],"gateOwner":"check-1"}'
+# In a separate producer with the same catalog and a persisted original, run
+# await resizer.ensure(mediaId, ['thumb'], { mode: 'queue' })
+# Use 'blocking' for C5 and 'hanging' for C11. Inspect the task receipt.
+# To replay a task, use the actual SQS message body including the recipe,
+# source revision, generation, gate key and owner emitted by the producer.
 
 # What the rows read. The mapping first: after a create or an update, wait for Enabled, as AWS refuses
 # an update to one in Creating (ResourceInUseException). The metric can lag by the function's timeout
@@ -313,17 +322,17 @@ The per-task line reads `resize: task … of media … in … ms (… attempt n,
 
 | # | Run | Pass | Read it in | If not |
 |---|---|---|---|---|
-| C1 | `prewarm()` on a new media: one good task | Previews stored. No message in the queue now, or after 720 s. A nonzero `DeletedEventCount` for the records the function deleted: a failed delete emits 0, per AWS | The media's row, the queue, the metric | Stop deleting in the handler: leave the record out and let Lambda delete it, releasing the gate afterwards |
+| C1 | Queued `ensure` on a new media: one good task | Previews stored. No message in the queue now, or after 720 s. A nonzero `DeletedEventCount` for the records the function deleted: a failed delete emits 0, per AWS | The media's row, the queue, the metric | Stop deleting in the handler: leave the record out and let Lambda delete it, releasing the gate afterwards |
 | **C2** | A task that fails with a retryable error: a new media whose original is gone from S3. With the docs' IAM (no `s3:ListBucket`) it reads as raw `AccessDenied`, `code none`, not `RESIZE_STORAGE_NOT_FOUND`, and is retried the same way | **Attempts about 5 s, 10 s, 20 s apart, not 720 s** | The log: `retrying in`, and the `START` times | Safe but slow: document it, and set a shorter visibility or use `DelaySeconds` |
-| C3 | Keep C2 failing. Then set `maxReceiveCount` to 3 with `aws sqs set-queue-attributes` and repeat on a new media, since the cooldown blocks `prewarm()` for the first one for 600 s. Set it back to 7 | Dead at attempt 5: in the dead-letter queue with the module's body, which holds `attempts` and `error`, `onTaskDeadLettered` fired, and `prewarm()` on that media reports `RESIZE_ENQUEUE_LOCK_CONTENDED`. At 3: SQS moves it with its own body, no `is dead` line, no hook and no cooldown, as the docs warn | `aws sqs receive-message --queue-url "$DEAD_URL"`, the log, `prewarm()`'s `issues` | Check `sqs:SendMessage`. Whatever you see, decide here whether the first invocation should check `maxReceiveCount` with one `GetQueueAttributes` call |
+| C3 | Keep C2 failing. Then set `maxReceiveCount` to 3 with `aws sqs set-queue-attributes` and repeat on a new media, since the cooldown blocks identical queued demand for the first one for 600 s. Set it back to 7 | Dead at attempt 5: in the dead-letter queue with the module's body, which holds `attempts` and `error`, `onTaskDeadLettered` fired, and `prewarm()` on that media reports `RESIZE_ENQUEUE_LOCK_CONTENDED`. At 3: SQS moves it with its own body, no `is dead` line, no hook and no cooldown, as the docs warn | `aws sqs receive-message --queue-url "$DEAD_URL"`, the log, `prewarm()`'s `issues` | Check `sqs:SendMessage`. Whatever you see, decide here whether the first invocation should check `maxReceiveCount` with one `GetQueueAttributes` call |
 | C4 | Function timeout 30 s, `stopBeforeTimeoutMs: 10000`, a catalog that takes longer than that at this memory | `RESIZE_TASK_TIMEOUT`, no `Status: timeout`, some rows stored, retried with backoff, and the retry renders only the rest | The log, the media's row | Raise the default reserve |
-| **C5** | The task's JSON with pipeline `block`, on a new media | Measured from the first `START`: the second delivery starts about one lease (60 s) later, not 720 s. That is about 60 s before the first `Status: timeout`, in a second environment, so expect the overlap. While it runs, the gate is held: `prewarm()` on that media and pipeline reports `RESIZE_ENQUEUE_LOCK_CONTENDED` | The log: `START` and `REPORT` by request id. `prewarm()`'s `issues` | Adoption failed: check IAM |
+| **C5** | Queue profile `blocking`, on a new media | Measured from the first `START`: the second delivery starts about one lease (60 s) later, not 720 s. That is about 60 s before the first `Status: timeout`, in a second environment, so expect the overlap. While it runs, the gate is held: `prewarm()` on that media and pipeline reports `RESIZE_ENQUEUE_LOCK_CONTENDED` | The log: `START` and `REPORT` by request id. `prewarm()`'s `issues` | Adoption failed: check IAM |
 | C6 | `aws lambda update-event-source-mapping --uuid "$UUID" --batch-size 3 --maximum-batching-window-in-seconds 1`, wait for `State` to read `Enabled`, then three tasks together with `aws sqs send-message-batch`: two good, one failing. Send three more if their lines do not fall in one `START`/`REPORT`. Set it back to batch size 1, window 0 | Only the failed record comes back: its task's line repeats, and the other two appear once. Count the row only when the three tasks' lines fall in one `START`/`REPORT`: the same result at batch size 1 tests nothing, and no AWS page says when a new batch size starts | The log: `resize: task …` by media, between one `START` and its `REPORT` | Check `itemIdentifier` |
 | C7 | Remove the setting with `--function-response-types '[]'`, repeat C2, and put it back | Message gone after the first failure, with its line still saying `retrying in 5000 ms`, confirming the trap in the docs | The log: one `START` for it. The queue reads 0, and so does the dead-letter queue | Update the docs with what you see |
 | C8 | One 12 MP JPEG, one SVG | Both render. Note `Init Duration` and `Max Memory Used` | The media's rows, `REPORT` | SVG: capture the error; document rasterising elsewhere, or drop SVG on Lambda |
 | C9 | Drop the scaling config for this row, as `MaximumConcurrency` caps the burst and nothing would throttle: `--scaling-config '{}'`, then `aws lambda put-function-concurrency --function-name resize-check --reserved-concurrent-executions 2`. Lower the visibility to the function timeout, so a throttled receive costs 120 s, not 720 s: `aws sqs set-queue-attributes --queue-url "$QUEUE_URL" --attributes VisibilityTimeout=120`. Run `prewarm()` on 300 new media, as a repeated media renders nothing: tasks of about 5 s, 2 at a time, drain in about 750 s, past the 5 × 120 s a task needs to die unrun. Undo all three, with the visibility back at 720 | `Throttles` above 0 and a drain over 600 s, or the row tested nothing: send more. No `RESIZE_TASK_MAX_ATTEMPTS` on tasks that never ran, and no new message in the dead-letter queue, which SQS would move there with no line. Note the highest receive count: it is the margin left | `Throttles` in `AWS/Lambda` by `FunctionName`. The queue: the drain, and `$DEAD_URL`. The log: `is dead` lines, and the highest `attempt n` | Raise `maxAttempts`, or document `MaximumConcurrency` only |
 | C10 | Invoke, wait 20 minutes, invoke again | The frozen Mongo connection recovers without a failed task. Count the row only when the second invocation's `REPORT` is in the first's log stream, the same execution environment: no `Init Duration` proves less, as AWS says an environment may be initialized ahead of its invocation. Otherwise shorten the gap and note the longest one that kept the environment | The log: the stream name `aws logs tail` prints beside each `REPORT`, and no `failed` line | Tune `maxIdleTimeMS`; document it |
-| C11 | The task's JSON with pipeline `hang`, on a new media | `REPORT` ends about 2 s before the timeout with no `Status: timeout`, a `had not settled` line, the record back after its backoff, and no harm when the frozen step resumes | The log | Check that an async handler's return ends the invocation |
+| C11 | Queue profile `hanging`, on a new media | `REPORT` ends about 2 s before the timeout with no `Status: timeout`, a `had not settled` line, the record back after its backoff, and no harm when the frozen step resumes | The log | Check that an async handler's return ends the invocation |
 | C12 | Function timeout 3 s, Lambda's default, with the queue's visibility timeout at 18 s for this run | An `error` line naming the first record on each delivery, nothing rendered, deliveries about 18 s apart (a record not started gets no visibility call), then dead with `RESIZE_TASK_MAX_ATTEMPTS` at the sixth delivery | The log: `was not started`, `START` times, `is dead` | Check the receive count reaches the handler |
 | C13 | A function in a VPC with no NAT and no endpoint, with Mongo reachable from the VPC: the guide's handler connects at import, so with Mongo unreachable the expected line never appears | An `error` naming the route to SQS on each delivery, and no task run. Note how long one delivery takes | The log: `had not answered`, and `REPORT`'s `Duration` | Set a shorter request timeout on the SDK client, and document it |
 | C14 | In C10's second invocation, watch the first SQS and S3 calls after the thaw. Count it only as C10 counts | No failed task from a stale socket: the SDK retries | The log: the second `REPORT` in the first's log stream, and no `failed` line | Document it |
@@ -333,7 +342,7 @@ The per-task line reads `resize: task … of media … in … ms (… attempt n,
 | C18 | SQS's 12 h limit, which counts from the receipt. With `leaseMs: 43200000` on the queue's entry, one good task. Then, with the trigger off (`--no-enabled`): `aws sqs send-message`, `aws sqs receive-message`, wait a minute, and `aws sqs change-message-visibility --visibility-timeout` with its receipt, 43200 and then 39600. AWS's page counts the 12 h from when the message is "first received", so if you can leave it 11 h, ask 39600, receive it again after they pass, and ask 39600 once more. Delete it, and turn the trigger on | The capped adoption is accepted: previews stored, no `lost its receipt` line. At the prompt, 39600 is accepted, and 43200 is refused, with the code `isLostReceipt` reads as a lost receipt (`InvalidParameterValue`), which AWS's page does not name. On the second receive 39600 is accepted too, so each receive starts its own 12 h, as the cap assumes | The log, the media's row, the CLI's answer | Lower the cap in `src/delivery.ts`. A different code, or 43200 accepted: note it in the README's settings table |
 | C19 | What a redrive does to the receive count, which AWS's pages do not state. With the trigger off, `aws sqs start-message-move-task --source-arn "$DEAD_ARN" --destination-arn "$QUEUE_ARN"`, for one body SQS moved and one the module wrote (C3): with no destination, AWS fails a message written with `SendMessage` as `CouldNotDetermineMessageSource`. Wait for `aws sqs list-message-move-tasks --source-arn "$DEAD_ARN"` to read `COMPLETED`, then `aws sqs receive-message --queue-url "$QUEUE_URL" --attribute-names ApproximateReceiveCount`. AWS says each is a new message, with a new ID, enqueue time and retention period | The move task reads `COMPLETED`, with both moved. 1 on the first receive, so a redriven task gets all its attempts: the README can then offer a redrive beside `prewarm()`. Delete both, and turn the trigger on | The CLI's answers: `Results[0].Status`, `FailureReason` and `ApproximateNumberOfMessagesMoved`, then `Attributes.ApproximateReceiveCount` | Anything above 1: say in `How a record ends` that a redriven task starts that far along, and keep `prewarm()` as the way |
 
-## 6. The owner's checks for 0.5.0
+## 6. Deployment checks
 
 Nothing below can run in CI or in a build. Each was left out of the build, not skipped silently.
 
@@ -350,16 +359,16 @@ against moto and SeaweedFS. Real S3 is checked by the owner on the first deploym
       worker. Not run for 0.4.0; the owner checks it on the first deployment. On 2026-11-14 the
       published 0.4.0 passed it against two local emulators, moto and SeaweedFS (MinIO's images
       can no longer be pulled). It passed with keys holding a space, `+`, `%` and non-ASCII
-      letters, through a worker, eager `generate()`, signed URLs and seven documented refusals.
+      letters, through a worker, inline `ensure`, signed URLs and seven documented refusals.
       An emulator cannot show what real AWS adds:
       - virtual-hosted URLs;
       - IAM, where a missing key reads as `AccessDenied` without `s3:ListBucket`, so
         `adoptOriginal` gives `RESIZE_ORIGINAL_DOWNLOAD_FAILED`, not `RESIZE_STORAGE_NOT_FOUND`;
       - Block Public Access refusing the public bucket's policy;
       - throttling and latency.
-- [ ] **Real S3 cleanup (0.5.0):** a replaced preview deleted under a role with `s3:DeleteObject`
-      on `bucketPublic`; under a role without it, a `warn`, the file stays, and `generate()`
-      returns its ref in `undeleted`.
+- [ ] **Real S3 cleanup** with a due retired preview. With `s3:DeleteObject` on `bucketPublic`,
+      `drainCleanup` deletes the object. Without delete permission the ref appears in `failed`
+      and stays in the cleanup list for a retry.
 - [ ] **Real S3 `deleteMedia()` (0.5.0):** `originals: 'delete'` deletes the original from
       `bucketPrivate`.
 - [ ] **`cacheControl` through the CDN (0.5.0):** the header the CDN in front of `bucketPublic`

@@ -9,10 +9,8 @@
 // defined shape — reshape only fields YOU add, never the module-owned ones.
 import type {
   GetModelTypeFromClass,
-  TsTypeOverride,
 } from '@adaptivestone/framework/modules/BaseModel.js';
 import { BaseModel } from '@adaptivestone/framework/modules/BaseModel.js';
-import type { Filters } from '@adaptivestone/framework-module-resize';
 
 export default class ResizeTask extends BaseModel {
   // Overridable populate-ref target: `modelSchema` reads `this.fileRef`, so re-pointing fileId at
@@ -37,18 +35,15 @@ export default class ResizeTask extends BaseModel {
       active: { type: Boolean, default: false },
       // A dead task keeps the gate until then.
       cooldownUntil: { type: Date },
-      // The REQUESTED variants to generate (NOT the full stored Preview — the worker computes
-      // key/dims/contentType and $pushes those to the media doc).
+      // Profile names, recipes and source revisions consumed by the worker.
       previews: [
         {
+          profile: { type: String, required: true },
           sizeKey: { type: String, required: true },
-          filters: { type: 'Mixed' } as {
-            type: 'Mixed';
-          } & TsTypeOverride<Filters>,
-          requestedWidth: { type: Number },
-          requestedHeight: { type: Number },
           format: { type: String, required: true },
-          fit: { type: Boolean },
+          recipe: { type: String, required: true },
+          sourceRevision: { type: String, required: true },
+          generation: { type: String, required: true },
         },
       ],
       status: {
@@ -59,6 +54,7 @@ export default class ResizeTask extends BaseModel {
       // Capped by the queue's maxAttempts (`queues.<name>.maxAttempts` in src/config/resize.ts),
       // then dead-lettered.
       attempts: { type: Number, default: 0 },
+      demandVersion: { type: Number, default: 0 },
       // When the task may next be claimed: now for a new or released task, the retry time after
       // a failure, the end of the lease while a worker holds it. Claims take the earliest.
       availableAt: { type: Date, default: Date.now },

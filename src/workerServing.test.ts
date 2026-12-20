@@ -34,6 +34,7 @@ const silentLogger = { info() {}, warn() {}, error() {} };
 
 const make = (options: Partial<ResizerOptions>): Resizer =>
   new Resizer({
+    register: true,
     config: makeImageConfig(),
     storage: memoryStorage().storage,
     media: fakeMedia(),

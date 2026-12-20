@@ -1,7 +1,7 @@
 // Whether a stored preview row still matches its original and the current settings. A row is fresh
 // only when both signatures it recorded equal what the writer would record now; a row missing
 // either one is stale. The expected values follow the writer's recipe exactly, so the read path,
-// eager generate and the worker agree on every row. Pure: no I/O, no Sharp.
+// inline rendering and the worker agree on every row. Pure: no I/O, no Sharp.
 import { previewOrigin } from './signatures.ts';
 import type { Original, Preview } from './types.d.ts';
 
@@ -31,7 +31,9 @@ export function expectedOrigin(
     return undefined;
   }
   const d = dims ?? storedDims(original);
-  return d === undefined ? undefined : previewOrigin(original.storageRef, d);
+  return d === undefined
+    ? undefined
+    : previewOrigin(original.storageRef, d, original.sourceRevision);
 }
 
 /**

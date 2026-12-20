@@ -1,6 +1,6 @@
 // Named pipeline types: the per-media-type pixel work. Both kinds of step work on raw pixels (a
 // `Raster`), so host code never depends on the image engine: a step may use any library, or none.
-import type { MediaLike, MissingPreview } from '../types.d.ts';
+import type { MediaLike, ProfileVariant } from '../types.d.ts';
 import type { Raster, SourceInfo } from './decoder.ts';
 
 /**
@@ -18,7 +18,7 @@ export type BeforeStep = (
     ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * `generate()` and under push delivery.
+     * inline generation and under push delivery.
      */
     signal?: AbortSignal;
   },
@@ -27,7 +27,8 @@ export type BeforeStep = (
 /**
  * Runs once per variant, after the resize and before the encode, on one frame of that size's pixels
  * (upright, 8-bit sRGB), and resolves with one frame. The raster is the step's own copy, so it may
- * write to it. `variant` carries `filters` and `fit`. `rasterToSharp` / `sharpToRaster` wrap a step
+ * write to it. `variant` carries the compiled profile's name, geometry, format and recipe.
+ * `rasterToSharp` / `sharpToRaster` wrap a step
  * written with Sharp, whatever the engine: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`,
  * and `rasterToSharp` puts `limits.processingTimeoutSeconds` on a chain from this raster or one made
  * from it through `sharpToRaster` (the chain's own `.timeout()` replaces it, and a raster read back
@@ -36,31 +37,27 @@ export type BeforeStep = (
 export type VariantStep = (
   raster: Raster,
   meta: {
-    variant: MissingPreview;
+    variant: ProfileVariant;
     media: MediaLike;
     source: SourceInfo;
     ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * `generate()` and under push delivery.
+     * inline generation and under push delivery.
      */
     signal?: AbortSignal;
   },
 ) => Raster | Promise<Raster>;
 
 export interface Pipeline {
-  beforeSteps?: BeforeStep[]; // async; run ONCE on the decoded source, before any resize
-  variantSteps?: VariantStep[]; // run PER variant, after resize, before encode
+  /** Runs per output format, after resizing and before encoding. */
+  steps?: VariantStep[];
+  beforeSteps?: BeforeStep[]; // run once on the decoded source, before any resize
   /**
    * Part of each preview's encodeSig: bump it when a step's output changes, and stored previews of
-   * this pipeline are regenerated on their next read.
+   * this pipeline are replaced by the next ensure or readAndQueue.
    */
   version?: string;
-  /**
-   * `false`: a stale stored preview of this pipeline is never served. Its cell is missing until the
-   * read finds a fresh row for it: queued through `beforeEnqueue` and listed in `decision.missing`.
-   * A row stale for any reason is hidden (another original, other image settings, another
-   * `version`, or a row the read cannot prove fresh). Default `true`; only `false` hides.
-   */
+  /** False overrides the profile's opt-in for stale previews after quality-only changes. */
   serveStale?: boolean;
 }

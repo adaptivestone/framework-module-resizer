@@ -29,6 +29,7 @@ import {
 } from './resizer.ts';
 import { markUnavailable, RoutingTaskQueue } from './routing.ts';
 import {
+  docMedia,
   fakeMedia,
   MemoryTaskQueue,
   memoryLocks,
@@ -36,12 +37,22 @@ import {
   PlainTaskQueue,
   recordingMetrics,
 } from './testHelpers/fakes.ts';
-import { stampFresh } from './testHelpers/fresh.ts';
 import {
   makeImageConfig,
   makeResizeConfig,
 } from './testHelpers/resizeConfig.ts';
-import type { MissingPreview, SizeInput } from './types.d.ts';
+
+const profiles = {
+  card: {
+    geometry: { mode: 'cover', width: 10, height: 10 },
+    formats: ['webp'],
+  },
+} as const;
+const source = () => ({
+  id: 'm1',
+  original: { storageRef: 'original', sourceRevision: 'a' },
+  previews: [],
+});
 
 // ---------------------------------------------------------------------------
 // Fakes. The Resizer stores passed driver references verbatim (identity checks);
@@ -211,7 +222,7 @@ describe('Resizer constructor — driver wiring', () => {
       .toBuffer();
     const ran: string[] = [];
     const photo: Pipeline = {
-      variantSteps: [
+      steps: [
         async (img) => {
           ran.push('photo');
           return img;
@@ -225,75 +236,17 @@ describe('Resizer constructor — driver wiring', () => {
         publicUrl: () => '',
       },
       pipelines: { photo },
+      media: docMedia(new Map([['m1', source()]])),
+      profiles: { card: { ...profiles.card, pipeline: 'photo' } },
+      hooks: { onPreviewGenerated: (row) => ran.push(row.format) },
     });
+    r.hook('onPreviewGenerated', (row) => ran.push(row.sizeKey));
     assert.equal(r.hasPipeline('photo'), true);
-    const { created } = await r.generate({
-      media: { id: 'm1', original: { storageRef: { key: 'o' } }, previews: [] },
-      sizes: [{ width: 4, height: 4 }],
-      formats: ['jpeg'],
-      pipeline: 'photo',
-      persist: false,
-    });
-    assert.equal(created.length, 1);
-    assert.deepEqual(ran, ['photo']);
-  });
-
-  // The media has no previews, so every size the taps return is missing.
-  const unrendered = { id: 'm1', previews: [] };
-
-  test('seeds hooks from options — single fn form threads through resolve', async () => {
-    installFakeApp();
-    const r = new FrameworkResizer({
-      ...baseOpts(),
-      hooks: {
-        resolveSizes: (sizes: SizeInput[]) => [
-          ...sizes,
-          { width: 10, height: 10 },
-        ],
-      },
-    });
-    const { decision } = await r.resolve({
-      media: unrendered,
-      sizes: [],
-      formats: ['jpeg'],
-    });
-    assert.deepEqual(
-      decision.missing.map((v) => v.sizeKey),
-      ['10x10'],
-    );
-  });
-
-  test('seeds hooks from options — array form runs every tap in order', async () => {
-    installFakeApp();
-    const r = new FrameworkResizer({
-      ...baseOpts(),
-      hooks: {
-        resolveSizes: [
-          (sizes: SizeInput[]) => [...sizes, { width: 10, height: 10 }],
-          async (sizes: SizeInput[]) =>
-            sizes.map((s) => ({
-              width: (s.width ?? 0) * 2,
-              height: (s.height ?? 0) * 2,
-            })),
-        ],
-      },
-    });
-    const { decision } = await r.resolve({
-      media: unrendered,
-      sizes: [],
-      formats: ['jpeg'],
-    });
-    // Added, then doubled.
-    assert.deepEqual(
-      decision.missing.map((v) => v.sizeKey),
-      ['20x20'],
-    );
+    const [result] = await r.ensure('m1', ['card'], { mode: 'inline' });
+    assert.equal(result.status, 'created');
+    assert.deepEqual(ran, ['photo', 'webp', '@card']);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Named registry: several Resizers per process, one per name
-// ---------------------------------------------------------------------------
 
 describe('drivers given as functions', () => {
   const silent = { info() {}, warn() {}, error() {} };
@@ -427,19 +380,6 @@ describe('drivers given as functions', () => {
     assert.equal(reads, 2);
   });
 
-  test('resolve() returns the safe empty decision when a lazy config fails to validate', async () => {
-    const r = new Resizer({
-      logger: silent,
-      storage: fakeStorage(),
-      media: fakeMedia(),
-      config: () => ({ ...makeImageConfig(), upload: null }) as never,
-    });
-    assert.deepEqual(
-      await r.resolve({ media: { id: 'm1' }, sizes: [{ width: 10 }] }),
-      { decision: { ready: [], missing: [] }, output: undefined },
-    );
-  });
-
   test('a failed lazy task queue stays not ready until it loads', async () => {
     let taskCalls = 0;
     const tasks = new MemoryTaskQueue();
@@ -493,10 +433,10 @@ describe('drivers given as functions', () => {
     );
   });
 
-  test('resolve() and prewarm() never throw when loading fails; generate() rejects', async () => {
-    const errors: unknown[][] = [];
+  test('sync reads require ready, and lazy setup failures reject the call', async () => {
     const r = new Resizer({
-      logger: { ...silent, error: (...args: unknown[]) => errors.push(args) },
+      profiles,
+      logger: silent,
       media: fakeMedia(),
       storage: async () => {
         throw new ResizeConfigError('no storage configured', {
@@ -504,20 +444,15 @@ describe('drivers given as functions', () => {
         });
       },
     });
-    const media = { id: 'm1', original: { storageRef: { key: 'k' } } };
-    const sizes = [{ width: 10, height: 10 }];
-    const { decision, output } = await r.resolve({ media, sizes });
-    assert.deepEqual(decision, { ready: [], missing: [] });
-    assert.equal(output, undefined);
-    const result = await r.prewarm({ media, sizes });
-    assert.equal(result.status, 'incomplete');
-    assert.equal(result.issues[0].retryable, false);
-    assert.ok(errors.length >= 2);
-    await assert.rejects(
-      () => r.generate({ media, sizes }),
-      (err: unknown) =>
-        err instanceof ResizeConfigError && err.code === 'TEST_NO_STORAGE',
-    );
+    assert.throws(() => r.read(source(), ['card']), {
+      code: 'RESIZE_NOT_READY',
+    });
+    await assert.rejects(r.readAndQueue(source(), ['card']), {
+      code: 'TEST_NO_STORAGE',
+    });
+    await assert.rejects(r.ensure('m1', ['card'], { mode: 'inline' }), {
+      code: 'TEST_NO_STORAGE',
+    });
   });
 });
 
@@ -673,28 +608,10 @@ describe('ports', () => {
     assert.deepEqual(listResizers(), []);
   });
 
-  test('verify() rejects a media store without replacePreviews', async () => {
-    let storeVerified = 0;
-    // A custom store written before replacePreviews existed.
-    const media = {
-      loadMedia: async () => null,
-      appendPreviews: async (_id: string, previews: unknown[]) => previews,
-      verify: () => {
-        storeVerified += 1;
-      },
-    } as unknown as MediaStore;
+  test('rejects a store lacking atomic writes at startup', async () => {
+    const media = { loadMedia: async () => null } as unknown as MediaStore;
     const r = new Resizer({ logger: silent, storage, media });
-    await r.ready();
-    await assert.rejects(
-      () => r.verify(),
-      (e: unknown) =>
-        e instanceof ResizeSetupError &&
-        e.code === 'RESIZE_MEDIA_REPLACE_MISSING' &&
-        e.message ===
-          'resize: the media store has no replacePreviews(mediaId, identities, rows) — a custom MediaStore needs it since 0.3.0',
-    );
-    // Checked after the store's own verify().
-    assert.equal(storeVerified, 1);
+    await assert.rejects(r.verify(), { code: 'RESIZE_MEDIA_COMMIT_MISSING' });
   });
 
   test('a task queue with gatesByTask needs no locks; one without is RESIZE_LOCKS_REQUIRED from verify()', async () => {
@@ -774,215 +691,27 @@ describe('ports', () => {
   });
 });
 
-describe('a task queue the Resizer cannot use', () => {
-  const png = sharp({
-    create: { width: 40, height: 30, channels: 3, background: '#ff0000' },
-  })
-    .png()
-    .toBuffer();
-  // One stored preview (10x10 webp); 20x20 is missing.
-  const media = () => ({
-    id: 'm1',
-    original: { storageRef: { key: 'o' } },
-    previews: [
-      {
-        storageRef: { key: 'p10' },
-        sizeKey: '10x10',
-        format: 'webp',
-        contentType: 'image/webp',
-      },
-    ],
+test('queue timing failures leave reads usable and dispatch recovers on the next request', async () => {
+  const tasks = new MemoryTaskQueue();
+  let timing = { maxAttempts: 0 };
+  tasks.getTiming = () => timing as never;
+  const r = new Resizer({
+    profiles,
+    storage: fakeStorage(),
+    media: fakeMedia(),
+    tasks,
+    logger: { info() {}, warn() {}, error() {} },
   });
-  const sizes = [
-    { width: 10, height: 10 },
-    { width: 20, height: 20 },
-  ];
-
-  /**
-   * The read path serves what is stored and queues nothing, uploads and eager generate() work,
-   * prewarm() reports the failure, verify() rejects with it, and it is logged once, not per call:
-   * by default when the Resizer starts, or with the message `logged` says.
-   */
-  async function assertDegraded(
-    parts: Pick<ResizerOptions, 'locks' | 'tasks'>,
-    tasks: MemoryTaskQueue | PlainTaskQueue,
-    failed: (e: unknown) => boolean,
-    logged = /cannot use its task queue/,
-  ) {
-    const errors: unknown[][] = [];
-    const body = await png;
-    const r = new Resizer({
-      config: makeImageConfig({ formats: ['webp'] }),
-      logger: {
-        info() {},
-        warn() {},
-        error: (...args: unknown[]) => {
-          errors.push(args);
-        },
-      },
-      storage: {
-        download: async () => body,
-        upload: async ({ key }) => ({ key }),
-        publicUrl: (ref) => `https://cdn/${(ref as { key: string }).key}`,
-      },
-      media: fakeMedia(),
-      ...parts,
-    });
-    await r.ready();
-    // This test's media: the original's size, and its stored preview signed as the worker signs it.
-    const seeded = () =>
-      stampFresh(
-        {
-          ...media(),
-          original: { storageRef: { key: 'o' }, width: 40, height: 30 },
-        },
-        { config: r.config },
-      );
-    for (let read = 0; read < 2; read += 1) {
-      const { decision } = await r.resolve({ media: seeded(), sizes });
-      assert.deepEqual(
-        decision.ready.map((entry) => entry.url),
-        ['https://cdn/p10'],
-      );
-      assert.deepEqual(
-        decision.missing.map((variant) => variant.sizeKey),
-        ['20x20'],
-      );
-    }
-    assert.deepEqual(tasks.added, []);
-    const original = await r.uploadOriginal({ body, visibility: 'private' });
-    assert.equal(original.format, 'png');
-    const { created } = await r.generate({
-      media: seeded(),
-      sizes,
-      persist: false,
-    });
-    assert.deepEqual(
-      created.map((preview) => preview.sizeKey),
-      ['20x20'],
-    );
-    const result = await r.prewarm({ media: seeded(), sizes });
-    assert.equal(result.status, 'incomplete');
-    assert.deepEqual(
-      result.requested.map((variant) => variant.sizeKey),
-      ['10x10', '20x20'],
-    );
-    assert.deepEqual(
-      result.ready.map((variant) => variant.sizeKey),
-      ['10x10'],
-    );
-    assert.deepEqual(
-      result.unconfirmed.map((variant) => variant.sizeKey),
-      ['20x20'],
-    );
-    assert.equal(result.issues.length, 1);
-    assert.equal(result.issues[0].code, 'RESIZE_ENQUEUE_INTERNAL_ERROR');
-    assert.equal(result.issues[0].retryable, false);
-    assert.deepEqual(
-      result.issues[0].previews.map((variant) => variant.sizeKey),
-      ['20x20'],
-    );
-    assert.deepEqual(tasks.added, []);
-    await assert.rejects(() => r.verify(), failed);
-    await assert.rejects(() => r.verify(), failed);
-    assert.equal(errors.length, 1, 'logged once');
-    assert.match(String(errors[0][0]), logged);
-    assert.ok(failed(errors[0][1]));
-    return result;
-  }
-
-  test('invalid queue timing: reads serve stored previews, uploads and generate() work, prewarm() reports it, verify() rejects', async () => {
-    const tasks = new MemoryTaskQueue({ timing: { leaseMs: 0 } });
-    // Timing is a check of the queue name, not of the Resizer's start: the Dispatcher logs it once
-    // per queue name, on the first read.
-    const result = await assertDegraded(
-      { tasks, locks: memoryLocks() },
-      tasks,
-      (e: unknown) =>
-        e instanceof ResizeConfigError &&
-        e.code === 'RESIZE_CONFIG_QUEUE_LEASE_INVALID',
-      /cannot queue to 'default': its timing is invalid/,
-    );
-    assert.match(result.issues[0].message, /leaseMs/);
-  });
-
-  test('a task queue without gatesByTask and without locks: the same, and verify() is RESIZE_LOCKS_REQUIRED', async () => {
-    const tasks = new PlainTaskQueue();
-    const result = await assertDegraded(
-      { tasks },
-      tasks,
-      (e: unknown) =>
-        e instanceof ResizeSetupError &&
-        e.code === 'RESIZE_LOCKS_REQUIRED' &&
-        /SqsTaskQueue/.test(e.message) &&
-        /FrameworkResizer/.test(e.message) &&
-        /mongoParts/.test(e.message),
-    );
-    assert.match(result.issues[0].message, /no `locks`/);
-  });
-
-  test('a queue timing that becomes valid is used from the next call; an invalid timing is logged once per queue name', async () => {
-    let timing: Record<string, unknown> = { leaseMs: 0 };
-    const tasks = new MemoryTaskQueue();
-    tasks.getTiming = () => timing as never;
-    const errors: unknown[][] = [];
-    const r = new Resizer({
-      config: makeImageConfig({ formats: ['webp'] }),
-      logger: {
-        info() {},
-        warn() {},
-        error: (...args: unknown[]) => {
-          errors.push(args);
-        },
-      },
-      storage: {
-        download: async () => Buffer.alloc(0),
-        upload: async ({ key }) => ({ key }),
-        publicUrl: (ref) => `https://cdn/${(ref as { key: string }).key}`,
-      },
-      media: fakeMedia(),
-      locks: memoryLocks(),
-      tasks,
-    });
-    await r.ready();
-    await r.ready();
-    // Building the Dispatcher reads no timing, so the first value is never read.
-    assert.equal(errors.length, 0);
-    // This test's media: the original's size, and its stored preview signed as the worker signs it.
-    const seeded = () =>
-      stampFresh(
-        {
-          ...media(),
-          original: { storageRef: { key: 'o' }, width: 64, height: 48 },
-        },
-        { config: r.config },
-      );
-    timing = { maxAttempts: 0 };
-    await r.resolve({ media: seeded(), sizes });
-    await r.resolve({ media: seeded(), sizes });
-    assert.equal(errors.length, 1, 'logged once per queue name');
-    assert.match(
-      String(errors[0][0]),
-      /cannot queue to 'default': its timing is invalid/,
-    );
-    assert.ok(errors[0][1] instanceof ResizeConfigError);
-    assert.match((errors[0][1] as Error).message, /maxAttempts/);
-    assert.deepEqual(tasks.added, []);
-    timing = {};
-    const { decision } = await r.resolve({ media: seeded(), sizes });
-    assert.deepEqual(
-      decision.missing.map((variant) => variant.sizeKey),
-      ['20x20'],
-    );
-    // Read through a call: the deepEqual(tasks.added, []) above narrowed `tasks.added` to never[].
-    const added = () => tasks.added;
-    assert.deepEqual(
-      added().map((task) => task.previews.map((v) => v.sizeKey)),
-      [['20x20']],
-    );
-    await r.verify();
-    assert.equal(errors.length, 1);
-  });
+  await assert.rejects(r.verify(), ResizeConfigError);
+  const { view, demand } = await r.readAndQueue(source(), ['card']);
+  assert.equal(view[0].status, 'missing');
+  assert.equal(demand[0].status, 'unconfirmed');
+  assert.equal(tasks.added.length, 0);
+  timing = { maxAttempts: 3 };
+  await r.verify();
+  const next = await r.readAndQueue(source(), ['card']);
+  assert.equal(next.demand[0].status, 'accepted');
+  assert.equal(tasks.added.length, 1);
 });
 
 describe('a Resizer on a router', () => {
@@ -991,6 +720,7 @@ describe('a Resizer on a router', () => {
     over: Partial<ResizerOptions> = {},
   ) =>
     new Resizer({
+      profiles,
       config: makeImageConfig({ formats: ['webp'] }),
       logger: { info() {}, warn() {}, error() {} },
       storage: fakeStorage(),
@@ -1000,7 +730,7 @@ describe('a Resizer on a router', () => {
     });
   const cold = {
     id: 'm1',
-    original: { storageRef: { key: 'o' } },
+    original: { storageRef: { key: 'o' }, sourceRevision: 'a' },
     previews: [],
   };
   const locksRequired = (e: unknown) =>
@@ -1015,11 +745,8 @@ describe('a Resizer on a router', () => {
     const routes = { default: memory, bulk: plain };
     const own = routed(new RoutingTaskQueue(routes));
     await own.verify();
-    const result = await own.prewarm({
-      media: cold,
-      sizes: [{ width: 10, height: 10 }],
-    });
-    assert.equal(result.status, 'accepted');
+    const { demand } = await own.readAndQueue(cold, ['card']);
+    assert.equal(demand[0].status, 'accepted');
     assert.equal(memory.added.length, 1);
     const onPlain = routed(new RoutingTaskQueue(routes), {
       name: 'bulk',
@@ -1092,12 +819,8 @@ describe('a Resizer on a router', () => {
       resetResizerForTests();
       const r = routed(router);
       await assert.rejects(() => r.verify(), leaseInvalid);
-      const result = await r.prewarm({
-        media: cold,
-        sizes: [{ width: 10, height: 10 }],
-        queue: 'bulk',
-      });
-      assert.equal(result.status, 'accepted');
+      const { demand } = await r.readAndQueue(cold, ['card'], 'bulk');
+      assert.equal(demand[0].status, 'accepted');
       assert.equal(bulk.added.length, i + 1);
     }
   });
@@ -1140,19 +863,19 @@ describe('coordination', () => {
   const silent = { info() {}, warn() {}, error() {} };
   const media = () => ({
     id: 'm1',
-    original: { storageRef: { key: 'o' } },
+    original: { storageRef: { key: 'o' }, sourceRevision: 'a' },
     previews: [],
   });
-  const sizes = [{ width: 20, height: 20 }];
   const invalidCooldown = (e: unknown) =>
     e instanceof ResizeConfigError &&
     e.code === 'RESIZE_CONFIG_COORDINATION_INVALID' &&
     /cooldownMs/.test(e.message);
 
-  test('a bad coordination degrades like a bad queue: ready() resolves, verify() rejects, resolve() queues nothing, prewarm() reports it', async () => {
+  test('a bad coordination degrades like a bad queue: ready() resolves, verify() rejects, readAndQueue reports unconfirmed demand', async () => {
     const errors: unknown[][] = [];
     const tasks = new MemoryTaskQueue();
     const r = new Resizer({
+      profiles,
       config: makeImageConfig({ formats: ['webp'] }),
       logger: {
         info() {},
@@ -1169,18 +892,9 @@ describe('coordination', () => {
     });
     await r.ready();
     await assert.rejects(() => r.verify(), invalidCooldown);
-    const { decision } = await r.resolve({ media: media(), sizes });
-    assert.deepEqual(
-      decision.missing.map((variant) => variant.sizeKey),
-      ['20x20'],
-    );
-    assert.equal(tasks.added.length, 0);
-    const result = await r.prewarm({ media: media(), sizes });
-    assert.equal(result.status, 'incomplete');
-    assert.equal(result.issues.length, 1);
-    assert.equal(result.issues[0].code, 'RESIZE_ENQUEUE_INTERNAL_ERROR');
-    assert.equal(result.issues[0].retryable, false);
-    assert.match(result.issues[0].message, /cooldownMs/);
+    const { view, demand } = await r.readAndQueue(media(), ['card']);
+    assert.equal(view[0].status, 'missing');
+    assert.equal(demand[0].status, 'unconfirmed');
     assert.equal(tasks.added.length, 0);
     assert.equal(errors.length, 1, 'logged once');
     assert.match(String(errors[0][0]), /cannot use its task queue/);
@@ -1189,6 +903,7 @@ describe('coordination', () => {
 
   test("a gateTtlMs below the task queue's lease is fine (a database queue with a long lease needs no coordination)", async () => {
     const r = new Resizer({
+      profiles,
       logger: silent,
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -1203,6 +918,7 @@ describe('coordination', () => {
   test('coordination given as a function is read once, when the task queue is set up; an eager-only Resizer never reads it', async () => {
     let reads = 0;
     const r = new Resizer({
+      profiles,
       logger: silent,
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -1216,8 +932,8 @@ describe('coordination', () => {
     assert.equal(reads, 0);
     await r.ready();
     assert.equal(reads, 1);
-    await r.resolve({ media: media(), sizes });
-    await r.prewarm({ media: media(), sizes });
+    await r.readAndQueue(media(), ['card']);
+    await r.readAndQueue(media(), ['card']);
     await r.verify();
     await r.ready();
     assert.equal(reads, 1);
@@ -1226,6 +942,7 @@ describe('coordination', () => {
     // Invalid, but never read: an eager-only Resizer has no task queue to coordinate.
     let eagerReads = 0;
     const eager = new Resizer({
+      profiles,
       name: 'eager',
       logger: silent,
       storage: fakeStorage(),
@@ -1236,8 +953,8 @@ describe('coordination', () => {
       },
     });
     await eager.ready();
-    await eager.resolve({ media: media(), sizes });
-    await eager.prewarm({ media: media(), sizes });
+    await eager.readAndQueue(media(), ['card']);
+    await eager.readAndQueue(media(), ['card']);
     await eager.verify();
     assert.equal(eagerReads, 0);
   });
@@ -1245,6 +962,7 @@ describe('coordination', () => {
   test('taskCoordinationOf gives the cooldown, the gate TTL and the lock store, or the defaults without a task queue', async () => {
     const locks = memoryLocks();
     const r = new Resizer({
+      profiles,
       logger: silent,
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -1264,6 +982,7 @@ describe('coordination', () => {
     assert.equal(own.locks, locks);
 
     const eager = new Resizer({
+      profiles,
       name: 'eager',
       logger: silent,
       storage: fakeStorage(),
@@ -1279,6 +998,7 @@ describe('coordination', () => {
 
     // A task queue the Resizer cannot use: the defaults, and its lock store.
     const broken = new Resizer({
+      profiles,
       name: 'broken',
       logger: silent,
       storage: fakeStorage(),
@@ -1299,6 +1019,7 @@ describe('queueName', () => {
   const silent = { info() {}, warn() {}, error() {} };
   const queued = (opts: Partial<ResizerOptions> = {}) =>
     new Resizer({
+      profiles,
       config: makeImageConfig({ formats: ['webp'] }),
       logger: silent,
       storage: fakeStorage(),
@@ -1308,21 +1029,20 @@ describe('queueName', () => {
     });
   const cold = {
     id: 'm1',
-    original: { storageRef: { key: 'o' } },
+    original: { storageRef: { key: 'o' }, sourceRevision: 'a' },
     previews: [],
   };
-  const sizes = [{ width: 10, height: 10 }];
 
   test('queueName defaults to default and names the queue of every task', async () => {
     const own = new MemoryTaskQueue();
     const plain = queued({ tasks: own });
     assert.equal(plain.queueName, 'default');
-    await plain.resolve({ media: cold, sizes });
+    await plain.readAndQueue(cold, ['card']);
     assert.equal(own.added[0].queue, 'default');
     const bulkTasks = new MemoryTaskQueue();
     const bulk = queued({ name: 'b', queueName: 'bulk', tasks: bulkTasks });
-    await bulk.resolve({ media: cold, sizes });
-    await bulk.prewarm({ media: { ...cold, id: 'm2' }, sizes });
+    await bulk.readAndQueue(cold, ['card']);
+    await bulk.readAndQueue({ ...cold, id: 'm2' }, ['card']);
     assert.deepEqual(
       bulkTasks.added.map((task) => task.queue),
       ['bulk', 'bulk'],
@@ -1351,7 +1071,7 @@ describe('queueName', () => {
     assert.equal(calls, 0);
     await lazy.ready();
     assert.equal(lazy.queueName, 'bulk');
-    await lazy.resolve({ media: cold, sizes });
+    await lazy.readAndQueue(cold, ['card']);
     await lazy.ready();
     assert.equal(calls, 1);
     assert.equal(tasks.added[0].queue, 'bulk');
@@ -1506,7 +1226,7 @@ describe('Resizer registry', () => {
     });
     assert.equal(r.name, 'default');
     assert.equal(r.media, media);
-    assert.equal(getResizer(), r);
+    assert.deepEqual(listResizers(), []);
   });
 
   test('a core Resizer requires a media store but not a task queue; config defaults', () => {
@@ -1553,78 +1273,6 @@ describe('Resizer registry', () => {
 // (Type-level enforcement is compile-only; test files are excluded from tsc, so these
 //  assert the RUNTIME contract with correctly-typed signatures.)
 // ---------------------------------------------------------------------------
-
-describe('typed hooks', () => {
-  test('a correctly-typed constructor hook + late .hook() both run through the bus', async () => {
-    installFakeApp();
-    const injected: SizeInput = { width: 10, height: 10 };
-    const r = new FrameworkResizer({
-      ...baseOpts(),
-      hooks: {
-        resolveSizes: (sizes: SizeInput[]) => [...sizes, injected],
-      },
-    });
-    // A second, late tap over the SAME name — typed (missing: MissingPreview[]).
-    let seenMissing: MissingPreview[] | undefined;
-    r.hook('beforeEnqueue', (missing: MissingPreview[]) => {
-      seenMissing = missing;
-      return missing;
-    });
-    const { decision } = await r.resolve({
-      media: { id: 'm1', previews: [] },
-      sizes: [],
-      formats: ['webp'],
-    });
-    const expected: MissingPreview[] = [
-      {
-        sizeKey: '10x10',
-        format: 'webp',
-        requestedWidth: 10,
-        requestedHeight: 10,
-      },
-    ];
-    assert.deepEqual(seenMissing, expected);
-    assert.deepEqual(decision.missing, expected);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Read/eager stubs — resolve landed in build step 5; generate lands in step 8
-// ---------------------------------------------------------------------------
-
-describe('resolve/generate stubs', () => {
-  test('resolve delegates to the Reader (no longer a stub)', async () => {
-    installFakeApp();
-    const r = new FrameworkResizer(baseOpts());
-    const { decision, output } = await r.resolve({
-      media: {},
-      sizes: [],
-      formats: ['jpeg'],
-    });
-    assert.deepEqual(decision, { ready: [], missing: [] });
-    assert.equal(output, undefined);
-  });
-
-  test('generate is wired (no longer a stub): empty sizes → empty created', async () => {
-    // A config WITH mediaModelName so the Resizer's config validation does not throw.
-    resetAppInstance();
-    setAppInstance({
-      getConfig: () => makeResizeConfig(),
-      getModel: () => ({}),
-      logger: { info() {}, warn() {}, error() {} },
-    } as never);
-    const r = new FrameworkResizer(baseOpts());
-    const result = await r.generate({
-      media: {
-        id: 'm1',
-        original: { storageRef: { key: 'o' }, contentType: 'image/jpeg' },
-      },
-      sizes: [],
-    });
-    assert.deepEqual(result.created, []);
-    assert.equal(result.failed, 0);
-  });
-});
 
 describe('metrics', () => {
   test('metrics: the default is a LogMetrics on the Resizer logger; the option wins; resizer.metrics is that sink', async () => {
@@ -1693,6 +1341,7 @@ describe('metrics', () => {
       );
     }
     const r = new Resizer({
+      register: true,
       name: 'metered',
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -1701,203 +1350,28 @@ describe('metrics', () => {
     assert.equal(getResizer('metered'), r);
   });
 
-  test('with the default metrics, 50 warm reads write no info line until the summary', async (t) => {
-    // Restored by the test context when the test ends.
+  test('50 sync reads emit a single summary', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-    const info: unknown[] = [];
-    const logger = {
-      info: (msg: unknown) => {
-        info.push(msg);
-      },
-      warn() {},
-      error() {},
-    };
+    const info: string[] = [];
     const r = new Resizer({
-      storage: Object.assign({}, fakeStorage(), {
-        publicUrl: () => 'https://cdn/p',
-      }),
+      profiles,
       media: fakeMedia(),
-      logger,
+      storage: fakeStorage(),
+      logger: {
+        info(msg) {
+          info.push(String(msg));
+        },
+        warn() {},
+        error() {},
+      },
     });
     await r.ready();
-    const media = stampFresh(
-      {
-        id: 'm1',
-        original: { storageRef: { key: 'o' }, width: 64, height: 48 },
-        previews: [
-          {
-            storageRef: { key: 'p' },
-            contentType: 'image/webp',
-            sizeKey: '10x10',
-            format: 'webp',
-          },
-        ],
-      },
-      { config: r.config },
-    );
     for (let i = 0; i < 50; i++) {
-      const { decision } = await r.resolve({
-        media,
-        sizes: [{ width: 10, height: 10 }],
-        formats: ['webp'],
-      });
-      assert.equal(decision.ready.length, 1);
+      assert.equal(r.read(source(), ['card'])[0].status, 'missing');
     }
     assert.equal(info.length, 0);
-    t.mock.timers.tick(60_000);
-    assert.deepEqual(info, [
-      "resize: Resizer 'default' over 60 s: reads 50 (ready 50)",
-    ]);
-  });
-
-  test('resolve() on a Resizer that cannot start counts one failed read', async () => {
-    const sink = recordingMetrics();
-    const r = new Resizer({
-      storage: async () => {
-        throw new Error('storage down');
-      },
-      media: fakeMedia(),
-      metrics: sink,
-      logger: { info() {}, warn() {}, error() {} },
-      pipelines: { thumbs: {} },
-    });
-    const sizes = [{ width: 10, height: 10 }];
-    const { decision } = await r.resolve({
-      media: { id: 'm1' },
-      sizes,
-      pipeline: 'thumbs',
-    });
-    assert.deepEqual(decision, { ready: [], missing: [] });
-    await r.resolve({ media: { id: 'm1' }, sizes, pipeline: 'retired' });
-    await r.resolve(undefined as never);
-    assert.deepEqual(
-      sink.calls.map((call) => [call.name, call.labels, call.context]),
-      [
-        [
-          'resize.read',
-          { resizer: 'default', pipeline: 'thumbs', outcome: 'failed' },
-          { ready: 0, missing: 0, stale: 0 },
-        ],
-        [
-          'resize.read',
-          { resizer: 'default', pipeline: 'unregistered', outcome: 'failed' },
-          { ready: 0, missing: 0, stale: 0, pipeline: 'retired' },
-        ],
-        [
-          'resize.read',
-          { resizer: 'default', pipeline: 'default', outcome: 'failed' },
-          { ready: 0, missing: 0, stale: 0 },
-        ],
-      ],
-    );
-  });
-
-  test('resolve() on a Resizer that cannot start never throws, even when reading the options throws', async () => {
-    const sink = recordingMetrics();
-    const r = new Resizer({
-      storage: async () => {
-        throw new Error('storage down');
-      },
-      media: fakeMedia(),
-      metrics: sink,
-      logger: { info() {}, warn() {}, error() {} },
-    });
-    const opts = {
-      media: { id: 'm1' },
-      sizes: [{ width: 10, height: 10 }],
-      get pipeline(): string {
-        throw new Error('getter down');
-      },
-    };
-    const { decision } = await r.resolve(opts);
-    assert.deepEqual(decision, { ready: [], missing: [] });
-    assert.deepEqual(
-      sink.calls.map((call) => call.labels),
-      [{ resizer: 'default', pipeline: 'default', outcome: 'failed' }],
-    );
-  });
-
-  test('a Resizer that cannot start logs one line per error however many reads fail, counts every read, and serves after a later good build', async () => {
-    const errors: unknown[][] = [];
-    const sink = recordingMetrics();
-    let failure: string | undefined = 'storage down';
-    const r = new Resizer({
-      storage: async () => {
-        if (failure) {
-          throw new Error(failure);
-        }
-        return fakeStorage();
-      },
-      media: fakeMedia(),
-      metrics: sink,
-      logger: {
-        info() {},
-        warn() {},
-        error: (...args: unknown[]) => errors.push(args),
-      },
-    });
-    const resolve = () =>
-      r.resolve({ media: { id: 'm1' }, sizes: [{ width: 10, height: 10 }] });
-    const read = async () => {
-      const { decision } = await resolve();
-      assert.deepEqual(decision, { ready: [], missing: [] });
-    };
-    const logged = () => errors.map(([, err]) => (err as Error).message);
-
-    await read();
-    await read();
-    await read();
-    assert.deepEqual(logged(), ['storage down']);
-    assert.match(
-      String(errors[0][0]),
-      /the Resizer could not start .* \(logged once per Resizer and error\)$/,
-    );
-
-    // Each read builds again: another failure is news.
-    failure = 'storage still down';
-    await read();
-    await read();
-    assert.deepEqual(logged(), ['storage down', 'storage still down']);
-
-    // One seen before stays quiet.
-    failure = 'storage down';
-    await read();
-    assert.equal(errors.length, 2);
-
-    // The log is quiet, so the metric is what shows the rate.
-    const outcomes = () => sink.calls.map((call) => call.labels?.outcome);
-    assert.deepEqual(outcomes(), Array(6).fill('failed'));
-
-    // A good build ends the path: no line says so, and the next read gets past it.
-    failure = undefined;
-    const { decision } = await resolve();
-    assert.ok(decision.missing.length > 0);
-    assert.equal(errors.length, 2);
-    assert.equal(outcomes().length, 7);
-    assert.notEqual(outcomes().at(-1), 'failed');
-  });
-
-  test('resolve() never throws when reading the options throws inside the read', async () => {
-    const sink = recordingMetrics();
-    const r = new Resizer({
-      storage: fakeStorage(),
-      media: fakeMedia(),
-      metrics: sink,
-      logger: { info() {}, warn() {}, error() {} },
-    });
-    const opts = {
-      media: { id: 'm1' },
-      sizes: [{ width: 10, height: 10 }],
-      get pipeline(): string {
-        throw new Error('getter down');
-      },
-    };
-    const { decision, output } = await r.resolve(opts);
-    assert.deepEqual(decision, { ready: [], missing: [] });
-    assert.equal(output, undefined);
-    assert.deepEqual(
-      sink.calls.map((call) => call.labels),
-      [{ resizer: 'default', pipeline: 'default', outcome: 'failed' }],
-    );
+    t.mock.timers.tick(60000);
+    assert.equal(info.length, 1);
+    assert.match(info[0], /reads 50/);
   });
 });

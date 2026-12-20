@@ -14,12 +14,7 @@ import {
   planVariants,
 } from './plan.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
-import type {
-  DeepPartial,
-  Filters,
-  MissingPreview,
-  ResizeConfig,
-} from './types.d.ts';
+import type { DeepPartial, ProfileVariant, ResizeConfig } from './types.d.ts';
 
 const scope = { resizer: 'default', pipeline: 'default' };
 
@@ -43,8 +38,7 @@ function size(
   width: number | undefined,
   height: number | undefined,
   format = 'jpeg',
-  filters?: Filters,
-): MissingPreview {
+): ProfileVariant {
   const sizeKey =
     width !== undefined && height !== undefined
       ? `${Math.round(width)}x${Math.round(height)}`
@@ -52,22 +46,31 @@ function size(
         ? `${width}w`
         : `${height}h`;
   return {
-    sizeKey,
+    profile: sizeKey,
+    sizeKey: `@${sizeKey}`,
+    recipe: 'recipe',
+    profileStamp: 'stamp',
+    geometry:
+      width === undefined
+        ? { mode: 'height', height: height as number, upscale: true }
+        : height === undefined
+          ? { mode: 'width', width, upscale: true }
+          : { mode: 'cover', width, height, upscale: true },
     format,
-    ...(width !== undefined ? { requestedWidth: width } : {}),
-    ...(height !== undefined ? { requestedHeight: height } : {}),
-    ...(filters ? { filters } : {}),
   };
 }
 
-const fit = (format = 'jpeg'): MissingPreview => ({
-  sizeKey: 'fit',
+const gallery = (format = 'jpeg'): ProfileVariant => ({
+  profile: 'gallery',
+  sizeKey: '@gallery',
+  recipe: 'recipe',
+  profileStamp: 'stamp',
   format,
-  fit: true,
+  geometry: { mode: 'inside', width: 2000, height: 1200 },
 });
 
 /** The one size plan of a single request. */
-function one(src: SourceInfo, request: MissingPreview, r = rules()) {
+function one(src: SourceInfo, request: ProfileVariant, r = rules()) {
   const [plan] = planVariants(src, [request], r);
   const { width, height, mode, sharpen } = plan.size;
   return { width, height, mode, sharpen };
@@ -75,145 +78,110 @@ function one(src: SourceInfo, request: MissingPreview, r = rules()) {
 
 const step: VariantStep = (img) => img;
 
-test('fit is bounded by maxSize and never enlarges', () => {
-  assert.deepEqual(one(info(6000, 4000), fit()), {
-    width: 1800,
-    height: 1200,
-    mode: 'fill',
-    sharpen: false,
-  });
-  assert.deepEqual(one(info(200, 300), fit()), {
-    width: 200,
-    height: 300,
-    mode: 'fill',
-    sharpen: false,
-  });
-});
-
-test('cover sizes are capped at limits.resultDimension', () => {
-  assert.deepEqual(one(info(10000, 10000), size(9000, 9000)), {
-    width: 5000,
-    height: 5000,
-    mode: 'cover',
-    sharpen: true,
-  });
-});
-
-test('a width-only size takes its height from the source aspect ratio', () => {
-  assert.deepEqual(one(info(6000, 4000), size(620, undefined)), {
-    width: 620,
-    height: 413,
-    mode: 'fill',
-    sharpen: true,
-  });
-});
-
-test('a derived side over the cap is cropped to the cap', () => {
-  const r = rules({ limits: { resultDimension: 200 } });
-  assert.deepEqual(one(info(1, 100), size(100, undefined), r), {
-    width: 100,
-    height: 200,
-    mode: 'cover',
-    sharpen: true,
-  });
-  assert.deepEqual(one(info(100, 1), size(undefined, 100), r), {
-    width: 200,
-    height: 100,
-    mode: 'cover',
-    sharpen: true,
-  });
-});
-
-test('a vector source derives sides from its exact aspect ratio', () => {
-  assert.deepEqual(one(info(1000, 0.6, { vector: true }), size(undefined, 5)), {
-    width: 5000,
-    height: 5,
+test('explicit geometry defaults to no enlargement and is independent of pipeline steps', () => {
+  const src = info(100, 80);
+  const request = {
+    ...size(300, 300),
+    geometry: { mode: 'cover' as const, width: 300, height: 300 },
+  };
+  assert.deepEqual(one(src, request), {
+    width: 80,
+    height: 80,
     mode: 'cover',
     sharpen: true,
   });
   assert.deepEqual(
-    one(info(40000, 300, { vector: true }), size(undefined, 25)),
-    { width: 3333, height: 25, mode: 'fill', sharpen: true },
+    one(src, request),
+    one(src, request, rules({}, { steps: [step] })),
+  );
+  assert.deepEqual(
+    one(src, { ...request, geometry: { ...request.geometry, upscale: true } }),
+    { width: 300, height: 300, mode: 'cover', sharpen: true },
+  );
+  assert.deepEqual(
+    one(src, {
+      ...request,
+      geometry: { mode: 'inside', width: 300, height: 300 },
+    }),
+    { width: 100, height: 80, mode: 'fill', sharpen: false },
+  );
+  assert.deepEqual(
+    one(src, { ...request, geometry: { mode: 'width', width: 50 } }),
+    { width: 50, height: 40, mode: 'fill', sharpen: true },
+  );
+  assert.deepEqual(
+    one(src, { ...request, geometry: { mode: 'height', height: 160 } }),
+    { width: 100, height: 80, mode: 'fill', sharpen: false },
   );
 });
 
-test('own size: a raster no larger than the box keeps its size, unscaled and unsharpened', () => {
-  assert.deepEqual(one(info(100, 80), size(300, 300)), {
-    width: 100,
-    height: 80,
-    mode: 'fill',
-    sharpen: false,
+test('each animated size has the same frame budget alone and beside larger sizes', () => {
+  const src = info(20, 20, { pages: 3, animated: true });
+  const r = rules({
+    animated: true,
+    limits: { sourcePixels: 1300, inputPixels: 1300 },
   });
-});
-
-test('own size is decided against the requested box, then fitted inside the cap', () => {
-  const r = rules({ limits: { resultDimension: 100 } });
-  assert.deepEqual(one(info(120, 60), size(200, 200), r), {
-    width: 100,
-    height: 50,
-    mode: 'fill',
-    sharpen: true,
-  });
-});
-
-test('own size is off with variantSteps and for vector sources', () => {
-  const withSteps = rules({}, { variantSteps: [step] });
-  assert.equal(withSteps.ownSize, false);
-  assert.deepEqual(one(info(100, 80), size(300, 300), withSteps), {
-    width: 300,
-    height: 300,
-    mode: 'cover',
-    sharpen: true,
-  });
-  assert.deepEqual(one(info(100, 80, { vector: true }), size(300, 300)), {
-    width: 300,
-    height: 300,
-    mode: 'cover',
-    sharpen: true,
-  });
-});
-
-test('own size and fit share one size plan when they have the same geometry', () => {
-  const plans = planVariants(
-    info(100, 80),
-    [size(300, 300), size(200, 200), fit()],
-    rules(),
+  const alone = planVariants(src, [size(10, undefined, 'webp')], r);
+  const together = planVariants(
+    src,
+    [
+      size(10, undefined, 'webp'),
+      size(25, undefined, 'webp'),
+      size(30, undefined, 'webp'),
+    ],
+    r,
   );
-  assert.equal(plans.length, 3);
-  assert.equal(new Set(plans.map((p) => p.size.key)).size, 1);
+  assert.equal(alone[0].size.frames, 3);
+  assert.deepEqual(
+    together.map((p) => p.size.frames),
+    [3, 2, 1],
+  );
+  assert.equal(together[0].size.key, alone[0].size.key);
+  assert.equal(framesToDecode(src, together, r.limits), 3);
 });
 
-test('a source larger than the box in one direction is cover-cropped', () => {
-  assert.deepEqual(one(info(1000, 200), size(300, 300)), {
-    width: 300,
-    height: 300,
-    mode: 'cover',
-    sharpen: true,
-  });
+test('portrait and landscape photos fill a card while the gallery preserves the full photo', () => {
+  for (const [w, h, width, height] of [
+    [600, 800, 600, 800],
+    [1200, 600, 1200, 600],
+    [6000, 4000, 1800, 1200],
+  ]) {
+    const src = info(w, h);
+    assert.deepEqual(one(src, size(360, 270)), {
+      width: 360,
+      height: 270,
+      mode: 'cover',
+      sharpen: true,
+    });
+    assert.deepEqual(one(src, gallery()), {
+      width,
+      height,
+      mode: 'fill',
+      sharpen: false,
+    });
+  }
 });
 
-test('fractional requested sides are rounded', () => {
-  assert.deepEqual(one(info(6000, 4000), size(300.5, 200)), {
-    width: 301,
-    height: 200,
-    mode: 'cover',
+test('a single side keeps aspect ratio when the derived side would exceed the limit', () => {
+  const r = rules({ limits: { resultDimension: 1000 } });
+  assert.deepEqual(one(info(120, 480), size(800, undefined), r), {
+    width: 250,
+    height: 1000,
+    mode: 'fill',
     sharpen: true,
   });
 });
 
 test('each plan carries the preview identity of its scope', () => {
   const listings = { resizer: 'listings', pipeline: 'wm' };
-  const request = size(20, 20, 'webp', { blur: 4 });
+  const request = size(20, 20, 'webp');
   const [plan] = planVariants(
     info(100, 100),
     [request],
     planRules(makeImageConfig(), listings, {}, ['gif', 'webp']),
   );
   assert.equal(plan.variant, request);
-  assert.equal(
-    plan.identity,
-    getPreviewIdentity(listings, '20x20', 'webp', { blur: 4 }),
-  );
+  assert.equal(plan.identity, getPreviewIdentity(listings, '@20x20', 'webp'));
 });
 
 test('a size animates only for an animated source, with animate on, and only for animated formats', () => {
@@ -257,7 +225,7 @@ test('the decode box is the largest scale any plan needs', () => {
   const src = info(6000, 4000);
   const plans = planVariants(
     src,
-    [fit(), size(620, undefined), size(300, 300)],
+    [gallery(), size(620, undefined), size(300, 300)],
     rules(),
   );
   assert.deepEqual(decodeBox(src, plans, { atLeastOwnSize: false }), {
@@ -271,7 +239,7 @@ test('a raster box never exceeds the source; a vector box may', () => {
   const covers = planVariants(
     raster,
     [size(300, 300)],
-    rules({}, { variantSteps: [step] }),
+    rules({}, { steps: [step] }),
   );
   assert.equal(covers[0].size.mode, 'cover');
   assert.deepEqual(decodeBox(raster, covers, { atLeastOwnSize: false }), {
@@ -377,34 +345,26 @@ test('frames are capped by animationFrames and by the inputPixels side of the bu
 
 test('the decode box rounds a float product down to the exact side', () => {
   const src = info(100, 100);
-  const plans = planVariants(
-    src,
-    [size(7, 7)],
-    rules({}, { variantSteps: [step] }),
-  );
+  const plans = planVariants(src, [size(7, 7)], rules({}, { steps: [step] }));
   assert.deepEqual(decodeBox(src, plans, { atLeastOwnSize: false }), {
     width: 7,
     height: 7,
   });
 });
 
-test('a size key that names no side and is not fit is the source at its own size', () => {
-  const src = info(640, 480);
-  assert.deepEqual(one(src, { sizeKey: 'none', format: 'jpeg' }), {
-    width: 640,
-    height: 480,
-    mode: 'fill',
-    sharpen: true,
-  });
-});
-
 test('equal sides with a different mode are separate size plans', () => {
   const src = info(400, 200);
-  // A fit inside maxSize keeps 400×200 (fill); a 400×200 cover box is the same area, cover-cropped.
+  // The inside profile keeps 400×200 (fill); a 400×200 cover box is the same area, cover-cropped.
   const [byFit, byCover] = planVariants(
     src,
-    [fit(), size(400, 200)],
-    rules({}, { variantSteps: [step] }),
+    [
+      gallery(),
+      {
+        ...size(400, 200),
+        geometry: { mode: 'cover', width: 400, height: 200 },
+      },
+    ],
+    rules({}, { steps: [step] }),
   );
   assert.equal(byFit.size.width, byCover.size.width);
   assert.equal(byFit.size.height, byCover.size.height);
@@ -421,7 +381,7 @@ test('the decode box of an empty plan list is the smallest box', () => {
 
 test("groupBySize puts each size's variants together, sizes in first-appearance order", () => {
   const src = info(200, 200);
-  const r = rules({}, { variantSteps: [step] });
+  const r = rules({}, { steps: [step] });
   const plans = planVariants(
     src,
     [
@@ -435,11 +395,11 @@ test("groupBySize puts each size's variants together, sizes in first-appearance 
   );
   assert.deepEqual(
     groupBySize(plans).map((p) => p.variant.sizeKey),
-    ['60w', '60h', '50w', '50h', '40w'],
+    ['@60w', '@60h', '@50w', '@50h', '@40w'],
   );
   // The input list is left as it is.
   assert.deepEqual(
     plans.map((p) => p.variant.sizeKey),
-    ['60w', '50w', '60h', '40w', '50h'],
+    ['@60w', '@50w', '@60h', '@40w', '@50h'],
   );
 });

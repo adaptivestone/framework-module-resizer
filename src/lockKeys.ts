@@ -5,6 +5,9 @@
 // it while the task is in flight, waiting for a retry, and for the cooldown after a dead-letter,
 // and releases it once the task completes. No other lock exists: the queue leases each task to one
 // worker at a time, and the media store keeps one row per preview identity.
+import { createHash } from 'node:crypto';
+import { canonicalizeVariants } from './helpers/variants.ts';
+import type { MissingPreview } from './types.d.ts';
 
 /**
  * The gate lock of one Resizer, queue, media and pipeline on a task queue without gatesByTask:
@@ -19,4 +22,18 @@ export function gateKey(
   pipeline: string,
 ): string {
   return `resize_gate:${[resizer, queue, mediaId, pipeline].map(encodeURIComponent).join(':')}`;
+}
+
+/** Broker deduplication covers one exact canonical demand payload, including its revisions. */
+export function payloadGateKey(
+  resizer: string,
+  queue: string,
+  mediaId: string,
+  pipeline: string,
+  previews: readonly MissingPreview[],
+): string {
+  const payload = createHash('sha256')
+    .update(JSON.stringify(canonicalizeVariants(previews)))
+    .digest('hex');
+  return `${gateKey(resizer, queue, mediaId, pipeline)}:${payload}`;
 }

@@ -43,14 +43,12 @@ export interface ResizeEventBus {
 export type PreviewFormat = string;
 export type OriginalFormat = string;
 
-// Canonical filter bag. Host-defined semantics; the module only canonicalizes it
-// into the identity. e.g. { blur: 40 }. Empty / undefined → 'none' in the identity.
-export type Filters = Record<string, string | number | boolean>;
-
 // A JSON-compatible locator owned and validated by the active storage driver.
 export type StorageRef = unknown;
 
 export interface Original {
+  /** New opaque revision for every upload/adoption or in-place replacement. */
+  sourceRevision?: string;
   storageRef: StorageRef;
   format?: string;
   size?: number;
@@ -92,23 +90,22 @@ export interface PreviewScope {
 }
 
 export interface Preview {
+  sourceRevision?: string;
+  /** Resizer-wide and pipeline invalidation generations captured before rendering. */
+  generation?: string;
+  /** Profile revision excluding encoder quality. Used to decide whether a stale URL can be served. */
+  profileStamp?: string;
   storageRef: StorageRef;
-  // The full preview identity (resizer:pipeline:sizeKey:format:filters). The media store keeps one
-  // row per identity; absent on rows written before previews carried it.
+  // The full preview identity: resizer:pipeline:@profile:format.
   identity?: string;
   resizer?: string; // Resizer that generated it; absent → 'default'
   pipeline?: string; // pipeline that generated it; absent → 'default'
-  // canonical size key; part of the preview identity (resizer:pipeline:sizeKey:format:filterSig)
+  // Compiled profile key, always @profile on newly rendered output.
   sizeKey: string;
-  filters?: Filters; // part of the preview identity, as its filter signature
-  requestedWidth?: number;
-  requestedHeight?: number;
   actualWidth?: number;
   actualHeight?: number;
   format: PreviewFormat;
   contentType: string;
-  fit?: boolean; // true = uncropped "full"/contain variant (the `fit` token)
-  // Recorded on every row from this release on; absent on rows written before.
   /** The encoded preview's size in bytes. */
   bytes?: number;
   /** When the preview was stored. */
@@ -124,133 +121,104 @@ export interface MediaLike {
   _id?: { toString(): string };
   original?: Original;
   previews?: Preview[];
+  resizeGenerations?: Record<string, number>;
+  resizeCleanup?: DeferredDelete[];
 }
 
-/**
- * A media as a database hands it back: a hydrated or lean Mongoose document of a schema that spreads
- * resizeMediaSchemaFragment passes as it is. Any field may be absent or null, and `filters` is what a
- * Mixed path reads as. resolve, prewarm, generate, invalidate, deleteMedia and isCatalogCovered take
- * it; a MediaLike is one. A null `previews` reads as no rows, but store `[]` or leave the field out,
- * never null: MongoMediaStore appends with `$push`, which MongoDB refuses on null.
- * generate() and invalidate() update the object passed, `readonly` notwithstanding: generate() may
- * replace its `previews` and set the original's width and height, and invalidate() splices the rows
- * it removed out of `previews`.
- */
+export interface DeferredDelete {
+  id: string;
+  resizer: string;
+  pipeline?: string;
+  ref: StorageRef;
+  notBefore: Date;
+}
+
+// Read-only snapshot, including nullable Mixed fields from hydrated or lean documents.
 export interface MediaInput {
+  /** Database Mixed fields are inspected at runtime. */
+  resizeGenerations?: unknown;
+  resizeCleanup?: unknown;
   id?: string | null;
   _id?: { toString(): string } | null;
   original?: { [K in keyof Original]?: Original[K] | null } | null;
-  previews?:
-    | readonly ({
-        [K in Exclude<keyof Preview, 'filters'>]?: Preview[K] | null;
-      } & {
-        filters?: unknown;
-      })[]
-    | null;
+  previews?: readonly { [K in keyof Preview]?: Preview[K] | null }[] | null;
 }
 
-// fit:true → the uncropped variant bounded by config.maxSize (size key "fit").
-// width/height present → a cropped (cover) variant. filters → keyed alternate rendering.
-export interface SizeInput {
-  width?: number;
-  height?: number;
-  fit?: boolean;
-  filters?: Filters;
+export type ProfileGeometry =
+  | {
+      mode: 'inside' | 'cover';
+      width: number;
+      height: number;
+      upscale?: boolean;
+    }
+  | { mode: 'width'; width: number; upscale?: boolean }
+  | { mode: 'height'; height: number; upscale?: boolean };
+
+export interface ResizeProfile {
+  geometry: ProfileGeometry;
+  formats: readonly PreviewFormat[];
+  pipeline?: string;
+  stale?: 'never' | 'same-source-and-pipeline';
 }
 
-export interface MissingPreview {
+export type ProfileCatalog = Readonly<Record<string, ResizeProfile>>;
+
+export type ProfileRead<Name extends string = string> = {
+  profile: Name;
+  format: string;
+} & (
+  | {
+      status: 'ready' | 'stale';
+      url: string;
+      contentType: string;
+      width?: number;
+      height?: number;
+    }
+  | { status: 'missing' }
+  | { status: 'unavailable'; reason: 'no-original' | 'url' | 'projection' }
+);
+
+export type EnsureOptions =
+  { mode: 'inline' } | { mode: 'queue'; queue?: string };
+
+export type ProfileResult<Name extends string = string> = {
+  profile: Name;
+  format: string;
+} & (
+  | { status: 'alreadyReady' | 'created'; preview: Preview }
+  | { status: 'accepted'; taskId: string }
+  | {
+      status: 'unconfirmed' | 'superseded' | 'failed';
+      reason: string;
+      retryable: boolean;
+    }
+);
+
+interface ProfileTarget {
+  profile: string;
   sizeKey: string;
-  filters?: Filters;
-  requestedWidth?: number;
-  requestedHeight?: number;
   format: PreviewFormat;
-  fit?: boolean;
+  recipe: string;
 }
 
-export interface ReadyEntry {
-  sizeKey: string;
-  format: PreviewFormat;
-  filters?: Filters;
-  url: string;
-  preview: Preview; // the stored preview this entry serves
-  contentType: string; // preview.contentType
-  /**
-   * Set only when the stored preview is stale: made from another original, or with other image
-   * settings or pipeline version, or it cannot be proven fresh (written before previews recorded
-   * their signatures, or its media has no stored dimensions or no original). It is still served,
-   * unless its pipeline sets `serveStale: false`, and its replacement is requested like a missing
-   * variant (see `ReadDecision.stale`).
-   */
-  stale?: true;
+/** A task names a compiled profile. The worker supplies geometry from its catalog. */
+export interface MissingPreview extends ProfileTarget {
+  sourceRevision: string;
+  generation: string;
 }
 
-export interface ReadDecision {
-  ready: ReadyEntry[];
-  missing: MissingPreview[];
-  /**
-   * The variants that replace a stale stored preview (after `beforeEnqueue`), apart from
-   * `missing`. Like `missing`, they are requested, and queued only when the read queues (not
-   * with `enqueueMissing: false`, without an original, or without a usable task queue), so it does
-   * not confirm a queued task; nor that the stale preview was served (a cell whose `publicUrl`
-   * threw is not). Set only when there is one, so a fresh decision has no `stale` key. A pipeline
-   * with `serveStale: false` lists its stale cells in `missing`, never here.
-   */
-  stale?: MissingPreview[];
+/** The profile metadata available to a pipeline step. */
+export interface ProfileVariant extends ProfileTarget {
+  profileStamp: string;
+  geometry: ProfileGeometry;
 }
-
-export type PrewarmStatus =
-  | 'ready'
-  | 'accepted'
-  | 'not-required'
-  | 'incomplete';
 
 export interface EnqueueReceipt {
   taskId: string;
   previews: MissingPreview[];
 }
 
-export interface EnqueueIssue {
-  code:
-    | 'RESIZE_ENQUEUE_NO_ORIGINAL'
-    | 'RESIZE_ENQUEUE_NO_QUEUE'
-    | 'RESIZE_ENQUEUE_LOCK_CONTENDED'
-    | 'RESIZE_ENQUEUE_LOCK_FAILED'
-    | 'RESIZE_ENQUEUE_QUEUE_FAILED'
-    | 'RESIZE_ENQUEUE_UNCONFIRMED'
-    | 'RESIZE_ENQUEUE_CONFIRM_FAILED'
-    | 'RESIZE_ENQUEUE_VARIANT_CONFLICT'
-    | 'RESIZE_TASK_IN_FLIGHT' // a task of this media, pipeline and queue is active or cooling down
-    | 'RESIZE_PIPELINE_UNKNOWN' // the pipeline is not registered on this Resizer
-    | 'RESIZE_FORMAT_NOT_CONFIGURED' // a requested format has no encode.formats entry
-    | 'RESIZE_QUEUE_NOT_SERVED' // the task queue does not serve the call's queue name
-    | 'RESIZE_ENQUEUE_INTERNAL_ERROR'; // prewarm caught an unexpected error (see message)
-  // The code of the error behind the issue when that code is not one of the above, e.g.
-  // RESIZE_PEER_MISSING or a custom driver's code behind RESIZE_ENQUEUE_QUEUE_FAILED,
-  // RESIZE_LOCKS_REQUIRED behind RESIZE_ENQUEUE_LOCK_FAILED, or what a task queue names behind
-  // RESIZE_ENQUEUE_UNCONFIRMED (RESIZE_MONGO_MODEL_OUTDATED).
-  causeCode?: string;
-  message: string;
-  retryable: boolean;
-  previews: MissingPreview[];
-}
-
-// What prewarm() reports for every requested variant. ready / accepted / notRequired / unconfirmed
-// split the requested catalog; `tasks` holds the task-queue receipts; `issues` say why a variant is
-// unconfirmed and whether a retry can help.
-export interface PrewarmResult {
-  status: PrewarmStatus;
-  reason?: 'empty-request' | 'filtered';
-  requested: MissingPreview[];
-  ready: MissingPreview[];
-  accepted: MissingPreview[];
-  notRequired: MissingPreview[];
-  unconfirmed: MissingPreview[];
-  tasks: EnqueueReceipt[];
-  issues: EnqueueIssue[];
-}
-
-// Generic `<picture>` map produced by `formatPictureUrls` (0.2). A convenience — not
-// "the" host contract. `sizeKey` is whatever identity already is (`720x720`, `620w`, `fit`).
+// Public URLs keyed by profile name, then format.
 export interface PictureUrls {
   mediaType?: string;
   id?: string;
@@ -277,55 +245,9 @@ export interface PictureUrls {
  */
 export type LazyPart<T> = () => T | Promise<T>;
 
-export interface ResolveOpts {
-  media: MediaInput;
-  sizes: SizeInput[];
-  pipeline?: string; // selects a registered pipeline; default 'default'
-  formats?: PreviewFormat[]; // default = config.formats
-  ctx?: Record<string, unknown>; // threaded to the read-path hooks
-  enqueueMissing?: boolean; // default true when a task queue is set, false otherwise
-  queue?: string; // queue for missing variants; default resizer.queueName
-}
-
-export interface PrewarmOpts {
-  media: MediaInput;
-  sizes: SizeInput[];
-  pipeline?: string; // selects a registered pipeline; default 'default'
-  formats?: PreviewFormat[]; // default = config.formats
-  ctx?: Record<string, unknown>; // reaches the read-path waterfalls only (worker ctx stays {})
-  queue?: string; // queue for missing variants; default resizer.queueName
-}
-
-// Options for eager `generate`.
-export interface GenerateOpts {
-  media: MediaInput;
-  sizes: SizeInput[];
-  pipeline?: string; // selects a registered pipeline; default 'default'
-  formats?: PreviewFormat[]; // default = config.formats
-  ctx?: Record<string, unknown>; // real ctx reaches pipeline steps (eager mode)
-  persist?: boolean; // default true → $push previews + backfill dims
-}
-
-// `created` is only the rows THIS call produced. Empty + `failed === 0` is success
-// (already stored and fresh, or an empty catalog). A stored preview made with other settings or
-// from another original is outdated: it is rendered again and replaced. Total failure throws.
-export interface GenerateResult {
-  created: Preview[];
-  failed: number;
-  // The storage refs of the stored rows the write that stored `created` removed (one write): the
-  // outdated rows, or a row of the same identity another worker stored meanwhile. Set only when
-  // there are any, so never with `persist: false`. A ref a new row of that write or the original
-  // holds is left out, because that file is in use. With cleanup on and a storage with delete(),
-  // the module deleted those files, except those in `undeleted` or kept on doubt.
-  replaced?: StorageRef[];
-  // The refs the cleanup could not delete (each logged); set only when there are any. See README
-  // Deleting files.
-  undeleted?: StorageRef[];
-}
-
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.
 export interface InvalidateOpts {
-  media: MediaInput;
+  mediaId: string;
   pipeline?: string; // only its rows; default: every pipeline of this Resizer
 }
 
@@ -354,13 +276,12 @@ export interface ResizeLimits {
 }
 
 export interface ResizeConfig {
-  formats: PreviewFormat[]; // generated output formats, e.g. ['jpeg','webp','avif']
+  formats: PreviewFormat[]; // engine verification defaults when no profiles are supplied, e.g. ['jpeg','webp','avif']
   upload: {
     maxBytes: number;
     formats: OriginalFormat[];
     verify: 'none' | 'decode'; // default 'none' — 'decode' also decodes a raster original once before storing it
   };
-  maxSize: { width: number; height: number }; // default { 2000, 1200 } (the `fit` cap)
   animated: boolean; // default false — true keeps GIF/WebP frames
 
   // Options are passed to the engine's encode (SharpEngine: toFormat). Keys are format ids, so hosts
@@ -374,11 +295,13 @@ export interface ResizeConfig {
   // Decode/decompression-bomb guards.
   limits: ResizeLimits;
 
-  // Variants processed in parallel per queued task or generate() call. Default 4; keep
+  // Variants processed in parallel per queued task or inline call. Default 4; keep
   // concurrency × the worker's Sharp concurrency ≈ CPU cores.
   concurrency: number;
 
   cleanup?: boolean; // default true; see README Deleting files
+  /** Old URLs remain readable for this long; stores persist deferred deletes. Default 24 hours. */
+  cleanupRetentionMs?: number;
 }
 
 // Queue timing: a task queue's timing (MongoTaskQueue / SqsTaskQueue `timing`; in a framework host,
@@ -390,6 +313,8 @@ export interface QueueTimingOptions {
   maxAttempts: number; // default 5 — deliveries before dead-letter (every lease counts, incl. reclaims)
   idlePollMs: number; // default 1000, at most 2147483647 — sleep after an empty poll
   taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed (given back when a worker stop came first)
+  operationTimeoutMs?: number; // default 30000 — maximum wait for one worker queue operation
+  enqueueTimeoutMs?: number; // default 250 — total enqueue I/O budget on a read or ensure
 }
 
 // How a Resizer with a task queue coordinates its queued work, in ms

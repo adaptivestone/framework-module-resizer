@@ -11,7 +11,7 @@ import {
   SETTLE_MARGIN_MS,
 } from './delivery.ts';
 import type { ResizeError } from './errors.ts';
-import { type ClockLocks, clockLocks } from './testHelpers/fakes.ts';
+import { clockLocks } from './testHelpers/fakes.ts';
 import {
   contextOf,
   deferred,
@@ -166,9 +166,6 @@ interface SlowEnd {
   observer?: boolean;
   body?: string;
   what?: string;
-  timing?: { leaseMs: number };
-  hungExtend?: boolean;
-  settleMs?: number;
   stop?: number;
 }
 const slowEnds: SlowEnd[] = [
@@ -215,17 +212,6 @@ const slowEnds: SlowEnd[] = [
     what: 'reading message a',
     hold: (slow) => ({ SendMessageCommand: () => slow }),
   },
-  // The Consumer bounds a gate call by min(leaseMs, 30 s). A lease of 1500 ms outlasts the settle
-  // deadline; settleMs lets it run out.
-  {
-    name: 'gate extend',
-    n: 1,
-    handle: ok,
-    listed: true,
-    timing: { leaseMs: 1500 },
-    hungExtend: true,
-    settleMs: 1600,
-  },
 ];
 for (const end of slowEnds) {
   timed(
@@ -234,16 +220,11 @@ for (const end of slowEnds) {
       const slow = deferred();
       const sqs = fakeSqs(end.hold?.(slow.promise) ?? {});
       const c = contextOf(1000);
-      const locks: ClockLocks = end.hungExtend
-        ? Object.assign(clockLocks(), {
-            extend: () => new Promise<boolean>(() => {}),
-          })
-        : clockLocks();
+      const locks = clockLocks();
       const { handler, lines } = pushed(sqs, end.handle, {
         margin: MARGIN,
         stop: end.stop,
         locks,
-        timing: end.timing,
         observer: end.observer ? () => slow.promise : undefined,
       });
       await locks.acquire(GATE_KEY, 'g1', 600_000);
@@ -266,10 +247,35 @@ for (const end of slowEnds) {
         ),
       );
       slow.resolve();
-      await sleep(end.settleMs ?? 30);
+      await sleep(30);
     },
   );
 }
+
+timed(
+  'an unanswered gate extension cannot delay successful acknowledgement',
+  async () => {
+    let started = false;
+    const locks = Object.assign(clockLocks(), {
+      extend: () => {
+        started = true;
+        return new Promise<boolean>(() => {});
+      },
+    });
+    await locks.acquire(GATE_KEY, 'g1', 600000);
+    const c = contextOf(1000);
+    const { handler } = pushed(fakeSqs(), ok, {
+      margin: MARGIN,
+      locks,
+      timing: { leaseMs: 1500 },
+    });
+    const out = await handler({ Records: [recordOf('a')] }, c);
+    assert.equal(started, true);
+    assert.deepEqual(out.batchItemFailures, []);
+    assert.ok(c.getRemainingTimeInMillis() > MARGIN);
+    await sleep(1600);
+  },
+);
 
 // The plan's row expected the margin to end every slow observer. Since phase C a report waits up to
 // taskTimeoutMs from its start, so after a quick task the budget ends it, well before the margin.

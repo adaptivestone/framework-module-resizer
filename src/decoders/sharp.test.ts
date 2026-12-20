@@ -11,6 +11,17 @@ import { SvgDecoder } from './svg.ts';
 
 const limits = makeImageConfig().limits;
 
+test('multiple TIFF pages are not classified as an animation', async () => {
+  const tiff = await sharp(Buffer.alloc(8 * 12 * 3), {
+    raw: { width: 8, height: 12, channels: 3, pageHeight: 6 },
+  })
+    .tiff()
+    .toBuffer();
+  const source = await new SharpDecoder().inspect(tiff, limits);
+  assert.equal(source.pages, 2);
+  assert.equal(source.animated, false);
+});
+
 test('public originals: the Sharp decoder allows them, and the SVG decoder does not', () => {
   assert.equal(new SharpDecoder().publicOriginals, true);
   assert.equal(new SvgDecoder().publicOriginals, undefined);

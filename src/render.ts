@@ -278,7 +278,30 @@ export async function renderSize(
   engine: ImageEngine,
   opts: EngineCallOptions,
 ): Promise<Raster> {
-  const source = size.animated ? raster : firstFrame(raster);
+  let source = size.animated ? raster : firstFrame(raster);
+  const available = source.info.frames ?? 1;
+  const keep = Math.max(1, Math.min(size.frames ?? available, available));
+  if (keep < available) {
+    source =
+      keep === 1
+        ? firstFrame(source)
+        : {
+            data: source.data.subarray(
+              0,
+              source.info.width *
+                source.info.height *
+                source.info.channels *
+                keep,
+            ),
+            info: {
+              ...source.info,
+              frames: keep,
+              ...(source.info.delay
+                ? { delay: source.info.delay.slice(0, keep) }
+                : {}),
+            },
+          };
+  }
   const { width, height, channels, frames = 1, delay, loop } = source.info;
   if (
     width === size.width &&
@@ -322,6 +345,68 @@ export async function renderSize(
     info.loop = loop;
   }
   return { data: stack, info };
+}
+
+/**
+ * Bound the sum of concurrently rendered raw stacks, including a step's private input and result.
+ * The shared decoded source has its own source pixel budget. One output larger than this budget
+ * runs alone, so an explicitly enlarged still image cannot deadlock the scheduler. Native codec
+ * allocations and arbitrary allocations in host steps are outside this raw-pixel accounting.
+ */
+export async function runRenderPlans(
+  plans: readonly VariantPlan[],
+  opts: {
+    concurrency: number;
+    pixelBudget: number;
+    steps: boolean;
+    signal?: AbortSignal;
+  },
+  worker: (plan: VariantPlan) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  let used = 0;
+  let failed = false;
+  let failure: unknown;
+  const active = new Set<Promise<void>>();
+  const cost = (plan: VariantPlan) =>
+    plan.size.width *
+    plan.size.height *
+    (plan.size.frames ?? 1) *
+    (opts.steps ? 3 : 1);
+  while (next < plans.length || active.size > 0) {
+    while (
+      next < plans.length &&
+      !failed &&
+      !opts.signal?.aborted &&
+      active.size < opts.concurrency
+    ) {
+      const plan = plans[next];
+      const weight = cost(plan);
+      if (active.size > 0 && used + weight > opts.pixelBudget) {
+        break;
+      }
+      next += 1;
+      used += weight;
+      const task = Promise.resolve()
+        .then(() => worker(plan))
+        .catch((err: unknown) => {
+          failed = true;
+          failure = err;
+        })
+        .finally(() => {
+          used -= weight;
+          active.delete(task);
+        });
+      active.add(task);
+    }
+    if (active.size === 0) {
+      break;
+    }
+    await Promise.race(active);
+  }
+  if (failed) {
+    throw failure;
+  }
 }
 
 /** The sized rasters of one task: one render per size key, dropped after its last variant. */
@@ -388,7 +473,7 @@ export class SizedRasters {
 }
 
 export interface EncodeOptions {
-  variantSteps: readonly VariantStep[];
+  steps: readonly VariantStep[];
   ctx: Record<string, unknown>;
   encode: ResizeConfig['encode'];
   limits: ResizeLimits;
@@ -409,7 +494,7 @@ export type EncodedVariant = EncodedImage;
  * timeout stops them: a variant in progress finishes, and its row is stored unless the task was
  * detached at the stop deadline.
  */
-async function runVariantSteps(
+async function runSteps(
   sized: Raster,
   plan: VariantPlan,
   opts: EncodeOptions,
@@ -417,7 +502,7 @@ async function runVariantSteps(
   const data = Buffer.allocUnsafeSlow(sized.data.length);
   sized.data.copy(data);
   let raster: Raster = { data, info: { ...sized.info } };
-  for (const step of opts.variantSteps) {
+  for (const step of opts.steps) {
     limitStepRaster(raster, opts.limits.processingTimeoutSeconds);
     raster = straightAlpha(
       stepResult(
@@ -435,7 +520,7 @@ async function runVariantSteps(
   return raster;
 }
 
-/** One preview file: variantSteps on the sized pixels, then the engine's flatten and encoder. */
+/** One preview file: steps on the sized pixels, then the engine's flatten and encoder. */
 export async function encodeVariant(
   sized: Raster,
   plan: VariantPlan,
@@ -447,9 +532,7 @@ export async function encodeVariant(
     ? sized
     : firstFrame(sized);
   const raster =
-    opts.variantSteps.length > 0
-      ? await runVariantSteps(source, plan, opts)
-      : source;
+    opts.steps.length > 0 ? await runSteps(source, plan, opts) : source;
   // From the step's result: transparency a step adds is flattened, and one it removes needs no
   // background.
   const { channels } = raster.info;

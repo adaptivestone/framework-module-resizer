@@ -7,7 +7,10 @@
 // row cannot show that it names the file, so the media model must be read from the primary.
 // Callers pass only the candidates of a write that resolved: a write that threw yields none.
 // Internal: not exported from any entry.
+
+import type { MediaStore } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
+import { ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { describeRef } from './previewRecorder.ts';
 import { canonicalJson, locatorJson } from './signatures.ts';
@@ -198,4 +201,79 @@ export async function deleteUnreferenced(
     }
   }
   return failed.map(({ ref }) => ref);
+}
+
+export function requireCleanupStore(
+  media: MediaStore,
+): asserts media is MediaStore &
+  Required<Pick<MediaStore, 'pendingCleanup' | 'acknowledgeCleanup'>> {
+  if (
+    typeof media.pendingCleanup !== 'function' ||
+    typeof media.acknowledgeCleanup !== 'function'
+  ) {
+    throw new ResizeSetupError(
+      'resize: the media store does not support persistent cleanup',
+      { code: 'RESIZE_MEDIA_COMMIT_MISSING' },
+    );
+  }
+}
+
+/** Retryable, persistent cleanup. A failed delete remains queued; overlapping drains are idempotent. */
+export async function drainDeferredCleanup(args: {
+  media: MediaStore;
+  storage: ResizeStorage;
+  resizer: string;
+  mediaId: string;
+  now?: Date;
+  limit?: number;
+}): Promise<{
+  deleted: StorageRef[];
+  failed: { ref: StorageRef; error: unknown }[];
+}> {
+  if (!hasDelete(args.storage)) {
+    throw new ResizeSetupError(
+      'resize: draining cleanup needs storage.delete(ref)',
+      { code: 'RESIZE_STORAGE_DELETE_MISSING' },
+    );
+  }
+  requireCleanupStore(args.media);
+  const limit = args.limit ?? 100;
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new RangeError('cleanup limit must be a positive safe integer');
+  }
+  const due = await args.media.pendingCleanup(
+    args.mediaId,
+    args.resizer,
+    args.now ?? new Date(),
+    limit,
+  );
+  if (due.length === 0) {
+    return { deleted: [], failed: [] };
+  }
+  const fresh = await args.media.loadMedia(args.mediaId);
+  const named = new Set<string>();
+  for (const ref of [
+    fresh?.original?.storageRef,
+    ...(fresh?.previews ?? []).map((row) => row?.storageRef),
+  ]) {
+    if (ref != null) {
+      named.add(refText(ref));
+    }
+  }
+  const candidates = due.filter((entry) => {
+    const key = refKey(entry.ref);
+    return key !== undefined && !named.has(key);
+  });
+  const result = await deleteRefs(
+    args.storage,
+    candidates.map((entry) => entry.ref),
+  );
+  const deleted = new Set(result.deleted.map(refKey));
+  await args.media.acknowledgeCleanup(
+    args.mediaId,
+    candidates
+      .filter((entry) => deleted.has(refKey(entry.ref)))
+      .map((entry) => entry.id),
+  );
+  return result;
 }

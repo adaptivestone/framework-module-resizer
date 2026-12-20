@@ -13,6 +13,10 @@
 // no `app`. Extend this class (or pass any object of the same shape — the core never checks
 // `instanceof`, so duplicate package copies still work).
 
+export interface LockOperationOptions {
+  signal?: AbortSignal;
+}
+
 export abstract class LockStore {
   /**
    * Take `key` for `owner` for `ttlMs`. `true` when the key was free, or its lock had expired and
@@ -20,19 +24,33 @@ export abstract class LockStore {
    * lock holds the key, even one with the same owner: callers may share an owner and must still
    * exclude each other.
    */
-  abstract acquire(key: string, owner: string, ttlMs: number): Promise<boolean>;
+  abstract acquire(
+    key: string,
+    owner: string,
+    ttlMs: number,
+    opts?: LockOperationOptions,
+  ): Promise<boolean>;
 
   /**
    * Move the expiry of `owner`'s live lock to `ttlMs` from now. `false`: `owner` holds no live lock
    * on `key`.
    */
-  abstract extend(key: string, owner: string, ttlMs: number): Promise<boolean>;
+  abstract extend(
+    key: string,
+    owner: string,
+    ttlMs: number,
+    opts?: LockOperationOptions,
+  ): Promise<boolean>;
 
   /**
    * Delete the lock only if `owner` holds it, expired or not. `false`: `owner` does not (the lock
    * is gone, or another owner took it over); that is not an error.
    */
-  abstract release(key: string, owner: string): Promise<boolean>;
+  abstract release(
+    key: string,
+    owner: string,
+    opts?: LockOperationOptions,
+  ): Promise<boolean>;
 
   /** Optional startup check: throw when the store cannot work (e.g. an unknown lock model). */
   verify?(): void | Promise<void>;
