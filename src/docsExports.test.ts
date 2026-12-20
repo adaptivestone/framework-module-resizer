@@ -808,13 +808,15 @@ test('package.json, the lockfile and the changelog name one version', () => {
 
 test('RELEASE.md lists every check only the owner can run', () => {
   const text = read('RELEASE.md');
-  const start = text.indexOf("## 6. The owner's checks");
+  const start = text.indexOf('## 6. Deployment checks');
   assert.ok(start >= 0);
   const checks = text.slice(start);
   for (const needle of [
     '**Real S3:**',
     '`adoptOriginal`',
     'a key with a space',
+    '**Real S3 cleanup**',
+    '`drainCleanup`',
     '**Real SQS:**',
     '**Real Lambda:**',
     '#push-delivery-needs-an-aws-account',
@@ -850,14 +852,14 @@ test('RELEASE.md records how 0.4.0 shipped, and what stays open for the next rel
   };
   // Read top to bottom, §3 Publish comes before §6: it must send the owner there first.
   assert.ok(
-    section('## 3. Publish').includes('](#6-the-owners-checks-for-050)'),
+    section('## 3. Publish').includes('](#6-deployment-checks)'),
     '§3 points at §6',
   );
   assert.doesNotMatch(
     section('## 4. Git tag convention'),
     /pick one convention/,
   );
-  const checks = section("## 6. The owner's checks");
+  const checks = section('## 6. Deployment checks');
   for (const needle of [
     '0.4.0 was published on 2026-11-14',
     "**Real S3** was skipped by the owner's choice",
