@@ -31,14 +31,15 @@ import {
   ResizeMediaError,
   ResizeSetupError,
 } from './errors.ts';
-import { firstTime, logNeverThrow, messageText } from './helpers/log.ts';
+import { logNeverThrow } from './helpers/log.ts';
 import { HookBus } from './hooks.ts';
 import { previewScope, requireMediaId } from './images.ts';
 import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { describeRef, requireReplacePreviews } from './previewRecorder.ts';
+import { describeRef } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
-import { prewarmFailure, Reader } from './reader.ts';
+import { ProfileOperations } from './profileOperations.ts';
+import { Profiles } from './profiles.ts';
 import { Registry } from './registry.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { carrierOf, isRouter, unavailableReason } from './routing.ts';
@@ -46,20 +47,19 @@ import { timingOf } from './timing.ts';
 import type {
   AdoptOriginalOpts,
   CoordinationOptions,
-  GenerateOpts,
-  GenerateResult,
+  EnsureOptions,
   InvalidateOpts,
   LazyPart,
   MediaInput,
   MediaLike,
   Original,
-  PrewarmOpts,
-  PrewarmResult,
-  ReadDecision,
+  ProfileCatalog,
+  ProfileRead,
+  ProfileResult,
   ResizeConfig,
   ResizeEventBus,
   ResizeLogger,
-  ResolveOpts,
+  ResizeProfile,
   StorageRef,
   UploadOriginalOpts,
 } from './types.d.ts';
@@ -74,6 +74,9 @@ import { Uploader } from './uploader.ts';
 // ---------------------------------------------------------------------------
 
 export interface ResizerOptions {
+  profiles?: ProfileCatalog;
+  /** Framework discovery is opt-in for explicitly wired instances. */
+  register?: boolean;
   name?: string; // registry key; default 'default'
   // The complete image config (default: the package defaults), or a function returning it, which
   // is called and validated on first use (the framework adapter reads its config file lazily).
@@ -89,7 +92,7 @@ export interface ResizerOptions {
   // gatesByTask, which takes one gate lock per media, pipeline and queue it queues; with a router,
   // only for the queue names whose backend lacks gatesByTask. Eager-only hosts may omit it.
   locks?: LockStore | LazyPart<LockStore | undefined>;
-  // Queued work (prewarm, lazy reads, the worker): where tasks wait, e.g. mongoParts(…).tasks or
+  // Queued work (ensure, lazy reads, the worker): where tasks wait, e.g. mongoParts(…).tasks or
   // an SqsTaskQueue. Omit (or resolve to undefined) for eager-only hosts.
   tasks?: TaskQueue | LazyPart<TaskQueue | undefined>;
   // How queued work is coordinated (`gateTtlMs`, `cooldownMs`; missing values default), or a
@@ -103,12 +106,40 @@ export interface ResizerOptions {
   queueName?: string | (() => string);
   pipelines?: Record<string, Pipeline>; // the named pipelines, fixed at construction
   decoders?: SourceDecoder[]; // asked before the built-in Sharp and SVG decoders; FrameworkResizer passes it through
-  engine?: ImageEngine; // resizes and encodes; default SharpEngine. Pass it in every process that renders or calls verify(). Not part of encodeSig.
+  engine?: ImageEngine; // resizes and encodes; default SharpEngine. Pass it in every process that renders or calls verify(). Profile recipes include its id.
   // Initial taps — each name infers its typed signature (single fn or array); hook() adds more.
   hooks?: HookTaps;
   // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
   // `cleanup`, else true); `false` keeps 0.4 behaviour.
   cleanup?: boolean;
+}
+
+// A compiled recipe and its renderer must see exactly the same settings throughout
+// this instance's lifetime. Snapshot image data only, never driver instances.
+function imageSettings(config: ResizeConfig, snapshot: boolean): ResizeConfig {
+  const checked = validateResizeConfig(config);
+  if (!snapshot) {
+    return checked;
+  }
+  const freeze = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) {
+      return;
+    }
+    Object.freeze(value);
+    for (const child of Object.values(value)) {
+      freeze(child);
+    }
+  };
+  try {
+    const copy = structuredClone(checked);
+    freeze(copy);
+    return copy;
+  } catch (cause) {
+    throw new ResizeConfigError('resize: profile settings must be plain data', {
+      code: 'RESIZE_CONFIG_INVALID',
+      cause,
+    });
+  }
 }
 
 // Constructed Resizers by name (see src/registry.ts).
@@ -151,12 +182,11 @@ const PART_NAMES = ['storage', 'media', 'locks', 'tasks'] as const;
 type PartName = (typeof PART_NAMES)[number];
 
 // What the Resizer's methods run on, built once by ready() from the loaded parts and the
-// validated config. No service receives the Resizer. The Reader alone uses the Dispatcher, so it
-// is built again when the Dispatcher's state changes.
+// validated config. Dispatch is looked up lazily so it can recover after a queue failure.
 interface Services {
+  operations?: ProfileOperations;
   catalog: Catalog;
   uploader: Uploader;
-  reader: Reader;
   processor: Processor;
 }
 
@@ -205,7 +235,9 @@ const locksRequired = (name: string) =>
  * more, each under its own name. Drivers are fixed at construction: objects, or functions called
  * once on first use (see `ready()`).
  */
-export class Resizer {
+export class Resizer<Name extends string = string> {
+  readonly registered: boolean;
+  readonly #profiles?: ProfileCatalog;
   readonly name: string;
   // The queue name: given as a string, set at construction; given as a function, set on first use.
   readonly #queueNameSource: () => string;
@@ -228,9 +260,6 @@ export class Resizer {
   // flight. A part whose function failed is retried alone; the parts that loaded are kept.
   readonly #loadedParts = new Set<PartName>();
   readonly #loadingParts = new Map<PartName, Promise<void>>();
-  // Why resolve() could not start, each logged once: every read tries again and fails the same way,
-  // and a busy API would flood its log. A good build ends that path, so nothing here is cleared.
-  readonly #loggedStartFailures = new Set<string>();
   readonly #pipelines: PipelineRegistry;
   readonly #hooks: HookBus;
   // The decoders that read originals, built once: the Processor renders every task through them.
@@ -243,8 +272,6 @@ export class Resizer {
   #queueFailure: QueueFailure | undefined;
   // The validated coordination, kept with the Dispatcher it was built for.
   #coordination: Coordination | undefined;
-  // The Dispatcher was built or its failure changed after the Reader was built.
-  #readerStale = false;
   // The `cleanup` option, which wins over the config's; and whether verify() has warned that
   // cleanup is on over a storage without delete.
   readonly #cleanupOption: boolean | undefined;
@@ -278,7 +305,9 @@ export class Resizer {
       resizer.#verifyRoute(queue, verified);
   }
 
-  constructor(opts: ResizerOptions) {
+  constructor(
+    opts: ResizerOptions & { profiles?: Readonly<Record<Name, ResizeProfile>> },
+  ) {
     // Runtime validation of the required parts (`storage` here, `media` below): the type system
     // enforces them for TS hosts, but a JS host or a half-filled scaffold would otherwise fail with
     // a downstream TypeError at the first publicUrl/download — throw a NAMED error at construction.
@@ -328,7 +357,7 @@ export class Resizer {
     if (typeof config === 'function') {
       this.#config = config;
     } else {
-      this.#resolvedConfig = validateResizeConfig(config);
+      this.#resolvedConfig = imageSettings(config, opts.profiles !== undefined);
       this.#config = () => config;
     }
     this.logger = opts.logger ?? console;
@@ -366,6 +395,7 @@ export class Resizer {
       this.#tasks = opts.tasks;
       this.#loadedParts.add('tasks');
     }
+    this.#profiles = opts.profiles;
     this.#pipelines = new PipelineRegistry(opts.pipelines);
     // The host's decoders are checked here (RESIZE_DECODER_INVALID), before the name is registered.
     this.#decoders = createDecoderSet(opts.decoders);
@@ -378,7 +408,10 @@ export class Resizer {
     });
     // Last, so a rejected construction never claims the name; a taken name throws
     // RESIZE_DUPLICATE_RESIZER.
-    registry.register(this);
+    this.registered = opts.register ?? false;
+    if (this.registered) {
+      registry.register(this);
+    }
   }
 
   /**
@@ -443,8 +476,8 @@ export class Resizer {
    * Resizer with a task queue builds its Dispatcher; the services are built. A part, config or
    * queue name failure rejects. A Dispatcher failure (a task queue without gatesByTask that is not
    * a router and no lock store, RESIZE_LOCKS_REQUIRED, or an invalid coordination) does not: it is
-   * logged once, reads serve stored previews and queue nothing, uploads and generate() work,
-   * prewarm() reports it and verify() rejects with it. A queue name's own problems (invalid
+   * logged once, reads serve stored previews and queue nothing, uploads and inline renders work,
+   * verify() rejects with it. A queue name's own problems (invalid
    * timing, a backend that cannot be built) are met per call instead. The next call retries what
    * failed: a part that did not load, a config or queue name that did not validate, a Dispatcher
    * that could not be built. The parts that loaded are kept.
@@ -505,12 +538,21 @@ export class Resizer {
     this.#ensureDispatcher();
     if (!this.#builtServices) {
       const { storage, media } = this;
-      // The pipeline's version is read on every call, as the worker reads it when it signs a row.
-      const catalog = new Catalog({
-        config,
-        versionOf: (p) =>
-          this.#pipelines.has(p) ? this.#pipelines.get(p).version : undefined,
-      });
+      const profiles =
+        this.#profiles === undefined
+          ? undefined
+          : new Profiles(this.#profiles, config, this.#pipelines, this.#engine);
+      if (
+        typeof media.loadMedia !== 'function' ||
+        typeof media.commit !== 'function' ||
+        typeof media.invalidatePreviews !== 'function'
+      ) {
+        throw new ResizeSetupError(
+          'resize: the media store requires loadMedia, commit and invalidatePreviews',
+          { code: 'RESIZE_MEDIA_COMMIT_MISSING', retryable: false },
+        );
+      }
+      const catalog = new Catalog({ profiles });
       this.#builtServices = {
         catalog,
         uploader: new Uploader({
@@ -519,7 +561,6 @@ export class Resizer {
           config,
           metrics: this.#boundMetrics,
         }),
-        reader: this.#buildReader(catalog),
         processor: new Processor({
           catalog,
           media,
@@ -533,40 +574,88 @@ export class Resizer {
           name: this.name,
           metrics: this.#boundMetrics,
           cleanup: this.#cleanup(),
+          cleanupRetentionMs: config.cleanupRetentionMs,
         }),
       };
+      if (profiles) {
+        this.#builtServices.operations = new ProfileOperations({
+          catalog,
+          profiles,
+          processor: this.#builtServices.processor,
+          name: this.name,
+          media,
+          storage,
+          metrics: this.#boundMetrics,
+          queueName: this.queueName,
+          dispatcher: () => {
+            if (this.#queueFailure) {
+              throw this.#queueFailure.error;
+            }
+            return this.#dispatcher;
+          },
+        });
+      }
       this.onServicesBuilt();
-    } else if (this.#readerStale) {
-      this.#builtServices.reader = this.#buildReader(
-        this.#builtServices.catalog,
-      );
     }
-    this.#readerStale = false;
     return this.#builtServices;
   }
 
-  /** Called once, when the services are first built: the first call of this Resizer has come. */
+  /** Called once after the services have been built. */
   protected onServicesBuilt(): void {}
 
-  /** The Reader, on the Dispatcher as it is now, or on the reason there is none. */
-  #buildReader(catalog: Catalog): Reader {
-    return new Reader({
-      catalog,
-      dispatcher: this.#dispatcher,
-      queueFailure: this.#queueFailure,
-      hooks: this.#hooks,
-      pipelines: this.#pipelines,
-      storage: this.storage,
-      logger: this.logger,
-      name: this.name,
-      queueName: this.queueName,
-      metrics: this.#boundMetrics,
-    });
+  #operations(): ProfileOperations {
+    if (!this.#builtServices) {
+      this.#notReady('profiles');
+    }
+    if (!this.#builtServices.operations) {
+      throw new ResizeSetupError(
+        'resize: define profiles before calling read or ensure',
+        { code: 'RESIZE_CONFIG_INVALID', retryable: false },
+      );
+    }
+    return this.#builtServices.operations;
+  }
+
+  /** Synchronous. Never loads a document, uses a queue or decodes bytes. */
+  read(media: MediaInput, profiles: readonly Name[]): ProfileRead<Name>[] {
+    return this.#operations().read(media, profiles) as ProfileRead<Name>[];
+  }
+
+  /** Fetch authoritative media, then generate or enqueue exactly the requested profiles. */
+  async ensure(
+    mediaId: string,
+    profiles: readonly Name[],
+    options: EnsureOptions,
+  ): Promise<ProfileResult<Name>[]> {
+    await this.ready();
+    return this.#operations().ensure(mediaId, profiles, options) as Promise<
+      ProfileResult<Name>[]
+    >;
+  }
+
+  async readAndQueue(
+    media: MediaInput,
+    profiles: readonly Name[],
+    queue?: string,
+  ): Promise<{ view: ProfileRead<Name>[]; demand: ProfileResult<Name>[] }> {
+    await this.ready();
+    return this.#operations().readAndQueue(media, profiles, queue) as Promise<{
+      view: ProfileRead<Name>[];
+      demand: ProfileResult<Name>[];
+    }>;
+  }
+
+  async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
+    return (await this.#services()).processor.drainCleanup(opts);
+  }
+
+  async revoke(opts: { mediaId: string; pipeline?: string }) {
+    return (await this.#services()).processor.revoke(opts);
   }
 
   /**
    * Build the Dispatcher of a Resizer with a task queue, unless it exists. A failure is kept for
-   * verify() and prewarm() and logged when it first happens or its message changes, never on every
+   * verify() and logged when it first happens or its message changes, never on every
    * call; a later call that succeeds (e.g. a lazy getTiming(queue) that is valid now) clears it.
    */
   #ensureDispatcher(): void {
@@ -580,17 +669,15 @@ export class Resizer {
       const message = error instanceof Error ? error.message : String(error);
       if (this.#queueFailure?.message !== message) {
         this.#queueFailure = { error, message };
-        this.#readerStale = true;
         logNeverThrow(
           this.logger,
-          `resize: Resizer '${this.name}' cannot use its task queue — reads serve stored previews only and queue nothing, prewarm() reports it, verify() rejects`,
+          `resize: Resizer '${this.name}' cannot use its task queue — reads serve stored previews only and queue nothing, verify() rejects`,
           error,
         );
       }
       return;
     }
     this.#queueFailure = undefined;
-    this.#readerStale = true;
   }
 
   /**
@@ -645,7 +732,10 @@ export class Resizer {
 
   /** The validated image config; a lazy config (a function) is read and validated on first use. */
   get config(): ResizeConfig {
-    this.#resolvedConfig ??= validateResizeConfig(this.#config());
+    this.#resolvedConfig ??= imageSettings(
+      this.#config(),
+      this.#profiles !== undefined,
+    );
     return this.#resolvedConfig;
   }
 
@@ -661,7 +751,7 @@ export class Resizer {
    * Optional startup check: load the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
    * task queue without gatesByTask that is not a router); run the media store's verify() and check
-   * it has replacePreviews; run the lock store's verify() (with a router, only when the carrier of
+   * the revisioned write protocol; run the lock store's verify() (with a router, only when the carrier of
    * this Resizer's queue needs it), then each decoder's optional verify(), then the engine's
    * optional verify() and its `formats` against the config; then check this Resizer's queueName: a
    * name whose backend is unavailable rejects with the reason, then its carrier (a backend that
@@ -707,14 +797,19 @@ export class Resizer {
       throw this.#queueFailure.error;
     }
     await this.media.verify?.();
-    requireReplacePreviews(this.media);
     // With a router, the lock store may serve no route at all (every route gates by task), so it
     // is verified only beside a carrier that needs it.
     if (!this.tasks || !isRouter(this.tasks)) {
       await verifyPart(this.locks, verified);
     }
     await this.#decoders.verify();
-    await verifyEngine(this.#engine, this.config, this.name);
+    const config = this.config;
+    const formats = this.#builtServices?.catalog.profiles?.formats;
+    await verifyEngine(
+      this.#engine,
+      formats?.length ? { ...config, formats } : config,
+      this.name,
+    );
   }
 
   /**
@@ -772,87 +867,9 @@ export class Resizer {
   }
 
   /**
-   * Read path — the host calls this from its DTO builders. Delegates to the Reader
-   * (src/reader.ts), which partitions ready vs missing, enqueues the missing set, and never
-   * throws into the caller's read.
-   */
-  async resolve(
-    opts: ResolveOpts,
-  ): Promise<{ decision: ReadDecision; output: unknown }> {
-    let services: Services;
-    try {
-      // The Reader guards the rest, but it does not exist until ready() succeeds.
-      services = await this.#services();
-    } catch (err) {
-      if (firstTime(this.#loggedStartFailures, messageText(err))) {
-        logNeverThrow(
-          this.logger,
-          'resize resolve: the Resizer could not start — returning the safe empty decision (logged once per Resizer and error)',
-          err,
-        );
-      }
-      // Counted like a read that failed inside the Reader; `opts` may be missing (a JS host), and
-      // reading it may throw (a getter): the label then falls back to 'default'.
-      let pipeline = 'default';
-      try {
-        pipeline = opts?.pipeline ?? 'default';
-      } catch {
-        // Kept as 'default'.
-      }
-      this.#boundMetrics.count(
-        'resize.read',
-        1,
-        { pipeline, outcome: 'failed' },
-        { ready: 0, missing: 0, stale: 0 },
-      );
-      return { decision: { ready: [], missing: [] }, output: undefined };
-    }
-    return services.reader.resolve(opts);
-  }
-
-  /**
-   * Pre-warm at upload: queue every missing variant of the catalog without waiting for image work,
-   * so the previews are usually ready by the first read. Reports each variant (ready / accepted /
-   * not required / unconfirmed, with task receipts and issues). A task already in flight for the
-   * media, pipeline and queue is reported, not counted as queued: only the variants it holds are
-   * accepted, and the rest are RESIZE_TASK_IN_FLIGHT; a held gate lock never counts as queued.
-   * NEVER throws (same guarantee as `resolve`): an internal error is `status: 'incomplete'`.
-   */
-  async prewarm(opts: PrewarmOpts): Promise<PrewarmResult> {
-    let services: Services;
-    try {
-      // The Reader guards the rest, but it does not exist until ready() succeeds.
-      services = await this.#services();
-    } catch (err) {
-      logNeverThrow(
-        this.logger,
-        'resize prewarm: the Resizer could not start — nothing confirmed',
-        err,
-      );
-      return prewarmFailure(err, []);
-    }
-    return services.reader.prewarm(opts);
-  }
-
-  /**
-   * Eager mode — generate at upload, within this call. It uses no task queue, worker or locks, so
-   * it also works on a Resizer whose task queue cannot be used. Delegates to the
-   * Processor (src/processor.ts): resolveSizes waterfall with the caller's REAL ctx → expand
-   * sizes × formats, skipping identities already in media.previews (idempotent) → download and
-   * decode once → beforeSteps once → one resize per size, then encode/upload per variant (bounded
-   * by config.concurrency, NO locks).
-   * `persist !== false` → one media.appendPreviews (+ display-dim backfill); else the previews are
-   * returned unstored.
-   */
-  async generate(opts: GenerateOpts): Promise<GenerateResult> {
-    return (await this.#services()).processor.generate(opts);
-  }
-
-  /**
-   * Remove this Resizer's stored previews of `media` (one pipeline, or all) and resolve with their
-   * storage refs, for the host to delete. It takes no gate: a task running for this media can
-   * still store rows after it returns, and a row stored between its read and its write with a new
-   * identity stays; the refs are exactly the rows the write removed.
+   * Retire previews in one pipeline or the entire Resizer and return the removed refs.
+   * A revisioned store increments the generation even if the scope was empty. With cleanup
+   * enabled it records deferred deletions atomically. Use revoke for immediate deletion.
    */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
     return (await this.#services()).processor.invalidate(opts);
@@ -885,7 +902,7 @@ export class Resizer {
         { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
       );
     }
-    // MediaInput as MediaLike: every reader treats null as absent (see Reader.resolve).
+    // MediaInput as MediaLike: every reader treats null as absent.
     const media = opts.media as MediaLike;
     const mediaId = requireMediaId(media);
     if (await this.media.loadMedia(mediaId)) {
@@ -901,7 +918,11 @@ export class Resizer {
     const refs: StorageRef[] = [];
     const doubtful: StorageRef[] = [];
     const doubtfulKeys = new Set<string>();
-    for (const row of media.previews ?? []) {
+    const deferred = (media.resizeCleanup ?? []).map((entry) => ({
+      storageRef: entry.ref,
+      resizer: entry.resizer,
+    }));
+    for (const row of [...(media.previews ?? []), ...deferred]) {
       const ref = row?.storageRef;
       if (ref == null || previewScope(row).resizer !== this.name) {
         continue;

@@ -32,6 +32,7 @@ import {
 import { MAX_TIMER_MS, sleep } from './helpers/sleep.ts';
 import { gateKey } from './lockKeys.ts';
 import { errorCodeLabel } from './metrics.ts';
+import { queueIo } from './queueIo.ts';
 import type { QueueTiming } from './timing.ts';
 import type { QueueTimingOptions, ResizeLogger } from './types.d.ts';
 
@@ -249,6 +250,8 @@ export function untilDeadline(
 // action (`final`) and how to make it again (`again`), for a running call that answers later;
 // `leaseLost` once a renewal reported the lease lost, after which nothing is made again.
 interface GateRun {
+  lease?: AbortSignal;
+  terminal?: boolean;
   final?: Promise<void>;
   again?: () => Promise<void>;
   leaseLost?: boolean;
@@ -352,8 +355,13 @@ export class Consumer {
         // wait.
         const claimStarted = performance.now();
         try {
-          const claimed = await this.#untilCut('claiming a task', () =>
-            tasks.claim(queue, leaseMs, signal, claimOptions),
+          const claimed = await this.#untilCut('claiming a task', (ioSignal) =>
+            tasks.claim(
+              queue,
+              leaseMs,
+              AbortSignal.any([signal, ioSignal]),
+              claimOptions,
+            ),
           );
           if (claimed === TIMED_OUT) {
             break;
@@ -460,9 +468,32 @@ export class Consumer {
     // Per-task lease-loss signal; worker shutdown also aborts the current task, so it finishes
     // its current variant, skips the rest, goes back to the queue, and the loop exits promptly.
     const taskController = new AbortController();
+    const leaseController = new AbortController();
     const onShutdown = () => taskController.abort();
     signal.addEventListener('abort', onShutdown, { once: true });
     let leaseLost = false;
+    const lost = Promise.withResolvers<void>();
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+    let leaseDeadline = performance.now() + leaseMs;
+    const loseLease = () => {
+      if (run.terminal) {
+        return;
+      }
+      leaseLost = true;
+      run.leaseLost = true;
+      taskController.abort();
+      leaseController.abort();
+      lost.resolve();
+    };
+    const armExpiry = () => {
+      clearTimeout(expiryTimer);
+      const left = leaseDeadline - performance.now();
+      if (left <= 0) {
+        loseLease();
+      } else {
+        expiryTimer = setTimeout(loseLease, left);
+      }
+    };
     // The gate lock gets runningGateMs when the task starts: the task may have waited in the queue
     // for most of the lock's time. Each heartbeat that renewed the lease extends it again, until the
     // task ends. Gate calls run one after another, so the one made after the task lands last. A
@@ -475,239 +506,284 @@ export class Consumer {
     // pending then must not take a lapsed lock back behind the end's own call.
     let settled = false;
     const running = () => !leaseLost && !settled;
-    const run: GateRun = {};
-    const hold = () =>
-      this.#holdGate(task, gate, runningGateMs, { retake: running, run });
-    let extendPending = false;
-    let gateCalls = hold();
-    // The renewals not answered yet: one may still report the lease lost when the task ends.
-    const renewals = new Set<Promise<void>>();
-    const heartbeat = setInterval(() => {
-      // Inside an interval a synchronous throw, or a `then` on a plain value, would be an uncaught
-      // exception and end the process: a custom queue's `renew` may do either.
-      let renewed: Promise<boolean>;
-      try {
-        renewed = Promise.resolve(tasks.renew(task, leaseMs));
-      } catch (err) {
-        renewed = Promise.reject(err);
-      }
-      const renewal = renewed.then(
-        (held) => {
-          if (!held) {
-            leaseLost = true;
-            run.leaseLost = true;
-            taskController.abort();
-          } else if (gate && !ended && !extendPending) {
-            extendPending = true;
-            gateCalls = gateCalls
-              // Not after the task ended, or once its lease is known to be lost.
-              .then(() => (ended || leaseLost ? undefined : hold()))
-              .finally(() => {
-                extendPending = false;
-              });
-          }
-        },
-        (err) => {
-          logNeverThrow(logger, 'resize worker: lease renewal failed', err);
-        },
-      );
-      renewals.add(renewal);
-      void renewal.then(() => renewals.delete(renewal));
-    }, heartbeatMs);
-
-    // Race the handler against taskTimeoutMs: one hung I/O call must not wedge the worker (the
-    // heartbeat would keep renewing it forever). The handler's rejection is always handled, so a
-    // detached handler that settles after a timeout never becomes an unhandled rejection.
-    let handlerOk = false;
-    let handlerRejection: unknown;
-    let handlerRendered: unknown;
-    let timedOut = false;
-    // The stop had come when the timeout fired: the timeout only ended the wait for a stopped task.
-    let stoppedFirst = false;
-    // The stop deadline ended the wait: the handler is still running, and is detached.
-    let cutOff = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        stoppedFirst = signal.aborted;
-        resolve();
-      }, taskTimeoutMs);
-    });
-    const cut =
-      stopGraceMs === undefined
-        ? undefined
-        : untilDeadline(undefined, false, this.#cut);
+    const run: GateRun = { lease: leaseController.signal };
+    armExpiry();
     try {
-      await Promise.race([
-        handle(toLeasedTask(task), {
-          signal: taskController.signal,
-          stop: signal,
-          detached: this.#cut,
-        }).then(
-          (result) => {
-            handlerOk = true;
-            handlerRendered = (result as { rendered?: unknown } | undefined)
-              ?.rendered;
-          },
-          (err) => {
-            handlerRejection = err;
-          },
-        ),
-        timeout,
-        ...(cut
-          ? [
-              cut.late.then(() => {
-                cutOff = true;
-              }),
-            ]
-          : []),
-      ]);
-    } finally {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      cut?.cancel();
-      clearInterval(heartbeat);
-      signal.removeEventListener('abort', onShutdown);
-    }
-    // The outcome is read once, as the race ended: a handler that settles after a timeout must not
-    // change the branch below.
-    const ok = handlerOk;
-    const handlerError = handlerRejection;
-    const rendered = handlerRendered;
-    ended = true;
-    if (cutOff) {
-      // Still running at the stop deadline. The worker makes no more calls for it (no renewal, no
-      // terminal call, no gate call) and reports nothing: its claim waits out its lease, and this
-      // delivery stays counted. `run.leaseLost`: no pending gate call takes the lock back or makes
-      // a final action again.
-      taskController.abort();
-      settled = true;
-      run.leaseLost = true;
-      logNeverThrow(
-        logger,
-        `resize worker: task ${task.taskId} was still running at the stop deadline (stopGraceMs ${stopGraceMs} ms) — detached: it starts no new upload, media write or delete, and its claim is left to its lease (this delivery counts as an attempt)`,
-        undefined,
-        'warn',
-      );
-      return;
-    }
-    if (timedOut) {
-      // Abort at once: the handler must not wait behind a pending gate call. A timed-out handler
-      // runs on: its queue writes are token-fenced, and its media replace is refused over rows whose
-      // signatures changed since its task started (MongoMediaStore), so it can still replace a newer
-      // row that carries the same signatures.
-      taskController.abort();
-    }
-    // From here on every wait of this task shares one deadline: the task's end, and with it the
-    // loop and the shutdown, waits for the queue's renewals and the lock store for at most one gate
-    // bound in all. A gate call made after the deadline is still sent, but its answer is not
-    // waited for.
-    const gateDeadline = gateDeadlineIn(this.#gateWaitMs);
-    // A renewal still in flight may yet report the lease lost: wait for its answer first, on every
-    // queue (a gating one too).
-    if (
-      renewals.size > 0 &&
-      !(await this.#within(Promise.all(renewals).then(nothing), gateDeadline))
-    ) {
-      logNeverThrow(
-        logger,
-        this.#cut.aborted
-          ? `resize worker: the lease renewal of task ${task.taskId} had not answered at the stop deadline (stopGraceMs ${stopGraceMs} ms) — the task ends without its answer`
-          : `resize worker: the lease renewal of task ${task.taskId} did not answer within ${this.#gateWaitMs} ms — the task ends without its answer${gate ? '; no time left after the lease renewal: its gate calls are sent without waiting for them' : ''}`,
-        undefined,
-        'warn',
-      );
-    }
-    // True when a renewal reported the lease lost. Another worker may hold the task now. Any write
-    // would be stale: SQS accepts the delete of an old receipt, and both deliveries share the gate
-    // owner, so a completion here would release the gate of the delivery that runs it now. So no
-    // terminal call, no gate call and no event: the task is left to its next delivery.
-    const leftAfterLeaseLoss = (): boolean => {
-      if (!leaseLost) {
-        return false;
-      }
-      taskController.abort();
-      const failure =
-        handlerError === undefined ? '' : `: ${causeText(handlerError)}`;
-      logNeverThrow(
-        logger,
-        `resize worker: task ${task.taskId} lost its lease — left to its next delivery${failure}`,
-        undefined,
-        'warn',
-      );
-      return true;
-    };
-    if (leftAfterLeaseLoss()) {
-      return;
-    }
-    await this.#within(gateCalls, gateDeadline);
-    // A renewal whose wait the gate bound or the stop deadline ended may have reported the lease
-    // lost while the gate calls were waited for.
-    if (leftAfterLeaseLoss()) {
-      return;
-    }
-    settled = true;
-
-    if (timedOut && !stoppedFirst) {
-      await this.#finish(
-        task,
-        coordination,
-        new ResizeError(
-          `resize worker: task ${task.taskId} exceeded taskTimeoutMs (${taskTimeoutMs}ms)`,
-          { code: 'RESIZE_TASK_TIMEOUT' },
-        ),
-        { gateDeadline, run, claim },
-      );
-    } else if (ok) {
-      try {
-        const completed = await this.#untilCut(
-          `completing task ${task.taskId}`,
-          () => tasks.complete(task),
-        );
-        if (completed === TIMED_OUT) {
+      const hold = () =>
+        this.#holdGate(task, gate, runningGateMs, { retake: running, run });
+      let extendPending = false;
+      let gateCalls = hold();
+      // The renewals not answered yet: one may still report the lease lost when the task ends.
+      const renewals = new Set<Promise<void>>();
+      let renewalPending = false;
+      let renewalUncertain = false;
+      const heartbeat = setInterval(() => {
+        if (renewalPending || leaseLost) {
           return;
         }
-        if (completed) {
-          await this.#finalGate(
-            run,
-            (deadline, detached) =>
-              this.#releaseGate(task, gate, deadline, detached),
-            gateDeadline,
+        renewalPending = true;
+        const renewalStarted = performance.now();
+        // Inside an interval a synchronous throw, or a `then` on a plain value, would be an uncaught
+        // exception and end the process: a custom queue's `renew` may do either.
+        let renewed: Promise<boolean>;
+        try {
+          renewed = queueIo(
+            Math.max(
+              1,
+              Math.min(
+                timing.operationTimeoutMs ?? 30_000,
+                leaseDeadline - renewalStarted,
+              ),
+            ),
+            (ioSignal) => tasks.renew(task, leaseMs, { signal: ioSignal }),
           );
-          await this.#report('completed', task, undefined, claim, rendered);
-        } else {
-          logNeverThrow(
-            logger,
-            `resize worker: task ${task.taskId} finished, but this worker no longer holds it — its previews are stored; the next delivery finds them fresh`,
-            undefined,
-            'warn',
-          );
+        } catch (err) {
+          renewed = Promise.reject(err);
         }
-      } catch (err) {
+        const renewal = renewed
+          .then(
+            (held) => {
+              if (!held) {
+                loseLease();
+              } else if (!leaseLost && !ended) {
+                leaseDeadline = Math.max(
+                  leaseDeadline,
+                  renewalStarted + leaseMs,
+                );
+                armExpiry();
+              }
+              if (held && !leaseLost && gate && !ended && !extendPending) {
+                extendPending = true;
+                gateCalls = gateCalls
+                  // Not after the task ended, or once its lease is known to be lost.
+                  .then(() => (ended || leaseLost ? undefined : hold()))
+                  .finally(() => {
+                    extendPending = false;
+                  });
+              }
+            },
+            (err) => {
+              if (
+                ResizeError.isResizeError(err) &&
+                err.code === 'RESIZE_QUEUE_TIMEOUT'
+              ) {
+                renewalUncertain = true;
+              }
+              logNeverThrow(logger, 'resize worker: lease renewal failed', err);
+            },
+          )
+          .finally(() => {
+            renewalPending = renewalUncertain;
+          });
+        renewals.add(renewal);
+        void renewal.then(() => renewals.delete(renewal));
+      }, heartbeatMs);
+
+      // Race the handler against taskTimeoutMs: one hung I/O call must not wedge the worker (the
+      // heartbeat would keep renewing it forever). The handler's rejection is always handled, so a
+      // detached handler that settles after a timeout never becomes an unhandled rejection.
+      let handlerOk = false;
+      let handlerRejection: unknown;
+      let handlerRendered: unknown;
+      let timedOut = false;
+      // The stop had come when the timeout fired: the timeout only ended the wait for a stopped task.
+      let stoppedFirst = false;
+      // The stop deadline ended the wait: the handler is still running, and is detached.
+      let cutOff = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          stoppedFirst = signal.aborted;
+          resolve();
+        }, taskTimeoutMs);
+      });
+      const cut =
+        stopGraceMs === undefined
+          ? undefined
+          : untilDeadline(undefined, false, this.#cut);
+      try {
+        await Promise.race([
+          handle(toLeasedTask(task), {
+            signal: taskController.signal,
+            stop: signal,
+            detached: this.#cut,
+          }).then(
+            (result) => {
+              handlerOk = true;
+              handlerRendered = (result as { rendered?: unknown } | undefined)
+                ?.rendered;
+            },
+            (err) => {
+              handlerRejection = err;
+            },
+          ),
+          timeout,
+          lost.promise,
+          ...(cut
+            ? [
+                cut.late.then(() => {
+                  cutOff = true;
+                }),
+              ]
+            : []),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+        cut?.cancel();
+        clearInterval(heartbeat);
+        signal.removeEventListener('abort', onShutdown);
+      }
+      // The outcome is read once, as the race ended: a handler that settles after a timeout must not
+      // change the branch below.
+      const ok = handlerOk;
+      const handlerError = handlerRejection;
+      const rendered = handlerRendered;
+      ended = true;
+      if (cutOff) {
+        // Still running at the stop deadline. The worker makes no more calls for it (no renewal, no
+        // terminal call, no gate call) and reports nothing: its claim waits out its lease, and this
+        // delivery stays counted. `run.leaseLost`: no pending gate call takes the lock back or makes
+        // a final action again.
+        taskController.abort();
+        settled = true;
+        run.leaseLost = true;
         logNeverThrow(
           logger,
-          `resize worker: completing task ${task.taskId} failed`,
-          err,
+          `resize worker: task ${task.taskId} was still running at the stop deadline (stopGraceMs ${stopGraceMs} ms) — detached: it starts no new upload, media write or delete, and its claim is left to its lease (this delivery counts as an attempt)`,
+          undefined,
+          'warn',
+        );
+        return;
+      }
+      if (timedOut) {
+        // Abort at once: the handler must not wait behind a pending gate call. A timed-out handler
+        // runs on: its queue writes are token-fenced, and its media replace is refused over rows whose
+        // signatures changed since its task started (MongoMediaStore), so it can still replace a newer
+        // row that carries the same signatures.
+        taskController.abort();
+      }
+      // From here on every wait of this task shares one deadline: the task's end, and with it the
+      // loop and the shutdown, waits for the queue's renewals and the lock store for at most one gate
+      // bound in all. A gate call made after the deadline is still sent, but its answer is not
+      // waited for.
+      const gateDeadline = gateDeadlineIn(this.#gateWaitMs);
+      // A renewal still in flight may yet report the lease lost: wait for its answer first, on every
+      // queue (a gating one too).
+      if (
+        renewals.size > 0 &&
+        !(await this.#within(Promise.all(renewals).then(nothing), gateDeadline))
+      ) {
+        logNeverThrow(
+          logger,
+          this.#cut.aborted
+            ? `resize worker: the lease renewal of task ${task.taskId} had not answered at the stop deadline (stopGraceMs ${stopGraceMs} ms) — the task ends without its answer`
+            : `resize worker: the lease renewal of task ${task.taskId} did not answer within ${this.#gateWaitMs} ms — the task ends without its answer${gate ? '; no time left after the lease renewal: its gate calls are sent without waiting for them' : ''}`,
+          undefined,
+          'warn',
         );
       }
-    } else if (signal.aborted && !notRetryable(handlerError)) {
-      // Stopped by the shutdown, not by its own failure: not an attempt. A stop that came before
-      // the task's timeout is a give-back too: the timeout only ended the wait for a stopped task.
-      // A non-retryable error still dead-letters: the task proved it can never succeed before the
-      // shutdown stopped it.
-      await this.#giveBackAtShutdown(task, coordination, {
-        gateDeadline,
-        run,
-        handlerError,
-      });
-    } else {
-      await this.#finish(task, coordination, handlerError, {
-        gateDeadline,
-        run,
-        claim,
-      });
+      // True when a renewal reported the lease lost. Another worker may hold the task now. Any write
+      // would be stale: SQS accepts the delete of an old receipt, and both deliveries share the gate
+      // owner, so a completion here would release the gate of the delivery that runs it now. So no
+      // terminal call, no gate call and no event: the task is left to its next delivery.
+      const leftAfterLeaseLoss = (): boolean => {
+        if (!leaseLost) {
+          return false;
+        }
+        taskController.abort();
+        const failure =
+          handlerError === undefined ? '' : `: ${causeText(handlerError)}`;
+        logNeverThrow(
+          logger,
+          `resize worker: task ${task.taskId} lost its lease — left to its next delivery${failure}`,
+          undefined,
+          'warn',
+        );
+        return true;
+      };
+      if (leftAfterLeaseLoss()) {
+        return;
+      }
+      // Best-effort deduplication must not spend the remaining lease before the durable queue
+      // outcome. Late gate answers are repaired by #finalGate, so give settled calls one turn.
+      await this.#within(gateCalls, gateDeadlineIn(0));
+      // A renewal whose wait the gate bound or the stop deadline ended may have reported the lease
+      // lost while the gate calls were waited for.
+      if (leftAfterLeaseLoss()) {
+        return;
+      }
+      settled = true;
+
+      if (timedOut && !stoppedFirst) {
+        await this.#finish(
+          task,
+          coordination,
+          new ResizeError(
+            `resize worker: task ${task.taskId} exceeded taskTimeoutMs (${taskTimeoutMs}ms)`,
+            { code: 'RESIZE_TASK_TIMEOUT' },
+          ),
+          { gateDeadline, run, claim },
+        );
+      } else if (ok) {
+        try {
+          const completed = await this.#untilCut(
+            `completing task ${task.taskId}`,
+            (ioSignal) => tasks.complete(task, { signal: ioSignal }),
+            leaseController.signal,
+          );
+          if (completed === TIMED_OUT) {
+            return;
+          }
+          if (leftAfterLeaseLoss()) {
+            return;
+          }
+          if (completed) {
+            run.terminal = true;
+            clearTimeout(expiryTimer);
+            await this.#finalGate(
+              run,
+              (deadline, detached) =>
+                this.#releaseGate(task, gate, deadline, detached),
+              gateDeadline,
+            );
+            await this.#report('completed', task, undefined, claim, rendered);
+          } else {
+            logNeverThrow(
+              logger,
+              `resize worker: task ${task.taskId} finished, but this worker no longer holds it — its previews are stored; the next delivery finds them fresh`,
+              undefined,
+              'warn',
+            );
+          }
+        } catch (err) {
+          logNeverThrow(
+            logger,
+            `resize worker: completing task ${task.taskId} failed`,
+            err,
+          );
+        }
+      } else if (signal.aborted && !notRetryable(handlerError)) {
+        // Stopped by the shutdown, not by its own failure: not an attempt. A stop that came before
+        // the task's timeout is a give-back too: the timeout only ended the wait for a stopped task.
+        // A non-retryable error still dead-letters: the task proved it can never succeed before the
+        // shutdown stopped it.
+        await this.#giveBackAtShutdown(task, coordination, {
+          gateDeadline,
+          run,
+          handlerError,
+        });
+      } else {
+        await this.#finish(task, coordination, handlerError, {
+          gateDeadline,
+          run,
+          claim,
+        });
+      }
+    } finally {
+      clearTimeout(expiryTimer);
     }
   }
 
@@ -843,13 +919,22 @@ export class Consumer {
       if (dead) {
         const cooldownMs =
           coordination?.cooldownMs ?? defaultCoordination.cooldownMs;
-        const failed = await this.#untilCut(`failing task ${task.taskId}`, () =>
-          tasks.fail(task, 'dead', text, { cooldownMs }),
+        const failed = await this.#untilCut(
+          `failing task ${task.taskId}`,
+          (ioSignal) =>
+            tasks.fail(task, 'dead', text, { cooldownMs, signal: ioSignal }),
+          opts.run?.lease,
         );
         if (failed === TIMED_OUT) {
           return;
         }
+        if (opts.run?.leaseLost) {
+          return;
+        }
         if (failed) {
+          if (opts.run) {
+            opts.run.terminal = true;
+          }
           logNeverThrow(
             logger,
             `resize worker: task ${task.taskId} of media ${task.mediaId} is dead (${attempt}, ${deadReason(error, opts.forceDead)}) — new tasks for its media and pipeline wait ${cooldownMs} ms: ${text}`,
@@ -873,13 +958,21 @@ export class Consumer {
       }
       const retryInMs = backoffMs(task.attempts, timing);
       const retryAt = new Date(Date.now() + retryInMs);
-      const failed = await this.#untilCut(`failing task ${task.taskId}`, () =>
-        tasks.fail(task, { retryAt }, text),
+      const failed = await this.#untilCut(
+        `failing task ${task.taskId}`,
+        (ioSignal) => tasks.fail(task, { retryAt }, text, { signal: ioSignal }),
+        opts.run?.lease,
       );
       if (failed === TIMED_OUT) {
         return;
       }
+      if (opts.run?.leaseLost) {
+        return;
+      }
       if (failed) {
+        if (opts.run) {
+          opts.run.terminal = true;
+        }
         logNeverThrow(
           logger,
           `resize worker: task ${task.taskId} of media ${task.mediaId} failed (${attempt}) — retrying in ${retryInMs} ms: ${text}`,
@@ -922,7 +1015,9 @@ export class Consumer {
     }
     return {
       locks,
-      key: gateKey(task.resizer, task.queue, task.mediaId, task.pipeline),
+      key:
+        task.gateKey ??
+        gateKey(task.resizer, task.queue, task.mediaId, task.pipeline),
       owner: task.gateOwner,
       gateTtlMs: coordination.gateTtlMs,
     };
@@ -952,7 +1047,7 @@ export class Consumer {
     const held = await this.#gateCall(
       task,
       'extending',
-      () => gate.locks.extend(gate.key, gate.owner, ttlMs),
+      (signal) => gate.locks.extend(gate.key, gate.owner, ttlMs, { signal }),
       deadline,
       how,
     );
@@ -960,7 +1055,7 @@ export class Consumer {
       await this.#gateCall(
         task,
         'taking back',
-        () => gate.locks.acquire(gate.key, gate.owner, ttlMs),
+        (signal) => gate.locks.acquire(gate.key, gate.owner, ttlMs, { signal }),
         deadline,
         how,
       );
@@ -978,6 +1073,7 @@ export class Consumer {
     retake: () => boolean,
     gateDeadline: GateDeadline,
     run: GateRun | undefined,
+    detached = false,
   ): Promise<void> {
     return this.#finalGate(
       run,
@@ -988,6 +1084,7 @@ export class Consumer {
           : Promise.resolve();
       },
       gateDeadline,
+      detached,
     );
   }
 
@@ -1001,8 +1098,9 @@ export class Consumer {
     run: GateRun | undefined,
     act: (deadline: GateDeadline, detached?: boolean) => Promise<void>,
     deadline: GateDeadline,
+    detached = false,
   ): Promise<void> {
-    const first = act(deadline);
+    const first = act(deadline, detached);
     if (run) {
       run.final = first;
       run.again = () => act(gateDeadlineIn(this.#gateWaitMs), true);
@@ -1026,7 +1124,7 @@ export class Consumer {
     await this.#gateCall(
       task,
       'releasing',
-      () => gate.locks.release(gate.key, gate.owner),
+      (signal) => gate.locks.release(gate.key, gate.owner, { signal }),
       deadline,
       { detached },
     );
@@ -1041,7 +1139,7 @@ export class Consumer {
   async #gateCall(
     task: ClaimedTask,
     action: 'extending' | 'releasing' | 'taking back',
-    call: () => Promise<boolean>,
+    call: (signal: AbortSignal) => Promise<boolean>,
     deadline: GateDeadline,
     { run, detached }: GateCallOptions = {},
   ): Promise<boolean | undefined> {
@@ -1055,7 +1153,23 @@ export class Consumer {
     };
     let answer: Promise<boolean | undefined>;
     try {
-      answer = Promise.resolve(call()).then((held) => held, failed);
+      const io = new AbortController();
+      const abort = () => io.abort();
+      const timer = setTimeout(abort, Math.max(1, msLeft(deadline)));
+      timer.unref();
+      if (this.#cut.aborted) {
+        abort();
+      } else {
+        this.#cut.addEventListener('abort', abort, { once: true });
+      }
+      // Observe the real answer even after cancellation: a driver that ignored it may have
+      // applied a late extend, which still needs the final gate action repeated below.
+      answer = Promise.try(() => call(io.signal))
+        .then((held) => held, failed)
+        .finally(() => {
+          clearTimeout(timer);
+          this.#cut.removeEventListener('abort', abort);
+        });
     } catch (err) {
       return failed(err);
     }
@@ -1125,10 +1239,15 @@ export class Consumer {
    */
   async #untilCut<T>(
     what: string,
-    call: () => T | PromiseLike<T>,
+    call: (signal: AbortSignal) => T | PromiseLike<T>,
+    lease?: AbortSignal,
   ): Promise<T | typeof TIMED_OUT> {
     const { stopGraceMs, logger } = this.#deps;
-    const answer = Promise.try(call);
+    const answer = queueIo(
+      this.#deps.timing.operationTimeoutMs ?? 30_000,
+      call,
+      lease ? AbortSignal.any([this.#cut, lease]) : this.#cut,
+    );
     if (stopGraceMs === undefined) {
       return answer;
     }
@@ -1195,23 +1314,34 @@ export class Consumer {
     // the task back after the next holder may have completed it and released the gate.
     const gate = this.#gate(task, coordination);
     if (gate) {
-      await this.#holdUntil(
+      const holding = this.#holdUntil(
         task,
         gate,
         Date.now() + gate.gateTtlMs,
         never,
         opts.gateDeadline ?? gateDeadlineIn(this.#gateWaitMs),
         opts.run,
+        true,
       );
+      await this.#within(holding, gateDeadlineIn(0));
+    }
+    if (opts.run?.leaseLost) {
+      return;
     }
     try {
       const held = await this.#untilCut(
         `giving task ${task.taskId} back`,
-        () =>
+        (ioSignal) =>
           tasks.release
-            ? tasks.release(task)
-            : tasks.fail(task, { retryAt: new Date() }, reason),
+            ? tasks.release(task, { signal: ioSignal })
+            : tasks.fail(task, { retryAt: new Date() }, reason, {
+                signal: ioSignal,
+              }),
+        opts.run?.lease,
       );
+      if (held === true && opts.run) {
+        opts.run.terminal = true;
+      }
       if (held !== TIMED_OUT && held && done) {
         logNeverThrow(logger, done, undefined, 'info');
       }

@@ -390,7 +390,7 @@ const NEXT_COMMON = `  1. src/config/resize.ts: set mediaModelName to your media
 const NEXT_EAGER = `
 Done. Next:
 ${NEXT_COMMON}
-  4. Import src/resizer.ts where you need the Resizer, and call generate() at upload.`;
+  4. Import src/resizer.ts where you need the Resizer, and call await resizer.ensure(String(file.id), ['thumb'], { mode: 'inline' }) after saving the original.`;
 
 const QUEUE_WRITTEN = `\`queues\` in src/config/resize.ts defines the 'default' queue: driver 'database' needs no Lock
      model; a queue on driver 'sqs' needs the framework's Lock indexes instead.`;

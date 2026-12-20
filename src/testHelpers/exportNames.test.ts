@@ -31,7 +31,7 @@ test('type exports come from export lists, own declarations and types.d.ts', asy
   const main = await entryOf('.');
   for (const name of [
     'MediaLike',
-    'ResolveOpts',
+    'ProfileResult',
     'TaskAddResult',
     'DecodeBox',
     'ResizerOptions',
@@ -65,7 +65,7 @@ const PKG = '@adaptivestone/framework-module-resize';
 // Each valid form on its own, in a ```ts fence, then the same Resizer import in plain prose.
 const validLines = [
   `import { Resizer, type MediaLike } from '${PKG}';`,
-  `import type { ResolveOpts } from "${PKG}";`,
+  `import type { ProfileResult } from "${PKG}";`,
   `import ResizeTaskModel from '${PKG}/framework/ResizeTaskModel.js';`,
   `import * as fs from '${PKG}/drivers/fs.js';`,
   `import '${PKG}/drivers/sqs.js';`,
@@ -101,7 +101,7 @@ test('docImports reads every import form inside code fences', () => {
     {
       subpath: '.',
       typeOnly: true,
-      named: [{ name: 'ResolveOpts', type: false }],
+      named: [{ name: 'ProfileResult', type: false }],
       sideEffect: false,
     },
     {

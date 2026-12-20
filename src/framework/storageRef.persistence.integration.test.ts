@@ -106,37 +106,30 @@ test('refs survive media save/load and fresh-driver preview generation', async (
       assert.deepEqual(loaded.original?.storageRef, original.storageRef);
 
       resetResizerForTests();
-      const worker = new FrameworkResizer({ storage: createStorage() });
-      const result = await worker.generate({
-        media: loaded,
-        sizes: [{ width: 8, height: 8 }],
-        formats: ['webp'],
-        persist: false,
+      const worker = new FrameworkResizer({
+        storage: createStorage(),
+        profiles: {
+          thumb: {
+            geometry: { mode: 'cover', width: 8, height: 8 },
+            formats: ['webp'],
+          },
+        },
       });
-      assert.equal(result.created.length, 1);
-      await Media.findByIdAndUpdate(row.id, {
-        $push: { previews: { $each: result.created } },
+      const [result] = await worker.ensure(String(row.id), ['thumb'], {
+        mode: 'inline',
       });
+      assert.equal(result.status, 'created');
       const reloaded = (await Media.findById(
         row.id,
       ).lean()) as unknown as MediaLike;
       assert.deepEqual(
         reloaded.previews?.[0]?.storageRef,
-        result.created[0].storageRef,
+        result.preview.storageRef,
       );
-      const { decision } = await worker.resolve({
-        media: reloaded,
-        sizes: [{ width: 8, height: 8 }],
-        formats: ['webp'],
-        enqueueMissing: false,
-      });
-      assert.equal(
-        decision.ready.length,
-        1,
-        `${name} ${namespace ?? 'ungrouped'}`,
-      );
+      const [entry] = worker.read(reloaded, ['thumb']);
+      assert.equal(entry.status, 'ready', name);
       if (namespace) {
-        assert.match(decision.ready[0].url, /products\/p1\/previews\//);
+        assert.match(entry.url, /products\/p1\/previews\//);
       }
     }
   }

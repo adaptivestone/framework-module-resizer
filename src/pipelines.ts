@@ -1,36 +1,71 @@
-// A Resizer's named pipelines, fixed at construction. `default` always exists: unregistered, it
-// has no steps.
+// Named pipeline definitions are immutable snapshots shared by the reader and renderer.
 import type { Pipeline } from './contracts/pipeline.ts';
 import { ResizeConfigError } from './errors.ts';
 
-// Unknown pipeline name → the shared, frozen empty pipeline (no steps). One frozen
-// constant avoids per-call allocation + accidental mutation of a "default".
 const EMPTY_PIPELINE: Pipeline = Object.freeze({});
 
 export class PipelineRegistry {
-  readonly #pipelines: Map<string, Pipeline>;
+  readonly #pipelines = new Map<string, Pipeline>();
 
-  constructor(pipelines?: Record<string, Pipeline>) {
-    this.#pipelines = new Map(Object.entries(pipelines ?? {}));
-    // The read serves stale rows unless `serveStale === false`, so any other value than a boolean
-    // ('false', 0, null from a JavaScript host) would serve them: refuse it here.
-    for (const [name, pipeline] of this.#pipelines) {
-      const serveStale: unknown = pipeline?.serveStale;
-      if (serveStale !== undefined && typeof serveStale !== 'boolean') {
-        throw new ResizeConfigError(
-          `resize: pipeline '${name}': \`serveStale\` must be a boolean`,
-          { code: 'RESIZE_CONFIG_INVALID' },
-        );
+  constructor(pipelines: Record<string, Pipeline> = {}) {
+    for (const [name, pipeline] of Object.entries(pipelines)) {
+      const invalid = (message: string): never => {
+        throw new ResizeConfigError(`resize: pipeline '${name}': ${message}`, {
+          code: 'RESIZE_CONFIG_INVALID',
+        });
+      };
+      if (
+        !pipeline ||
+        typeof pipeline !== 'object' ||
+        Array.isArray(pipeline)
+      ) {
+        invalid('expected a pipeline object');
       }
+      // Reject the removed spelling even when undefined or inherited. Silently dropping a
+      // watermark/redaction during an upgrade would publish different pixels under its recipe.
+      if ('variantSteps' in pipeline) {
+        invalid('`variantSteps` was removed; use `steps`');
+      }
+      if (
+        pipeline.version !== undefined &&
+        typeof pipeline.version !== 'string'
+      ) {
+        invalid('version must be a string');
+      }
+      if (
+        pipeline.serveStale !== undefined &&
+        typeof pipeline.serveStale !== 'boolean'
+      ) {
+        invalid('`serveStale` must be a boolean');
+      }
+      const copy: Pipeline = { ...pipeline };
+      const validate = (key: 'steps' | 'beforeSteps') => {
+        const list = pipeline[key];
+        if (
+          list !== undefined &&
+          (!Array.isArray(list) ||
+            list.some((step) => typeof step !== 'function'))
+        ) {
+          invalid(`invalid ${key}`);
+        }
+      };
+      validate('steps');
+      validate('beforeSteps');
+      if (pipeline.steps !== undefined) {
+        copy.steps = [...pipeline.steps];
+        Object.freeze(copy.steps);
+      }
+      if (pipeline.beforeSteps !== undefined) {
+        copy.beforeSteps = [...pipeline.beforeSteps];
+        Object.freeze(copy.beforeSteps);
+      }
+      this.#pipelines.set(name, Object.freeze(copy));
     }
   }
 
-  /** Look up a pipeline; an unknown name → the shared frozen empty pipeline (no steps). */
   get(name: string): Pipeline {
     return this.#pipelines.get(name) ?? EMPTY_PIPELINE;
   }
-
-  /** True when `name` is registered. `default` always exists: unregistered, it has no steps. */
   has(name: string): boolean {
     return name === 'default' || this.#pipelines.has(name);
   }

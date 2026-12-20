@@ -4,7 +4,7 @@
 //   1. a copy of the earlier per-variant loop (one decode, `clone()` per variant), for information;
 //   2. "resize once per size": one decode and resize per size, then each format encoded from the
 //      raw pixels, with the sizes taken from the same plan the new path uses;
-//   3. the new path, through the real `Resizer.generate()`.
+//   3. the new path, through the real `Resizer.ensure()`.
 // The verdict is relative: per round, `r = 3 / 2` for wall and CPU time, with a second copy of
 // path 2 as an A/A control that tells whether the machine was quiet enough to judge. AVIF and the
 // peak memory of each path are printed for the record only. Exit code: 0 PASS, 1 FAIL,
@@ -17,28 +17,52 @@ import sharp, {
   type OutputInfo,
   type OutputOptions,
 } from 'sharp';
-import { Catalog } from '../src/catalog.ts';
 import defaultResizeConfig from '../src/config/resize.ts';
 import { SharpEngine } from '../src/engines/sharp.ts';
 import { runBounded } from '../src/helpers/concurrency.ts';
-import { calculateResizedDimensions, coverDimensions } from '../src/images.ts';
 import { Resizer, type ResizeStorage } from '../src/index.ts';
+import { PipelineRegistry } from '../src/pipelines.ts';
 import { planRules, planVariants, type SizePlan } from '../src/plan.ts';
-import { fakeMedia } from '../src/testHelpers/fakes.ts';
+import { Profiles } from '../src/profiles.ts';
+import { docMedia } from '../src/testHelpers/fakes.ts';
 import type {
+  MediaLike,
   PreviewFormat,
   PreviewScope,
+  ProfileCatalog,
   ResizeConfig,
-  SizeInput,
 } from '../src/types.d.ts';
 
 const SOURCE_WIDTH = 6000;
 const SOURCE_HEIGHT = 4000;
-const SIZES: SizeInput[] = [
-  { fit: true },
-  { width: 620 },
-  { width: 300, height: 300 },
-];
+const SIZES = [
+  { mode: 'inside', width: 2000, height: 1200 },
+  { mode: 'width', width: 620 },
+  { mode: 'cover', width: 300, height: 300 },
+] as const;
+function definitions(
+  formats: PreviewFormat[],
+  pipeline = 'default',
+): ProfileCatalog {
+  return Object.fromEntries(
+    SIZES.map((geometry, index) => [
+      [pipeline, formats.length, index].join('-'),
+      { geometry, formats, pipeline },
+    ]),
+  );
+}
+
+function compiled(formats: PreviewFormat[]) {
+  const spec = definitions(formats);
+  return new Profiles(
+    spec,
+    config,
+    new PipelineRegistry({ default: {} }),
+    new SharpEngine(),
+  )
+    .select(Object.keys(spec))
+    .flatMap((p) => p.variants);
+}
 const GATE_FORMATS: PreviewFormat[] = ['jpeg', 'webp'];
 const AVIF_FORMATS: PreviewFormat[] = ['jpeg', 'webp', 'avif'];
 const MIN_ROUNDS = 9;
@@ -116,8 +140,7 @@ async function oldPerVariant(
   buf: Buffer,
   formats: PreviewFormat[],
 ): Promise<number> {
-  const catalog = new Catalog({ config });
-  const variants = catalog.expand(SIZES, formats, SCOPE);
+  const variants = compiled(formats);
   const base = sharp(buf, {
     failOn: 'none',
     sequentialRead: true,
@@ -126,35 +149,22 @@ async function oldPerVariant(
   });
   let bytes = 0;
   await runBounded(variants, concurrency, undefined, async (v) => {
-    const { width, height } = v.fit
-      ? calculateResizedDimensions(
-          SOURCE_WIDTH,
-          SOURCE_HEIGHT,
-          undefined,
-          undefined,
-          true,
-          config.maxSize,
-        )
-      : coverDimensions(
-          SOURCE_WIDTH,
-          SOURCE_HEIGHT,
-          v.requestedWidth,
-          v.requestedHeight,
-          config.limits.resultDimension,
-        );
+    const width = 'width' in v.geometry ? v.geometry.width : undefined;
+    const height = 'height' in v.geometry ? v.geometry.height : undefined;
+    const inside = v.geometry.mode === 'inside';
     let img = base
       .clone()
       .rotate()
       .resize(
         width,
         height,
-        v.fit
+        inside
           ? { fit: 'inside', withoutEnlargement: true }
           : { fit: 'cover', position: 'center' },
       )
       .toColorspace('srgb');
     const s = config.encode.sharpen;
-    if (s && (v.fit ? s.fit : s.cover)) {
+    if (s && (inside ? s.fit : s.cover)) {
       img = img.sharpen();
     }
     const data = await img
@@ -180,7 +190,7 @@ async function oldOncePerSize(
   };
   const plans = planVariants(
     info,
-    new Catalog({ config }).expand(SIZES, formats, SCOPE),
+    compiled(formats),
     planRules(config, SCOPE, {}, new SharpEngine().animatedFormats),
   );
   const rendered = new Map<
@@ -235,6 +245,7 @@ async function oldOncePerSize(
   return bytes;
 }
 
+const documents = new Map<string, MediaLike>();
 /** Path 3 runs on one Resizer, built once (one Resizer per name per process). */
 function makeResizer(buf: Buffer): Resizer {
   const storage: ResizeStorage = {
@@ -250,7 +261,13 @@ function makeResizer(buf: Buffer): Resizer {
   };
   return new Resizer({
     storage,
-    media: fakeMedia(),
+    media: docMedia(documents),
+    profiles: {
+      ...definitions(GATE_FORMATS),
+      ...definitions(AVIF_FORMATS),
+      ...definitions(GATE_FORMATS, 'unchanged'),
+      ...definitions(AVIF_FORMATS, 'unchanged'),
+    },
     config,
     logger: { info() {}, warn() {}, error() {} },
     pipelines: {
@@ -266,17 +283,20 @@ async function newPath(
   formats: PreviewFormat[],
   pipeline = 'default',
 ): Promise<number> {
-  const { created, failed } = await resizer.generate({
-    media: {
-      id: 'bench',
-      original: { storageRef: 'src', format: 'jpeg' },
-      previews: [],
-    },
-    sizes: SIZES,
-    formats,
-    pipeline,
-    persist: false,
+  documents.set('bench', {
+    id: 'bench',
+    original: { storageRef: 'src', format: 'jpeg', sourceRevision: 'bench' },
+    previews: [],
   });
+  const result = await resizer.ensure(
+    'bench',
+    Object.keys(definitions(formats, pipeline)),
+    { mode: 'inline' },
+  );
+  const created = result.flatMap((row) =>
+    row.status === 'created' ? [row.preview] : [],
+  );
+  const failed = result.length - created.length;
   if (failed > 0 || created.length !== SIZES.length * formats.length) {
     throw new Error(
       `bench: the new path made ${created.length} previews, ${failed} failed`,

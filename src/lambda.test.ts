@@ -21,7 +21,7 @@ import {
 import { RoutingTaskQueue } from './routing.ts';
 import {
   clockLocks,
-  fakeMedia,
+  docMedia,
   MemoryTaskQueue,
   PlainTaskQueue,
   silentLogger,
@@ -36,7 +36,7 @@ import {
   recordOf,
 } from './testHelpers/pushHarness.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
-import type { Preview } from './types.d.ts';
+import type { MediaLike, ProfileCatalog } from './types.d.ts';
 
 const BULK_URL = 'https://sqs.eu-west-1.amazonaws.com/123456789012/resize-bulk';
 const BULK_ARN = 'arn:aws:sqs:eu-west-1:123456789012:resize-bulk';
@@ -74,9 +74,33 @@ function realResizer(
 ) {
   const { sqs: given, uploadDelayMs, verify, ...options } = over;
   const sqs = given ?? fakeSqs();
-  const rows = new Map<string, Preview[]>();
+  const file: MediaLike = {
+    id: 'm1',
+    original: {
+      storageRef: { key: 'o' },
+      sourceRevision: 'lambda-source-1',
+      format: 'jpeg',
+      width: 640,
+      height: 480,
+    },
+    previews: [],
+  };
+  const docs = new Map([['m1', file]]);
+  const rows = { get: (id: string) => docs.get(id)?.previews };
+  const media = docMedia(docs);
+  if (verify) {
+    media.verify = verify;
+  }
+  const profiles: ProfileCatalog = Object.fromEntries(
+    Array.from({ length: 64 }, (_, i) => [
+      `p${i}`,
+      { geometry: { mode: 'width', width: 16 + i }, formats: ['jpeg'] },
+    ]),
+  );
   let uploads = 0;
   const resizer = new Resizer({
+    profiles,
+    register: true,
     config: makeImageConfig({ concurrency: 1, formats: ['jpeg'] }),
     logger: silentLogger,
     storage: {
@@ -90,20 +114,7 @@ function realResizer(
       },
       publicUrl: () => '',
     },
-    media: fakeMedia({
-      previews: rows,
-      ...(verify ? { verify } : {}),
-      load: async (id) => ({
-        id,
-        original: {
-          storageRef: { key: 'o' },
-          format: 'jpeg',
-          width: 640,
-          height: 480,
-        },
-        previews: rows.get(id) ?? [],
-      }),
-    }),
+    media,
     locks: clockLocks(),
     tasks: sqsQueue(sqs),
     metrics: new NoopMetrics(),
@@ -112,19 +123,38 @@ function realResizer(
   return { resizer, sqs, rows, uploads: () => uploads };
 }
 
-/** A task body with `n` different JPEG variants. */
-const bodyOf = (n: number) => ({
-  resizer: 'default',
-  queue: 'default',
-  mediaId: 'm1',
-  pipeline: 'default',
-  previews: Array.from({ length: n }, (_, i) => ({
-    sizeKey: `${16 + i}w`,
-    format: 'jpeg',
-    requestedWidth: 16 + i,
-  })),
-  gateOwner: 'g1',
-});
+/** Build a delivered message through the same compiled-profile ensure used by producers. */
+async function bodyOf(n: number) {
+  if (n === 0) {
+    return {
+      resizer: 'default',
+      queue: 'default',
+      mediaId: 'm1',
+      pipeline: 'default',
+      previews: [],
+    };
+  }
+  const resizer = getResizer();
+  await resizer.ready();
+  const tasks = resizer.tasks as SqsTaskQueue;
+  const original = tasks.add.bind(tasks);
+  let task: Parameters<typeof tasks.add>[0] | undefined;
+  tasks.add = async (body, opts) => {
+    task = structuredClone(body);
+    return original(body, opts);
+  };
+  try {
+    await resizer.ensure(
+      'm1',
+      Array.from({ length: n }, (_, i) => `p${i}`),
+      { mode: 'queue' },
+    );
+  } finally {
+    tasks.add = original;
+  }
+  assert.ok(task, 'the producer retained its compiled profile task');
+  return task;
+}
 
 /** A logger that keeps each line, with its level, for a test to read. */
 const recording = () => {
@@ -230,7 +260,7 @@ test('under push delivery both kinds of step get no meta.signal: there is no wor
             return r;
           },
         ],
-        variantSteps: [
+        steps: [
           (r, m) => {
             variant = m.signal;
             return r;
@@ -240,7 +270,7 @@ test('under push delivery both kinds of step get no meta.signal: there is no wor
     },
   });
   const out = await handler(
-    { Records: [recordOf('a', { body: bodyOf(1) })] },
+    { Records: [recordOf('a', { body: await bodyOf(1) })] },
     contextOf(60_000),
   );
   assert.deepEqual(out.batchItemFailures, []);
@@ -256,7 +286,11 @@ test('a Resizer constructed after the first invocation is not served: its task f
   const handler = await warmed(createSqsHandler({ logger }));
   realResizer({ sqs, tasks, name: 'late' });
   const out = await handler(
-    { Records: [recordOf('a', { body: { ...bodyOf(1), resizer: 'late' } })] },
+    {
+      Records: [
+        recordOf('a', { body: { ...(await bodyOf(1)), resizer: 'late' } }),
+      ],
+    },
     contextOf(60_000),
   );
   assert.deepEqual(out.batchItemFailures, [{ itemIdentifier: 'a' }]);
@@ -382,7 +416,7 @@ for (const order of [
       resizers: [getResizer('a')],
       logger: silentLogger,
     });
-    const body = { ...bodyOf(0), resizer: 'a' };
+    const body = { ...(await bodyOf(0)), resizer: 'a' };
     assert.deepEqual(
       await fixed({ Records: [recordOf('m', { body })] }, contextOf(60_000)),
       { batchItemFailures: [] },
@@ -472,7 +506,11 @@ test('a Resizer on its own queue may stay out of `resizers`, and its tasks are n
   const { logger, text } = recording();
   const handler = createSqsHandler({ resizers: [resizer], logger });
   const out = await handler(
-    { Records: [recordOf('a', { body: { ...bodyOf(1), resizer: 'other' } })] },
+    {
+      Records: [
+        recordOf('a', { body: { ...(await bodyOf(1)), resizer: 'other' } }),
+      ],
+    },
     contextOf(60_000),
   );
   assert.deepEqual(out.batchItemFailures, [{ itemIdentifier: 'a' }]);
@@ -587,7 +625,7 @@ test('records go to their queue by event source, each with that queue timing', a
         recordOf('a', { arn: QUEUE_ARN }),
         recordOf('b', {
           arn: BULK_ARN,
-          body: { ...bodyOf(0), queue: 'bulk' },
+          body: { ...(await bodyOf(0)), queue: 'bulk' },
         }),
       ],
     },
@@ -667,7 +705,7 @@ test('a metrics sink is flushed once per invocation, after the batch', async () 
 
 test('a full run, then its duplicate delivery, renders once', async () => {
   const { sqs, rows, uploads } = realResizer();
-  const body = bodyOf(2);
+  const body = await bodyOf(2);
   const handler = batchHandler(() => wiringOf({ logger: silentLogger }), {
     settleMarginMs: 100,
   });
@@ -716,7 +754,7 @@ test('a lease SQS would refuse counted from the receipt is capped: the task runs
     settleMarginMs: 100,
   });
   const out = await handler(
-    { Records: [recordOf('a', { body: bodyOf(2) })] },
+    { Records: [recordOf('a', { body: await bodyOf(2) })] },
     contextOf(60_000),
   );
   assert.deepEqual(out.batchItemFailures, []);
@@ -734,7 +772,7 @@ test('a stop mid-task keeps the finished variants, and the retry renders only th
   // The whole task takes at least 960 ms, and its budget is 600 ms.
   const count = 8;
   const { rows, uploads } = realResizer({ uploadDelayMs: 120 });
-  const body = bodyOf(count);
+  const body = await bodyOf(count);
   const handler = await warmed(
     batchHandler(() => wiringOf({ logger: silentLogger }), {
       stopBeforeTimeoutMs: 400,
@@ -776,7 +814,7 @@ test('through the public entry a hung task returns about 2 s before the deadline
   const handler = await warmed(createSqsHandler({ logger: silentLogger }));
   const c = contextOf(4500);
   const out = await handler(
-    { Records: [recordOf('a', { body: bodyOf(1) })] },
+    { Records: [recordOf('a', { body: await bodyOf(1) })] },
     c,
   );
   const left = c.getRemainingTimeInMillis();
@@ -792,7 +830,7 @@ test('through the public entry a 3 s function never starts a task', async () => 
   const { logger, lines } = recording();
   const handler = await warmed(createSqsHandler({ logger }));
   const out = await handler(
-    { Records: [recordOf('a', { body: bodyOf(1) })] },
+    { Records: [recordOf('a', { body: await bodyOf(1) })] },
     contextOf(3000),
   );
   assert.deepEqual(out.batchItemFailures, [{ itemIdentifier: 'a' }]);
@@ -811,7 +849,10 @@ test('an explicit stopBeforeTimeoutMs reaches the delivery: a reserve that leave
   const out = await createSqsHandler({
     stopBeforeTimeoutMs: 59_000,
     logger: silentLogger,
-  })({ Records: [recordOf('a', { body: bodyOf(1) })] }, contextOf(60_000));
+  })(
+    { Records: [recordOf('a', { body: await bodyOf(1) })] },
+    contextOf(60_000),
+  );
   assert.deepEqual(out.batchItemFailures, [{ itemIdentifier: 'a' }]);
   assert.deepEqual(sqs.visibility(), []);
   assert.equal(uploads(), 0);
@@ -834,7 +875,7 @@ test('at the smallest stopBeforeTimeoutMs the stop lands and finished work is st
   );
   const c = contextOf(5500);
   const out = await handler(
-    { Records: [recordOf('a', { body: bodyOf(40) })] },
+    { Records: [recordOf('a', { body: await bodyOf(40) })] },
     c,
   );
   assert.ok(

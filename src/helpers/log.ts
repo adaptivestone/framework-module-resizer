@@ -1,4 +1,4 @@
-// Logging on a path that must never throw (resolve, prewarm, the worker loop), and the guarded reads
+// Logging on a path that must never throw (read, dispatch, the worker loop), and the guarded reads
 // of a thrown value such a path needs. The host's logger is host code and may throw too, so its
 // failure falls back to the console instead of breaking the guarantee. A thrown value may be host
 // code as well: a getter, a `toString` or a Proxy trap can throw, and a message or a code can hold

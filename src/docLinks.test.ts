@@ -53,7 +53,7 @@ const relativeLinks = (file: string) => [
 test('the slug rule gives the anchors the documents already rely on', () => {
   const readme = docAnchors(read('README.md'));
   for (const anchor of [
-    'prewarm-issues',
+    'dispatch-issues',
     'adoptoriginal',
     'push-delivery-preview',
     'error-codes',

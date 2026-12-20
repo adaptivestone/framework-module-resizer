@@ -1,8 +1,7 @@
 // Optional `as const` schema fragment the host SPREADS into its media (`File`/`Media`)
 // model's `modelSchema`. It is the single source of truth for
 // the `original` + full `previews[]` shapes (src/types.d.ts Original/Preview), so a
-// hand-written host schema can't silently DROP a field the worker `$push`es
-// (fit / actualWidth / filters / …) on write.
+// hand-written host schemas keep revision fields and the rendered dimensions on commit.
 //
 // PLAIN POJO — NO imports at all (especially NO `mongoose` and NO
 // `@adaptivestone/framework`, so this file loads without either): only global constructors
@@ -25,6 +24,7 @@
 export const resizeMediaSchemaFragment = {
   // The driver's opaque, JSON-compatible locator plus module metadata.
   original: {
+    sourceRevision: { type: String },
     storageRef: { type: 'Mixed' },
     format: { type: String },
     size: { type: Number },
@@ -36,24 +36,21 @@ export const resizeMediaSchemaFragment = {
   // identity.
   previews: [
     {
+      sourceRevision: { type: String },
+      generation: { type: String },
+      profileStamp: { type: String },
       storageRef: { type: 'Mixed' },
-      // The full preview identity (resizer:pipeline:sizeKey:format:filters). The database
+      // The full preview identity (resizer:pipeline:@profile:format). The database
       // stores one row per identity, so it needs this path: strict mode would strip it.
       identity: { type: String },
       // Resizer and pipeline that generated this preview; absent means 'default'.
       resizer: { type: String },
       pipeline: { type: String },
       sizeKey: { type: String },
-      // Filters bag (Mixed). 'Mixed' string alias keeps this import-free; the host
-      // tightens the whole array with TsTypeOverride<Preview[]> for exact field types.
-      filters: { type: 'Mixed' },
-      requestedWidth: { type: Number },
-      requestedHeight: { type: Number },
       actualWidth: { type: Number },
       actualHeight: { type: Number },
       format: { type: String },
       contentType: { type: String },
-      fit: { type: Boolean },
       // The encoded preview's size and when it was stored.
       bytes: { type: Number },
       createdAt: { type: Date },
@@ -63,8 +60,22 @@ export const resizeMediaSchemaFragment = {
       encodeSig: { type: String },
     },
   ],
+  resizeGenerations: { type: 'Mixed' },
+  resizeCleanup: [
+    {
+      id: { type: String },
+      resizer: { type: String },
+      pipeline: { type: String },
+      ref: { type: 'Mixed' },
+      notBefore: { type: Date },
+    },
+  ],
 } as const;
 
-/** Module fields `resolve`/`generate` read. Hosts append their own:
+/** Module fields `read` and `readAndQueue` read. Hosts append their own:
  *  `.select(['mediaType', ...resizeMediaPaths])`. */
-export const resizeMediaPaths = ['original', 'previews'] as const;
+export const resizeMediaPaths = [
+  'original',
+  'previews',
+  'resizeGenerations',
+] as const;

@@ -1,37 +1,42 @@
-// Test-only: a real worker process whose afterTaskComplete tap never settles, stopped the way a
-// deploy stops one, with SIGTERM. worker.test.ts spawns it and watches it exit.
-import { Resizer } from '../resizer.ts';
+// A real profile worker whose completion observer never settles; the parent sends SIGTERM.
+import sharp from 'sharp';
+import { createResizer } from '../factory/createResizer.ts';
+import type { MediaLike } from '../types.d.ts';
 import { runWorker } from '../worker.ts';
-import { fakeMedia, MemoryTaskQueue, memoryStorage } from './fakes.ts';
-import { makeImageConfig } from './resizeConfig.ts';
+import { docMedia, MemoryTaskQueue, memoryStorage } from './fakes.ts';
 
 const print = (line: unknown) => {
   process.stdout.write(`${String(line)}\n`);
 };
 const logger = { info: print, warn: print, error: print };
 const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 5 } });
-const resizer = new Resizer({
-  config: makeImageConfig({ formats: ['webp'] }),
+const docs = new Map<string, MediaLike>();
+const files = memoryStorage();
+const images = await createResizer({
+  profiles: {
+    thumb: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
+  },
+  storage: files.storage,
+  media: docMedia(docs),
+  queue: tasks,
   logger,
-  storage: memoryStorage().storage,
-  // A media that is gone: the task completes with no render, so only the tap can hold the worker.
-  media: fakeMedia(),
-  tasks,
 });
-resizer.hook('afterTaskComplete', () => {
+const body = await sharp({
+  create: { width: 20, height: 20, channels: 3, background: 'red' },
+})
+  .png()
+  .toBuffer();
+const original = await images.uploadOriginal({ body, visibility: 'private' });
+docs.set('gone', { id: 'gone', original, previews: [] });
+await images.ensure('gone', ['thumb'], { mode: 'queue' });
+docs.delete('gone');
+images.hook('afterTaskComplete', () => {
   print('the tap is hanging');
   return new Promise<void>(() => {});
 });
-await tasks.add({
-  resizer: 'default',
-  queue: 'default',
-  mediaId: 'gone',
-  pipeline: 'default',
-  previews: [{ sizeKey: '10x10', format: 'webp' }],
-});
-
 const stop = new AbortController();
 process.once('SIGTERM', () => {
   stop.abort();
 });
-await runWorker({ logger, resizers: [resizer], signal: stop.signal });
+await runWorker({ logger, resizers: [images], signal: stop.signal });
+print('runWorker returned');

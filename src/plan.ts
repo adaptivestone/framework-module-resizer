@@ -3,14 +3,12 @@
 // values: no Sharp, no port, no I/O. The Processor turns the plan into pixels.
 import type { DecodeBox, SourceInfo } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
-import {
-  calculateResizedDimensions,
-  coverDimensions,
-  getPreviewIdentity,
-} from './images.ts';
+import { ResizeSetupError } from './errors.ts';
+import { getPreviewIdentity } from './images.ts';
 import type {
-  MissingPreview,
   PreviewScope,
+  ProfileGeometry,
+  ProfileVariant,
   ResizeConfig,
   ResizeLimits,
 } from './types.d.ts';
@@ -18,15 +16,13 @@ import type {
 /** The settings the plan reads, taken once from the config and the pipeline. */
 export interface PlanRules {
   scope: PreviewScope;
-  maxSize: { width: number; height: number };
   resultDimension: number;
   sharpen: { cover: boolean; fit: boolean } | false;
-  /** False when the pipeline has variantSteps: its steps keep the full box they were written for. */
-  ownSize: boolean;
-  /** config.animated, and the pipeline has neither beforeSteps nor variantSteps. */
+  /** config.animated, and the pipeline has neither beforeSteps nor steps. */
   animate: boolean;
   /** What the engine writes with every frame; any other format is rendered from the first frame. */
   animatedFormats: readonly string[];
+  limits: ResizeLimits;
 }
 
 /** One exact output geometry; variants with one key share one render. */
@@ -40,15 +36,17 @@ export interface SizePlan {
   mode: 'fill' | 'cover';
   sharpen: boolean;
   animated: boolean;
+  /** Independently bounded for this geometry; unrelated requested sizes cannot shorten it. */
+  frames?: number;
 }
 
 export interface VariantPlan {
-  variant: MissingPreview;
+  variant: ProfileVariant;
   identity: string;
   size: SizePlan;
 }
 
-type Geometry = Omit<SizePlan, 'key' | 'animated'>;
+type Geometry = Omit<SizePlan, 'key' | 'animated' | 'frames'>;
 
 export function planRules(
   config: ResizeConfig,
@@ -56,109 +54,58 @@ export function planRules(
   pipeline: Pipeline,
   animatedFormats: readonly string[],
 ): PlanRules {
-  const hasVariantSteps = (pipeline.variantSteps ?? []).length > 0;
+  const hasSteps = (pipeline.steps ?? []).length > 0;
   const hasBeforeSteps = (pipeline.beforeSteps ?? []).length > 0;
   const { sharpen } = config.encode;
   return {
     scope: { resizer: scope.resizer, pipeline: scope.pipeline },
-    maxSize: { width: config.maxSize.width, height: config.maxSize.height },
     resultDimension: config.limits.resultDimension,
     sharpen: sharpen ? { cover: sharpen.cover, fit: sharpen.fit } : false,
-    ownSize: !hasVariantSteps,
-    animate: config.animated && !hasBeforeSteps && !hasVariantSteps,
+    animate: config.animated && !hasBeforeSteps && !hasSteps,
     animatedFormats,
+    limits: config.limits,
   };
 }
 
 const side = (n: number): number => Math.max(1, Math.round(n));
 
-/** The exact output geometry of one variant on a `w × h` source (display size of one frame). */
-function geometry(
+/** Explicit profile geometry, independent of pipeline steps. */
+function profileGeometry(
   info: SourceInfo,
-  v: MissingPreview,
+  g: ProfileGeometry,
   rules: PlanRules,
 ): Geometry {
   const { width: w, height: h } = info;
-  const s = rules.sharpen;
-  const fitSharpen = s !== false && s.fit;
-  const coverSharpen = s !== false && s.cover;
-  const rw = v.requestedWidth;
-  const rh = v.requestedHeight;
-
-  // Fit: inside maxSize, never enlarged. Only `true` is a fit variant, as the row is signed.
-  if (v.fit === true) {
-    const d = calculateResizedDimensions(
-      w,
-      h,
-      undefined,
-      undefined,
-      true,
-      rules.maxSize,
-    );
+  const cap = rules.resultDimension;
+  const sharpen =
+    rules.sharpen !== false &&
+    (g.mode === 'inside' ? rules.sharpen.fit : rules.sharpen.cover);
+  const upscale = g.upscale === true;
+  if (g.mode === 'cover') {
+    let width = Math.min(g.width, cap);
+    let height = Math.min(g.height, cap);
+    const scale = upscale ? 1 : Math.min(1, w / width, h / height);
+    width = side(width * scale);
+    height = side(height * scale);
     return {
-      width: d.width as number,
-      height: d.height as number,
-      mode: 'fill',
-      sharpen: fitSharpen,
-    };
-  }
-
-  const d = coverDimensions(w, h, rw, rh, rules.resultDimension);
-
-  // Own size: a raster no larger than the requested box is the whole image at its own size, only
-  // scaled down to fit the capped box; not sharpened when nothing was scaled.
-  if (
-    rules.ownSize &&
-    !info.vector &&
-    rw !== undefined &&
-    rh !== undefined &&
-    w <= Math.round(rw) &&
-    h <= Math.round(rh)
-  ) {
-    const scale = Math.min(
-      (d.width as number) / w,
-      (d.height as number) / h,
-      1,
-    );
-    return {
-      width: side(w * scale),
-      height: side(h * scale),
-      mode: 'fill',
-      sharpen: scale < 1 && coverSharpen,
-    };
-  }
-
-  if (d.width !== undefined && d.height !== undefined) {
-    return {
-      width: d.width,
-      height: d.height,
+      width,
+      height,
       mode: 'cover',
-      sharpen: coverSharpen,
+      sharpen: sharpen && (width !== w || height !== h),
     };
   }
-  // One side requested and the derived side under the cap: the source aspect ratio, exactly.
-  if (d.width !== undefined) {
-    return {
-      width: d.width,
-      height: side((d.width * h) / w),
-      mode: 'fill',
-      sharpen: coverSharpen,
-    };
-  }
-  if (d.height !== undefined) {
-    return {
-      width: side((d.height * w) / h),
-      height: d.height,
-      mode: 'fill',
-      sharpen: coverSharpen,
-    };
-  }
-  // No side at all (a size key that names none): the source at its own size, as today.
+  const scale = Math.min(
+    g.mode === 'height' ? g.height / h : g.width / w,
+    g.mode === 'inside' ? g.height / h : Infinity,
+    cap / w,
+    cap / h,
+    upscale ? Infinity : 1,
+  );
   return {
-    width: side(w),
-    height: side(h),
+    width: side(w * scale),
+    height: side(h * scale),
     mode: 'fill',
-    sharpen: coverSharpen,
+    sharpen: sharpen && scale !== 1,
   };
 }
 
@@ -172,10 +119,18 @@ const geometryKey = (g: Geometry): string =>
  */
 export function planVariants(
   info: SourceInfo,
-  requests: readonly MissingPreview[],
+  requests: readonly ProfileVariant[],
   rules: PlanRules,
 ): VariantPlan[] {
-  const geometries = requests.map((v) => geometry(info, v, rules));
+  const geometries = requests.map(({ geometry }) => {
+    if (!geometry) {
+      throw new ResizeSetupError('resize: a compiled profile is required', {
+        code: 'RESIZE_SIZE_INVALID',
+        retryable: false,
+      });
+    }
+    return profileGeometry(info, geometry, rules);
+  });
   const animatedKeys = new Set<string>();
   if (rules.animate && info.animated) {
     requests.forEach((v, i) => {
@@ -192,6 +147,9 @@ export function planVariants(
     if (size === undefined) {
       const animated = animatedKeys.has(gKey);
       size = { ...g, key: `${gKey}:${animated ? 'a' : ''}`, animated };
+      if (animated) {
+        size.frames = framesForSize(info, size, rules.limits);
+      }
       sizes.set(gKey, size);
     }
     return {
@@ -200,7 +158,6 @@ export function planVariants(
         rules.scope,
         variant.sizeKey,
         variant.format,
-        variant.filters,
       ),
       size,
     };
@@ -255,25 +212,33 @@ export function decodeBox(
 
 /**
  * Frames to decode: 1 unless a plan is animated; then the source's own count, up to
- * limits.animationFrames and to what fits the pixel budget. Every frame is held at the larger of
- * the source's size and the largest animated size (an animation is stacked at its preview size,
- * which a width-only size can enlarge), so no stack the render holds exceeds the budget.
+ * limits.animationFrames and to what fits the pixel budget of that output. Decode the maximum
+ * of these independent counts, then renderSize clips each output stack and its timing.
  */
 export function framesToDecode(
   info: SourceInfo,
   plans: readonly VariantPlan[],
   limits: ResizeLimits,
 ): number {
-  let framePixels = 0;
+  let frames = 1;
   for (const { size } of plans) {
     if (size.animated) {
-      framePixels = Math.max(framePixels, size.width * size.height);
+      frames = Math.max(frames, framesForSize(info, size, limits));
     }
   }
-  if (framePixels === 0) {
-    return 1;
-  }
-  framePixels = Math.max(framePixels, info.width * info.height);
+  return frames;
+}
+
+/** Each output is stable regardless of the other sizes requested in the same task. */
+function framesForSize(
+  info: SourceInfo,
+  size: SizePlan,
+  limits: ResizeLimits,
+): number {
+  const framePixels = Math.max(
+    size.width * size.height,
+    info.width * info.height,
+  );
   const budget = Math.min(limits.sourcePixels, limits.inputPixels);
   return Math.max(
     1,

@@ -42,6 +42,7 @@ import type {
   FrameworkResizeConfig,
   ResizeEventBus,
   ResizeLogger,
+  ResizeProfile,
 } from '../types.d.ts';
 import { appEvents, appLogger, flushAtShutdown } from './app.ts';
 import {
@@ -60,6 +61,7 @@ export interface FrameworkResizerOptions<
   D extends DriverRegistry = {},
 > extends Omit<
     ResizerOptions,
+    | 'register'
     | 'config'
     | 'storage'
     | 'media'
@@ -103,9 +105,16 @@ const QUEUE_DRIVERS_KEY = 'framework:queue-drivers';
  * even before the framework is initialized: the config, models and drivers are read on first use.
  * Call `await resizer.verify()` after `Server.init()` to check everything at boot.
  */
-// biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
-export class FrameworkResizer<D extends DriverRegistry = {}> extends Resizer {
-  constructor(opts: FrameworkResizerOptions<D> = {}) {
+export class FrameworkResizer<
+  // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
+  D extends DriverRegistry = {},
+  const Name extends string = string,
+> extends Resizer<Name> {
+  constructor(
+    opts: FrameworkResizerOptions<D> & {
+      profiles?: Readonly<Record<Name, ResizeProfile>>;
+    } = {},
+  ) {
     const {
       configName = 'resize',
       config,
@@ -137,7 +146,7 @@ export class FrameworkResizer<D extends DriverRegistry = {}> extends Resizer {
     // recorded only once this construction succeeds, as they are now.
     const queueDrivers = queueDriversOf(drivers);
     checkQueueDrivers(rest.name ?? 'default', queueDrivers);
-    super(options);
+    super({ ...options, register: true });
     sharedValue(QUEUE_DRIVERS_KEY, queueDrivers);
   }
 

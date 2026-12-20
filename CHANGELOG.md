@@ -1,3 +1,38 @@
+# 0.6.0
+
+Breaking release. Read [the migration guide](./UPGRADING.md) before deploying.
+
+**Breaking changes**
+
+- Replace `resolve`, `generate` and `prewarm` with `read`, `ensure` and `readAndQueue`.
+  Await `createResizer` and pass the instance to the worker. Framework adapters still register
+  automatically. Direct instances need `register: true` for discovery.
+- Define named profiles in place of raw sizes, filters, `maxSize` and request hooks. Rename
+  `variantSteps` to `steps`. Tasks reference profiles and recipes. Drain old jobs before switching.
+- Persist `original.sourceRevision` and backfill existing records. Custom stores must implement
+  atomic `commit` and `invalidatePreviews` in place of separate append and replace operations.
+
+**Changed behaviour**
+
+- A `cover` profile fills its frame. An `inside` profile keeps the whole photo. Profiles default
+  to no enlargement. Steps no longer change the geometry rules. Animated frame budgets are per
+  output. Only explicitly opted-in, compatible same-source previews may be served stale.
+- Invalidation fences in-flight renders and dimension backfill. Retired URLs have a configurable
+  retention period. Schedule `drainCleanup` for persisted cleanup and use `revoke` for urgent removal.
+- Mongo retains additional demand during a claim. Broker gates identify the full payload.
+  Lease renewal is serialized. Queue operations have deadlines and cancellation signals.
+
+**Features**
+
+- Typed profile selection, synchronous snapshot reads and individual generation and queue results
+  make missing URLs, partial failures and uncertain queue receipts explicit.
+- Startup checks validate profiles, encoders and the revisioned media schema.
+
+**Documentation**
+
+- Added [rendering](./docs/0.6-render.md), [storage](./docs/0.6-storage.md) and
+  [queue](./docs/0.6-queue.md) notes, plus examples for cards and full-photo galleries.
+
 # 0.5.1
 
 Packaging and documentation only: no behaviour changes. Nothing to change before you upgrade from

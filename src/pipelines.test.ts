@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { Raster } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
 import { ResizeConfigError } from './errors.ts';
 import { PipelineRegistry } from './pipelines.ts';
+import { profileWorld } from './testHelpers/profileWorld.ts';
 
-test('a seeded pipeline is returned by get()', () => {
+test('a seeded pipeline is returned as an immutable snapshot', () => {
   const photo: Pipeline = { beforeSteps: [] };
   const pipelines = new PipelineRegistry({ photo });
-  assert.equal(pipelines.get('photo'), photo);
+  assert.notEqual(pipelines.get('photo'), photo);
+  assert.deepEqual(pipelines.get('photo'), photo);
+  assert.ok(Object.isFrozen(pipelines.get('photo')));
+  assert.ok(Object.isFrozen(pipelines.get('photo').beforeSteps));
 });
 
 test('an unknown name returns one frozen empty pipeline', () => {
@@ -19,7 +24,7 @@ test('an unknown name returns one frozen empty pipeline', () => {
 });
 
 test("has() is true for 'default' and seeded names only", () => {
-  const pipelines = new PipelineRegistry({ photo: { variantSteps: [] } });
+  const pipelines = new PipelineRegistry({ photo: { steps: [] } });
   assert.equal(pipelines.has('default'), true);
   assert.equal(pipelines.has('photo'), true);
   assert.equal(pipelines.has('video'), false);
@@ -54,4 +59,53 @@ test('serveStale true, false or absent constructs', () => {
   });
   assert.equal(pipelines.get('hidden').serveStale, false);
   assert.equal(pipelines.has('plain'), true);
+});
+
+test('pipeline arrays and versions remain snapshots after host definitions change', () => {
+  const first = (r: Raster) => r;
+  const definition: Pipeline = {
+    version: 'v1',
+    beforeSteps: [first],
+    steps: [first],
+  };
+  const registry = new PipelineRegistry({ photo: definition });
+  definition.version = 'v2';
+  definition.beforeSteps?.push(first);
+  definition.steps?.splice(0, 1);
+  const snapshot = registry.get('photo');
+  assert.equal(snapshot.version, 'v1');
+  assert.deepEqual(snapshot.beforeSteps, [first]);
+  assert.deepEqual(snapshot.steps, [first]);
+  assert.ok(Object.isFrozen(snapshot.steps));
+});
+
+test('malformed JavaScript step arrays fail during pipeline construction', () => {
+  for (const key of ['steps', 'beforeSteps']) {
+    for (const value of [null, 'redact', [null], [1]]) {
+      const input = { [key]: value } as unknown as Pipeline;
+      assert.throws(() => new PipelineRegistry({ private: input }), {
+        code: 'RESIZE_CONFIG_INVALID',
+      });
+    }
+  }
+});
+
+test('JavaScript callers cannot silently retain the removed variantSteps option', async () => {
+  for (const removed of [undefined, [], [(r: Raster) => r]]) {
+    for (const steps of [undefined, [(r: Raster) => r]]) {
+      const input = { variantSteps: removed, steps } as unknown as Pipeline;
+      assert.throws(
+        () => new PipelineRegistry({ private: input }),
+        /variantSteps.*removed.*steps/,
+      );
+      await assert.rejects(profileWorld({ pipelines: { default: input } }), {
+        code: 'RESIZE_CONFIG_INVALID',
+      });
+    }
+  }
+  const inherited = Object.create({ variantSteps: [] }) as Pipeline;
+  assert.throws(
+    () => new PipelineRegistry({ inherited }),
+    /variantSteps.*removed/,
+  );
 });

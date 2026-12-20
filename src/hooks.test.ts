@@ -44,86 +44,15 @@ describe('taps', () => {
     const seeded = [tap('a'), tap('b')];
     const bus = new HookBus({
       logger,
-      taps: { resolveSizes: seeded, beforeEnqueue: tap('single') },
+      taps: { onPreviewGenerated: seeded, onPreviewReplaced: tap('single') },
     });
     // The seeded array is copied: changing it later does not add a tap.
     seeded.push(tap('late'));
-    bus.add('resolveSizes', tap('c'));
-    await bus.runWaterfall('resolveSizes', [], {});
+    bus.add('onPreviewGenerated', tap('c'));
+    await bus.runObservers('onPreviewGenerated', [], {});
     assert.deepEqual(calls, ['a', 'b', 'c']);
-    await bus.runWaterfall('beforeEnqueue', [], {});
+    await bus.runObservers('onPreviewReplaced', [], {});
     assert.deepEqual(calls, ['a', 'b', 'c', 'single']);
-  });
-
-  test("'optional' mode returns undefined with no taps or when every tap throws", async () => {
-    const { logger } = recorder();
-    const bus = new HookBus({ logger });
-    const value = { a: 1 };
-    assert.equal(
-      await bus.runWaterfall('formatPublicUrls', value, {}, 'optional'),
-      undefined,
-    );
-    bus.add('formatPublicUrls', () => {
-      throw new Error('boom');
-    });
-    assert.equal(
-      await bus.runWaterfall('formatPublicUrls', value, {}, 'optional'),
-      undefined,
-    );
-    bus.add('formatPublicUrls', () => 'dto');
-    assert.equal(
-      await bus.runWaterfall('formatPublicUrls', value, {}, 'optional'),
-      'dto',
-    );
-  });
-});
-
-describe('runWaterfall', () => {
-  test('threads the value through taps in registration order', async () => {
-    const { logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
-    // @ts-expect-error the bus is generic at runtime; this test threads plain numbers
-    bus.add('resolveSizes', (v: number) => v + 1);
-    // @ts-expect-error the bus is generic at runtime; this test threads plain numbers
-    bus.add('resolveSizes', async (v: number) => v * 2);
-    const out = await bus.runWaterfall('resolveSizes', 1, {});
-    assert.equal(out, 4); // (1 + 1) * 2
-  });
-
-  test('threads ctx to each tap', async () => {
-    const { logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
-    const ctx = { entity: 'event' };
-    let seen: unknown;
-    bus.add('beforeEnqueue', <T>(v: T, c: unknown): T => {
-      seen = c;
-      return v;
-    });
-    await bus.runWaterfall('beforeEnqueue', [], ctx);
-    assert.equal(seen, ctx);
-  });
-
-  test('a throwing tap is logged and skipped (prior value kept); later taps still run', async () => {
-    const { errors, logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
-    // @ts-expect-error the bus is generic at runtime; this test threads plain numbers
-    bus.add('resolveSizes', (v: number) => v + 1);
-    bus.add('resolveSizes', () => {
-      throw new Error('boom');
-    });
-    // @ts-expect-error the bus is generic at runtime; this test threads plain numbers
-    bus.add('resolveSizes', (v: number) => v + 10);
-    const out = await bus.runWaterfall('resolveSizes', 0, {});
-    assert.equal(out, 11); // 0+1 → (throw → keep 1) → 1+10
-    assert.equal(errors.length, 1);
-    assert.match(String(errors[0][0]), /resolveSizes/);
-  });
-
-  test('with no taps returns the input unchanged', async () => {
-    const { logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
-    const value = { a: 1 };
-    assert.equal(await bus.runWaterfall('formatPublicUrls', value, {}), value);
   });
 });
 

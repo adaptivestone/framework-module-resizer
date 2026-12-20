@@ -1,14 +1,8 @@
-// End-to-end worker routing on a real Mongo queue: one worker process serves two Resizers that
-// share a task queue, named queues are isolated from each other, a FrameworkResizer wired only
-// by its config file runs through the framework worker entry, and queue names on two backends
-// (the database and SQS, or a stand-in registered under 'sqs') route to their own backend.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
-import { promisify } from 'node:util';
+import { after, before, beforeEach, test } from 'node:test';
 import {
   resetAppInstance,
   setAppInstance,
@@ -17,824 +11,390 @@ import LockModel from '@adaptivestone/framework/models/Lock.js';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import sharp from 'sharp';
-import type { MediaStore } from '../contracts/media.ts';
-import type { ResizeStorage } from '../contracts/storage.ts';
 import { resizeMediaSchemaFragment } from '../drivers/mongo/mediaFragment.ts';
 import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import { ResizeSetupError } from '../errors.ts';
-import { gateKey } from '../lockKeys.ts';
-import { resetResizerForTests } from '../resizer.ts';
-import { RoutingTaskQueue } from '../routing.ts';
-import { fakeMedia, fakeQueueDriver } from '../testHelpers/fakes.ts';
+import { type Resizer, resetResizerForTests } from '../resizer.ts';
+import {
+  docMedia,
+  fakeQueueDriver,
+  memoryStorage,
+} from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
-import type { MediaLike, Preview } from '../types.d.ts';
+import type {
+  FrameworkResizeConfig,
+  MediaLike,
+  ProfileCatalog,
+} from '../types.d.ts';
 import { runWorker } from '../worker.ts';
-import { FrameworkMediaStore } from './media.ts';
 import ResizeTaskModel from './ResizeTaskModel.ts';
 import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
 
-const png = await sharp({
-  create: {
-    width: 32,
-    height: 32,
-    channels: 3,
-    background: { r: 0, g: 128, b: 255 },
-  },
+const logger = { info() {}, warn() {}, error() {} };
+const bytes = await sharp({
+  create: { width: 32, height: 24, channels: 3, background: '#08f' },
 })
   .png()
   .toBuffer();
-
+const profiles = {
+  small: { geometry: { mode: 'width', width: 8 }, formats: ['webp'] },
+  large: { geometry: { mode: 'width', width: 16 }, formats: ['webp'] },
+} as const satisfies ProfileCatalog;
+const timing = { idlePollMs: 5, leaseMs: 5000 };
 let server: MongoMemoryServer;
 let connection: mongoose.Connection;
-let taskModel: mongoose.Model<Record<string, unknown>>;
-let lockModel: mongoose.Model<Record<string, unknown>>;
-
+let ResizeTask: mongoose.Model<Record<string, unknown>>;
+let Lock: mongoose.Model<Record<string, unknown>>;
+interface FileRecord extends MediaLike {
+  _id: mongoose.Types.ObjectId;
+}
+let File: mongoose.Model<FileRecord>;
 before(async () => {
   server = await MongoMemoryServer.create({ instance: { ip: '127.0.0.1' } });
-  connection = await mongoose
-    .createConnection(server.getUri(), {
-      dbName: `resize_worker_${process.pid}`,
-    })
-    .asPromise();
-  const taskSchema = new mongoose.Schema(ResizeTaskModel.modelSchema, {
+  connection = await mongoose.createConnection(server.getUri()).asPromise();
+  const tasks = new mongoose.Schema(ResizeTaskModel.modelSchema, {
     timestamps: true,
     minimize: false,
   });
-  ResizeTaskModel.initHooks(taskSchema);
-  const lockSchema = new mongoose.Schema(LockModel.modelSchema, {
+  ResizeTaskModel.initHooks(tasks);
+  const locks = new mongoose.Schema(LockModel.modelSchema, {
     timestamps: true,
     minimize: false,
     statics: LockModel.modelStatics,
   });
-  LockModel.initHooks(lockSchema);
-  taskModel = connection.model<Record<string, unknown>>(
-    'ResizeTask',
-    taskSchema,
+  LockModel.initHooks(locks);
+  ResizeTask = connection.model<Record<string, unknown>>('ResizeTask', tasks);
+  Lock = connection.model<Record<string, unknown>>('Lock', locks);
+  File = connection.model<FileRecord>(
+    'File',
+    new mongoose.Schema<FileRecord>(resizeMediaSchemaFragment, {
+      minimize: false,
+    }),
   );
-  lockModel = connection.model<Record<string, unknown>>('Lock', lockSchema);
-  await Promise.all([taskModel.init(), lockModel.init()]);
+  await Promise.all([ResizeTask.init(), Lock.init(), File.init()]);
 });
-
-after(async () => {
-  await connection.close();
-  await server.stop();
-});
-
-const testQueue = {
-  leaseMs: 5000,
-  idlePollMs: 20,
-};
-
-// src/config/resize.ts's one database queue, with the test timing.
-const testQueues = { default: { driver: 'database' as const, ...testQueue } };
-
-// A fake app over the real task and lock models. `configs` overrides config files by name;
-// `models` adds models (e.g. the media model) to ResizeTask and Lock.
-function installApp(
-  opts: {
-    configs?: Record<string, unknown>;
-    models?: Record<string, unknown>;
-  } = {},
-) {
+beforeEach(async () => {
   resetResizerForTests();
   resetAppInstance();
-  const models: Record<string, unknown> = {
-    ResizeTask: taskModel,
-    Lock: lockModel,
-    ...opts.models,
-  };
+  await Promise.all([
+    ResizeTask.deleteMany({}),
+    Lock.deleteMany({}),
+    File.deleteMany({}),
+  ]);
+});
+after(async () => {
+  resetResizerForTests();
+  resetAppInstance();
+  await connection?.close();
+  await server?.stop();
+});
+function install(
+  configs: Record<string, FrameworkResizeConfig> = {},
+  extraModels: Record<string, unknown> = {},
+) {
   setAppInstance({
     getConfig: (name: string) =>
-      opts.configs?.[name] ??
+      configs[name] ??
       makeResizeConfig({
-        formats: ['webp'],
-        // Only src/config/resize.ts holds the process-wide sections.
-        ...(name === 'resize'
-          ? { worker: { enabled: true }, queues: testQueues }
-          : {}),
-      }),
-    getModel: (name: string) => models[name] ?? false,
-    logger: { info() {}, warn() {}, error() {} },
-  } as never);
-}
-
-// The host media model, built from the current fragment.
-const fileModel = () =>
-  connection.models.File ??
-  connection.model(
-    'File',
-    new mongoose.Schema({ ...resizeMediaSchemaFragment }, { minimize: false }),
-  );
-
-// In-memory storage: every download returns the test PNG; uploads are recorded.
-function memoryStorage(): { storage: ResizeStorage; uploads: string[] } {
-  const uploads: string[] = [];
-  const storage: ResizeStorage = {
-    download: async () => png,
-    upload: async ({ key }) => {
-      uploads.push(key);
-      return { key };
-    },
-    publicUrl: (ref) => `/m/${(ref as { key: string }).key}`,
-  };
-  return { storage, uploads };
-}
-
-// In-memory media; the Resizers beside it queue their tasks on the real ResizeTask model.
-function memoryMedia(media: MediaLike): MediaStore {
-  return fakeMedia({
-    load: async (id) => (id === media.id ? media : null),
-    appendPreviews: async (_id, previews: Preview[]) => {
-      media.previews = [...(media.previews ?? []), ...previews];
-      return previews;
-    },
-  });
-}
-
-// One task queue over the real ResizeTask model, with the test timing.
-const realTaskQueue = () =>
-  new MongoTaskQueue({ model: taskModel, timing: testQueue });
-
-function newMedia(): MediaLike {
-  return {
-    id: String(new mongoose.Types.ObjectId()),
-    original: { storageRef: { key: 'originals/a.png' }, format: 'png' },
-    previews: [],
-  };
-}
-
-async function waitFor(pred: () => boolean, ms = 20000): Promise<void> {
-  const until = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > until) {
-      throw new Error('waitFor timed out');
-    }
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
-const sizes = [{ width: 16, height: 16 }];
-
-test('one worker serves two Resizers that share a task queue', async () => {
-  installApp();
-  await taskModel.deleteMany({});
-  const tasks = realTaskQueue();
-  const stop = new AbortController();
-  const mediaA = newMedia();
-  const mediaB = newMedia();
-  const a = memoryStorage();
-  const b = memoryStorage();
-  const media = new FrameworkResizer({
-    storage: a.storage,
-    tasks,
-    media: memoryMedia(mediaA),
-  });
-  const listings = new FrameworkResizer({
-    name: 'listings',
-    storage: b.storage,
-    tasks,
-    media: memoryMedia(mediaB),
-  });
-  // The database queue gates by task: no lock store, and the worker renders without one.
-  assert.equal(media.locks, undefined);
-
-  assert.equal(
-    (await media.prewarm({ media: mediaA, sizes })).accepted.length,
-    1,
-  );
-  assert.equal(
-    (await listings.prewarm({ media: mediaB, sizes })).accepted.length,
-    1,
-  );
-
-  const done = runWorker({ signal: stop.signal });
-  try {
-    await waitFor(
-      () =>
-        (mediaA.previews?.length ?? 0) > 0 &&
-        (mediaB.previews?.length ?? 0) > 0,
-    );
-  } finally {
-    stop.abort();
-    await done;
-  }
-
-  // Each media was generated through its own Resizer's storage.
-  assert.equal(a.uploads.length, 1);
-  assert.equal(b.uploads.length, 1);
-  const rows = await taskModel.find({}).lean();
-  assert.deepEqual(rows.map((r) => r.resizer).sort(), ['default', 'listings']);
-  assert.ok(rows.every((r) => r.status === 'completed'));
-});
-
-test('a bulk-queue task waits for a bulk worker', async () => {
-  installApp();
-  await taskModel.deleteMany({});
-  const media = newMedia();
-  const memory = memoryStorage();
-  const tasks = realTaskQueue();
-
-  const first = new AbortController();
-  const resizer = new FrameworkResizer({
-    storage: memory.storage,
-    tasks,
-    media: memoryMedia(media),
-  });
-  assert.equal(
-    (await resizer.prewarm({ media, sizes, queue: 'bulk' })).accepted.length,
-    1,
-  );
-
-  // The default-queue worker leaves the bulk task alone.
-  const defaultWorker = runWorker({ signal: first.signal });
-  try {
-    await new Promise((r) => setTimeout(r, 300));
-  } finally {
-    first.abort();
-    await defaultWorker;
-  }
-  assert.equal(media.previews?.length ?? 0, 0);
-  const pending = await taskModel.findOne({}).lean();
-  assert.equal(pending?.status, 'pending');
-  assert.equal(pending?.queue, 'bulk');
-
-  // A bulk worker for the same Resizer and task queue processes it.
-  const second = new AbortController();
-  const bulkWorker = runWorker({ queue: 'bulk', signal: second.signal });
-  try {
-    await waitFor(() => (media.previews?.length ?? 0) > 0);
-  } finally {
-    second.abort();
-    await bulkWorker;
-  }
-  const done = await taskModel.findOne({}).lean();
-  assert.equal(done?.status, 'completed');
-});
-
-test('a FrameworkResizer wired only by its config file runs through runResizeWorker', async () => {
-  await taskModel.deleteMany({});
-  const root = await mkdtemp(join(tmpdir(), 'resize-e2e-'));
-  const File = fileModel();
-  installApp({
-    configs: {
-      resize: makeResizeConfig({
-        formats: ['webp'],
-        worker: { enabled: true },
-        storage: {
-          driver: 'local',
-          rootDir: join(root, 'public'),
-          publicBaseUrl: '/media',
-        },
-        queue: 'default',
-        queues: testQueues,
-      }),
-    },
-    models: { File },
-  });
-  try {
-    const resizer = new FrameworkResizer(); // everything from the config file
-    await resizer.verify();
-    const original = await resizer.uploadOriginal({
-      body: png,
-      visibility: 'private',
-    });
-    const doc = await File.create({ original, previews: [] });
-    const media = { id: String(doc._id), original, previews: [] };
-    const result = await resizer.prewarm({ media, sizes });
-    assert.equal(result.status, 'accepted');
-
-    const worker = runResizeWorker();
-    try {
-      const until = Date.now() + 20000;
-      while (
-        ((await File.findById(doc._id).lean())?.previews as unknown[])
-          ?.length !== 1
-      ) {
-        assert.ok(Date.now() < until, 'the worker did not store the preview');
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    } finally {
-      process.emit('SIGTERM');
-      await worker;
-    }
-    const stored = await File.findById(doc._id).lean();
-    const [preview] = (stored?.previews ?? []) as Preview[];
-    assert.equal(preview.format, 'webp');
-    assert.equal(
-      resizer.storage.publicUrl(preview.storageRef),
-      `/media/${(preview.storageRef as { path: string }).path}`,
-    );
-    assert.equal(
-      (await readdir(join(root, 'public'), { recursive: true })).length > 0,
-      true,
-    );
-    const task = await taskModel.findOne({}).lean();
-    assert.equal(task?.status, 'completed');
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('two Resizers wired by their config files share one task queue: one task at a time, each with its own Resizer', async () => {
-  await taskModel.deleteMany({});
-  const File = fileModel();
-  installApp({
-    configs: {
-      resize: makeResizeConfig({ formats: ['webp'], queues: testQueues }),
-      // No `queue`: the default queue, which resize.ts defines.
-      resizeListings: makeResizeConfig({ formats: ['webp'] }),
-    },
-    models: { File },
-  });
-  // Storage that records what it downloads and how many downloads overlap across both Resizers.
-  let running = 0;
-  let peak = 0;
-  const tracked = () => {
-    const downloads: string[] = [];
-    const storage: ResizeStorage = {
-      download: async (ref) => {
-        downloads.push((ref as { key: string }).key);
-        running += 1;
-        peak = Math.max(peak, running);
-        await new Promise((r) => setTimeout(r, 150));
-        running -= 1;
-        return png;
-      },
-      upload: async ({ key }) => ({ key }),
-      publicUrl: (ref) => `/m/${(ref as { key: string }).key}`,
-    };
-    return { downloads, storage };
-  };
-  const a = tracked();
-  const b = tracked();
-  const media = new FrameworkResizer({ storage: a.storage });
-  const listings = new FrameworkResizer({
-    name: 'listings',
-    configName: 'resizeListings',
-    storage: b.storage,
-  });
-  assert.equal(media.media === listings.media, false);
-
-  const ids: string[] = [];
-  for (const [resizer, prefix] of [
-    [media, 'media'],
-    [listings, 'listings'],
-  ] as const) {
-    for (const n of [1, 2]) {
-      const original = {
-        storageRef: { key: `${prefix}/${n}.png` },
-        format: 'png',
-      };
-      const doc = await File.create({ original, previews: [] });
-      ids.push(String(doc._id));
-      const result = await resizer.prewarm({
-        media: { id: String(doc._id), original, previews: [] },
-        sizes,
-      });
-      assert.equal(result.status, 'accepted');
-    }
-  }
-  await media.ready();
-  await listings.ready();
-  assert.equal(media.tasks, listings.tasks);
-
-  const stop = new AbortController();
-  const done = runWorker({ signal: stop.signal });
-  try {
-    const until = Date.now() + 20000;
-    while (
-      (await File.countDocuments({
-        _id: { $in: ids },
-        'previews.0': { $exists: true },
-      })) !== ids.length
-    ) {
-      assert.ok(Date.now() < until, 'the worker did not store every preview');
-      await new Promise((r) => setTimeout(r, 20));
-    }
-  } finally {
-    stop.abort();
-    await done;
-  }
-
-  assert.equal(peak, 1, 'one consume loop: tasks never overlap');
-  assert.deepEqual(a.downloads.sort(), ['media/1.png', 'media/2.png']);
-  assert.deepEqual(b.downloads.sort(), ['listings/1.png', 'listings/2.png']);
-  const rows = await taskModel.find({}).lean();
-  assert.equal(rows.length, 4);
-  assert.ok(rows.every((r) => r.status === 'completed'));
-});
-
-test("FrameworkMediaStore keeps one preview row per identity in the app's media model", async () => {
-  const File = fileModel();
-  installApp({ models: { File } });
-  const store = new FrameworkMediaStore();
-  store.verify();
-  const doc = await File.create({
-    original: { storageRef: { key: 'o.png' }, format: 'png' },
-    previews: [],
-  });
-  const preview = (key: string) =>
-    ({
-      storageRef: { key },
-      identity: 'default:default:16x16:webp:',
-      sizeKey: '16x16',
-      format: 'webp',
-      contentType: 'image/webp',
-    }) as Preview;
-  const results = await Promise.all([
-    store.appendPreviews(String(doc._id), [preview('one.webp')]),
-    store.appendPreviews(String(doc._id), [preview('two.webp')]),
-  ]);
-  assert.equal(results.flat().length, 1);
-  const stored = await File.findById(doc._id).lean();
-  assert.equal(stored?.previews?.length, 1);
-  assert.equal(
-    (stored?.previews?.[0] as Preview | undefined)?.identity,
-    'default:default:16x16:webp:',
-  );
-});
-
-test('verify() rejects a media model registered without previews.identity', async () => {
-  const { identity: _identity, ...previewFields } =
-    resizeMediaSchemaFragment.previews[0];
-  const OldFile =
-    connection.models.OldFile ??
-    connection.model(
-      'OldFile',
-      new mongoose.Schema(
-        {
-          original: resizeMediaSchemaFragment.original,
-          previews: [previewFields],
-        },
-        { minimize: false },
-      ),
-    );
-  installApp({
-    configs: {
-      resize: makeResizeConfig({
-        mediaModelName: 'OldFile',
-        storage: {
-          driver: 'local',
-          rootDir: './var/media',
-          publicBaseUrl: '/m',
-        },
-      }),
-    },
-    models: { OldFile },
-  });
-  await assert.rejects(
-    () => new FrameworkResizer().verify(),
-    (err: unknown) =>
-      err instanceof ResizeSetupError &&
-      err.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED' &&
-      err.message.includes("'OldFile'"),
-  );
-});
-
-// --- queue names on two backends ------------------------------------------------------------
-
-const runNode = promisify(execFile);
-const href = (path: string) =>
-  JSON.stringify(new URL(path, import.meta.url).href);
-
-/**
- * Run `body` in a child process where the SQS SDK is missing (resolving it fails, so importing
- * the SQS driver would show), over a FrameworkResizer wired from a resize.ts with `queues`, on
- * this file's MongoDB server. The app has the ResizeTask and File models and no Lock model. The
- * body has `resizer`, `media` (an uploaded original on a stored File), `File`, `ResizeTask`,
- * `models` (every model name asked for), `outcome(promise)`, `untilPreviews(count, worker)` and
- * `sqsDriver` (every resolved drivers/sqs.ts), and prints its JSON result.
- */
-async function runWithoutSqsSdk(
-  name: string,
-  queues: Record<string, unknown>,
-  body: string,
-): Promise<Record<string, unknown>> {
-  const root = await mkdtemp(join(tmpdir(), 'resize-routes-'));
-  try {
-    const { stdout } = await runNode(
-      process.execPath,
-      [
-        '--experimental-strip-types',
-        '--input-type=module',
-        '-e',
-        `
-        import { registerHooks } from 'node:module';
-        import mongoose from 'mongoose';
-        import sharp from 'sharp';
-        import { setAppInstance } from '@adaptivestone/framework/helpers/appInstance.js';
-        import { FrameworkResizer } from ${href('./resizer.ts')};
-        import { runResizeWorker } from ${href('./worker.ts')};
-        import ResizeTaskModel from ${href('./ResizeTaskModel.ts')};
-        import { resizeMediaSchemaFragment } from ${href('../drivers/mongo/mediaFragment.ts')};
-        import { makeResizeConfig } from ${href('../testHelpers/resizeConfig.ts')};
-        const sqsDriver = [];
-        registerHooks({
-          resolve(specifier, context, nextResolve) {
-            if (specifier === '@aws-sdk/client-sqs') {
-              throw Object.assign(new Error("Cannot find package '@aws-sdk/client-sqs' imported from driver"), { code: 'ERR_MODULE_NOT_FOUND' });
-            }
-            const resolved = nextResolve(specifier, context);
-            if (resolved.url.endsWith('/drivers/sqs.ts')) {
-              sqsDriver.push(resolved.url);
-            }
-            return resolved;
-          },
-        });
-        const connection = await mongoose
-          .createConnection(process.env.MONGO_URI, { dbName: process.env.MONGO_DB })
-          .asPromise();
-        const taskSchema = new mongoose.Schema(ResizeTaskModel.modelSchema, { timestamps: true, minimize: false });
-        ResizeTaskModel.initHooks(taskSchema);
-        const ResizeTask = connection.model('ResizeTask', taskSchema);
-        const File = connection.model('File', new mongoose.Schema({ ...resizeMediaSchemaFragment }, { minimize: false }));
-        await ResizeTask.init();
-        const configs = {
-          resize: makeResizeConfig({
-            formats: ['webp'],
-            worker: { enabled: true },
-            storage: { driver: 'local', rootDir: process.env.MEDIA_ROOT, publicBaseUrl: '/media' },
-            queues: ${JSON.stringify(queues)},
-          }),
-        };
-        const models = [];
-        const registered = { ResizeTask, File };
-        setAppInstance({
-          getConfig: (name) => configs[name] ?? {},
-          getModel: (name) => {
-            models.push(name);
-            return registered[name];
-          },
-          logger: { info() {}, warn() {}, error() {} },
-        });
-        const outcome = (promise) =>
-          promise.then(() => 'ok', (err) => ({ code: err.code, message: err.message }));
-        let failed;
-        const untilPreviews = async (count, worker) => {
-          worker.catch((err) => {
-            failed = err;
-          });
-          const until = Date.now() + 20000;
-          while ((await File.findById(media.id).lean())?.previews?.length !== count) {
-            if (failed) throw failed;
-            if (Date.now() > until) throw new Error('the worker stored no preview');
-            await new Promise((r) => setTimeout(r, 20));
-          }
-        };
-        const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#08f' } }).png().toBuffer();
-        const resizer = new FrameworkResizer();
-        const original = await resizer.uploadOriginal({ body: png, visibility: 'private' });
-        const doc = await File.create({ original, previews: [] });
-        const media = { id: String(doc._id), original, previews: [] };
-        ${body}
-        await connection.dropDatabase();
-        await connection.close();
-      `,
-      ],
-      {
-        env: {
-          ...process.env,
-          MONGO_URI: server.getUri(),
-          MONGO_DB: `resize_routes_${name}_${process.pid}`,
-          MEDIA_ROOT: join(root, 'public'),
-        },
-        timeout: 60_000,
-      },
-    );
-    return JSON.parse(stdout);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}
-
-test('a database Resizer beside an SQS entry without its SDK: stored previews are served, database prewarm is accepted, a database worker starts, verify() needs no Lock model', async () => {
-  const seen = await runWithoutSqsSdk(
-    'database',
-    {
-      default: { driver: 'database', idlePollMs: 20 },
-      bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
-    },
-    `
-      const verified = await outcome(resizer.verify());
-      await resizer.generate({ media, sizes: [{ width: 8, height: 8 }] });
-      const stored = await File.findById(media.id).lean();
-      const read = await resizer.resolve({
-        media: { id: media.id, original, previews: stored.previews },
-        sizes: [{ width: 8, height: 8 }],
-      });
-      const warmed = await resizer.prewarm({ media, sizes: [{ width: 16, height: 16 }] });
-      const bulk = await resizer.prewarm({ media, sizes: [{ width: 16, height: 16 }], queue: 'bulk' });
-      const bulkWorker = await outcome(runResizeWorker({ queue: 'bulk' }));
-      const worker = runResizeWorker({ queue: 'default' });
-      try {
-        await untilPreviews(2, worker);
-      } finally {
-        process.emit('SIGTERM');
-        await worker;
-      }
-      const task = await ResizeTask.findOne({}).lean();
-      console.log(JSON.stringify({
-        verified,
-        ready: read.decision.ready.length,
-        missing: read.decision.missing.length,
-        warmed: warmed.status,
-        bulk: bulk.issues.map(({ code, retryable, message }) => ({ code, retryable, message })),
-        bulkWorker,
-        task: [task?.queue, task?.status],
-        tasks: resizer.tasks.constructor.name,
-        locks: resizer.locks === undefined,
-        models: [...new Set(models)],
-        sqsDriver,
-      }));
-    `,
-  );
-  assert.equal(seen.verified, 'ok');
-  assert.equal(seen.ready, 1);
-  assert.equal(seen.missing, 0);
-  assert.equal(seen.warmed, 'accepted');
-  const [bulk] = seen.bulk as Array<{
-    code: string;
-    retryable: boolean;
-    message: string;
-  }>;
-  assert.equal(bulk.code, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.equal(bulk.retryable, false);
-  assert.match(bulk.message, /@aws-sdk\/client-sqs/);
-  const bulkWorker = seen.bulkWorker as { code: string; message: string };
-  assert.equal(bulkWorker.code, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.match(bulkWorker.message, /@aws-sdk\/client-sqs/);
-  assert.deepEqual(seen.task, ['default', 'completed']);
-  assert.equal(seen.tasks, 'MongoTaskQueue');
-  assert.equal(seen.locks, true);
-  assert.equal((seen.models as string[]).includes('Lock'), false);
-  assert.deepEqual(seen.sqsDriver, []);
-});
-
-test('the own queue on SQS without its SDK, bulk on the database: a worker for bulk starts and needs no Lock model; verify() is RESIZE_PEER_MISSING', async () => {
-  const seen = await runWithoutSqsSdk(
-    'own-sqs',
-    {
-      default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },
-      bulk: { driver: 'database', idlePollMs: 20 },
-    },
-    `
-      const verified = await outcome(resizer.verify());
-      const own = await resizer.prewarm({ media, sizes: [{ width: 16, height: 16 }] });
-      const bulk = await resizer.prewarm({ media, sizes: [{ width: 16, height: 16 }], queue: 'bulk' });
-      const worker = runResizeWorker({ queue: 'bulk' });
-      try {
-        await untilPreviews(1, worker);
-      } finally {
-        process.emit('SIGTERM');
-        await worker;
-      }
-      const task = await ResizeTask.findOne({}).lean();
-      console.log(JSON.stringify({
-        verified,
-        own: own.issues.map(({ code, retryable, message }) => ({ code, retryable, message })),
-        bulk: bulk.status,
-        task: [task?.queue, task?.status],
-        models: [...new Set(models)],
-        sqsDriver,
-      }));
-    `,
-  );
-  const verified = seen.verified as { code: string; message: string };
-  assert.equal(verified.code, 'RESIZE_PEER_MISSING');
-  assert.match(verified.message, /@aws-sdk\/client-sqs/);
-  const [own] = seen.own as Array<{
-    code: string;
-    retryable: boolean;
-    message: string;
-  }>;
-  assert.equal(own.code, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.equal(own.retryable, false);
-  assert.match(own.message, /@aws-sdk\/client-sqs/);
-  assert.equal(seen.bulk, 'accepted');
-  assert.deepEqual(seen.task, ['bulk', 'completed']);
-  assert.equal((seen.models as string[]).includes('Lock'), false);
-  assert.deepEqual(seen.sqsDriver, []);
-});
-
-test('an environment override that moves only queues.default to SQS routes both names', async () => {
-  await taskModel.deleteMany({});
-  await lockModel.deleteMany({});
-  const File = fileModel();
-  const configs = {
-    resize: makeResizeConfig({
-      formats: ['webp'],
-      storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/m' },
-      queues: {
-        default: {
-          driver: 'sqs',
-          queueUrl: 'https://sqs.example/resize',
-          ...testQueue,
-        },
-        bulk: { driver: 'database', ...testQueue },
-      },
-    }),
-  };
-  installApp({ configs, models: { File } });
-  // A stand-in for SQS, registered under its name: it replaces the built-in driver.
-  const sqs = fakeQueueDriver();
-  const resizer = new FrameworkResizer({ drivers: { queue: { sqs } } });
-  await resizer.ready();
-  assert.ok(resizer.tasks instanceof RoutingTaskQueue);
-  const media = newMedia();
-  // The database queue's task row is its gate: no lock.
-  const bulk = await resizer.prewarm({ media, sizes, queue: 'bulk' });
-  assert.equal(bulk.status, 'accepted');
-  assert.equal(await lockModel.countDocuments({}), 0);
-  assert.deepEqual(
-    (await taskModel.find({}).lean()).map((row) => row.queue),
-    ['bulk'],
-  );
-  // The queue on SQS takes the gate lock in the framework Lock model.
-  const own = await resizer.prewarm({ media, sizes });
-  assert.equal(own.status, 'accepted');
-  assert.equal(sqs.built.length, 1);
-  assert.equal(sqs.built[0].added.length, 1);
-  assert.deepEqual(
-    (await lockModel.find({}).lean()).map((lock) => lock._id),
-    [gateKey('default', 'default', String(media.id), 'default')],
-  );
-  await resizer.verify();
-  // So verify() requires that model.
-  installApp({ configs, models: { File, Lock: undefined } });
-  const noLock = new FrameworkResizer({
-    drivers: { queue: { sqs: fakeQueueDriver() } },
-  });
-  await assert.rejects(
-    noLock.verify(),
-    (err: unknown) =>
-      err instanceof ResizeSetupError &&
-      err.code === 'RESIZE_MONGO_MODEL_MISSING',
-  );
-});
-
-test('two Resizers on different named queues run under one worker', async () => {
-  await taskModel.deleteMany({});
-  await lockModel.deleteMany({});
-  installApp({
-    configs: {
-      resize: makeResizeConfig({
         formats: ['webp'],
         worker: { enabled: true },
         queues: {
-          default: { driver: 'database', ...testQueue },
-          bulk: {
-            driver: 'sqs',
-            queueUrl: 'https://sqs.example/bulk',
-            ...testQueue,
-          },
+          default: { driver: 'database', ...timing },
+          bulk: { driver: 'database', ...timing },
         },
       }),
-      resizeListings: makeResizeConfig({ formats: ['webp'], queue: 'bulk' }),
+    getModel: (name: string) =>
+      ({ ResizeTask, Lock, File, ...extraModels })[name as 'File'] ?? false,
+    logger,
+  } as never);
+}
+function file(id: string): MediaLike {
+  return {
+    id,
+    original: {
+      storageRef: { key: 'source' },
+      sourceRevision: `source-${id}`,
+      format: 'png',
+      width: 32,
+      height: 24,
     },
-  });
-  const sqs = fakeQueueDriver();
-  const drivers = { queue: { sqs } };
-  const mediaA = newMedia();
-  const mediaB = newMedia();
-  const a = new FrameworkResizer({
-    drivers,
-    storage: memoryStorage().storage,
-    media: memoryMedia(mediaA),
-  });
-  const listings = new FrameworkResizer({
-    name: 'listings',
-    configName: 'resizeListings',
-    drivers,
-    storage: memoryStorage().storage,
-    media: memoryMedia(mediaB),
-  });
-  assert.equal((await a.prewarm({ media: mediaA, sizes })).status, 'accepted');
-  assert.equal(
-    (await listings.prewarm({ media: mediaB, sizes })).status,
-    'accepted',
-  );
-  const worker = runResizeWorker({ queue: ['default', 'bulk'] });
+    previews: [],
+  };
+}
+function memoryFiles() {
+  let uploads = 0;
+  return {
+    storage: {
+      download: async () => bytes,
+      upload: async ({ key }: { key: string }) => {
+        uploads++;
+        return { key };
+      },
+      publicUrl: () => '/preview',
+    },
+    uploads: () => uploads,
+  };
+}
+async function drain(
+  resizers: Resizer[],
+  query: object = {},
+  queue: string | string[] = 'default',
+) {
+  const stop = new AbortController();
+  const worker = runWorker({ logger, resizers, queue, signal: stop.signal });
   try {
-    await waitFor(
-      () =>
-        (mediaA.previews?.length ?? 0) > 0 &&
-        (mediaB.previews?.length ?? 0) > 0,
-    );
+    const until = Date.now() + 10000;
+    while (
+      await ResizeTask.exists({
+        ...query,
+        status: { $in: ['pending', 'processing'] },
+      })
+    ) {
+      assert.ok(
+        Date.now() < until,
+        'the Framework profile worker did not finish',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
   } finally {
-    process.emit('SIGTERM');
+    stop.abort();
     await worker;
   }
-  assert.deepEqual(
-    sqs.built[0].rows.map((row) => [row.task.resizer, row.status]),
-    [['listings', 'completed']],
+}
+
+test('one Framework worker serves two profile Resizers sharing the real Mongo queue', async () => {
+  install();
+  const tasks = new MongoTaskQueue({ model: ResizeTask, timing, logger });
+  const first = file(new mongoose.Types.ObjectId().toString());
+  const second = file(new mongoose.Types.ObjectId().toString());
+  const a = memoryFiles();
+  const b = memoryFiles();
+  const main = new FrameworkResizer({
+    profiles,
+    storage: a.storage,
+    media: docMedia(new Map([[String(first.id), first]])),
+    tasks,
+  });
+  const listings = new FrameworkResizer({
+    profiles,
+    name: 'listings',
+    storage: b.storage,
+    media: docMedia(new Map([[String(second.id), second]])),
+    tasks,
+  });
+  assert.equal(
+    (await main.ensure(String(first.id), ['small'], { mode: 'queue' }))[0]
+      .status,
+    'accepted',
   );
+  assert.equal(
+    (await listings.ensure(String(second.id), ['large'], { mode: 'queue' }))[0]
+      .status,
+    'accepted',
+  );
+  await drain([main, listings]);
+  assert.equal(a.uploads(), 1);
+  assert.equal(b.uploads(), 1);
+  assert.equal(main.read(first, ['small'])[0].status, 'ready');
+  assert.equal(listings.read(second, ['large'])[0].status, 'ready');
   assert.deepEqual(
-    (await taskModel.find({}).lean()).map((row) => [
-      row.resizer,
-      row.queue,
-      row.status,
-    ]),
-    [['default', 'default', 'completed']],
+    (await ResizeTask.find({}).lean()).map((row) => row.resizer).sort(),
+    ['default', 'listings'],
+  );
+});
+
+test('the configured bulk queue remains pending until a bulk worker serves its compiled profile', async () => {
+  install();
+  const media = file(new mongoose.Types.ObjectId().toString());
+  const files = memoryFiles();
+  const images = new FrameworkResizer({
+    profiles,
+    storage: files.storage,
+    media: docMedia(new Map([[String(media.id), media]])),
+  });
+  await images.ensure(String(media.id), ['large'], {
+    mode: 'queue',
+    queue: 'bulk',
+  });
+  const stop = new AbortController();
+  const worker = runWorker({ logger, resizers: [images], signal: stop.signal });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  } finally {
+    stop.abort();
+    await worker;
+  }
+  assert.equal(files.uploads(), 0);
+  assert.equal((await ResizeTask.findOne({}).lean())?.status, 'pending');
+  await drain([images], {}, 'bulk');
+  assert.equal(images.read(media, ['large'])[0].status, 'ready');
+});
+
+test('runResizeWorker discovers a config-wired profile Resizer and exits on SIGTERM after commit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'resize-framework-profiles-'));
+  install({
+    resize: makeResizeConfig({
+      worker: { enabled: true },
+      queues: { default: { driver: 'database', ...timing } },
+      storage: {
+        driver: 'local',
+        rootDir: join(root, 'public'),
+        publicBaseUrl: '/media',
+      },
+    }),
+  });
+  try {
+    const images = new FrameworkResizer({ profiles });
+    const original = await images.uploadOriginal({
+      body: bytes,
+      visibility: 'private',
+    });
+    const media = await File.create({ original });
+    assert.equal(
+      (await images.ensure(String(media.id), ['small'], { mode: 'queue' }))[0]
+        .status,
+      'accepted',
+    );
+    images.hook('afterTaskComplete', () => {
+      process.emit('SIGTERM');
+    });
+    const timeout = setTimeout(() => process.emit('SIGTERM'), 5000);
+    try {
+      assert.equal(await runResizeWorker(), true);
+    } finally {
+      clearTimeout(timeout);
+    }
+    const stored = await File.findById(media.id).lean().orFail();
+    assert.equal(images.read(stored, ['small'])[0].status, 'ready');
+    assert.equal(
+      (await ResizeTask.findOne({ fileId: media._id }).lean())?.status,
+      'completed',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('named Framework config files share process queues while keeping their own media and recipes', async () => {
+  install({
+    resize: makeResizeConfig({
+      worker: { enabled: true },
+      queues: { default: { driver: 'database', ...timing } },
+    }),
+    resizeListings: makeResizeConfig({
+      encode: { formats: { webp: { quality: 40 } } },
+    }),
+  });
+  const a = file(new mongoose.Types.ObjectId().toString());
+  const b = file(new mongoose.Types.ObjectId().toString());
+  const files = memoryFiles();
+  const images = new FrameworkResizer({
+    profiles,
+    storage: files.storage,
+    media: docMedia(new Map([[String(a.id), a]])),
+  });
+  const listings = new FrameworkResizer({
+    profiles,
+    name: 'listings',
+    configName: 'resizeListings',
+    storage: files.storage,
+    media: docMedia(new Map([[String(b.id), b]])),
+  });
+  await images.ensure(String(a.id), ['small'], { mode: 'queue' });
+  await listings.ensure(String(b.id), ['small'], { mode: 'queue' });
+  assert.equal(images.tasks, listings.tasks);
+  const pending = await ResizeTask.find({}).lean();
+  const recipes = pending.map(
+    (row) => (row.previews as unknown as { recipe: string }[])[0].recipe,
+  );
+  assert.notEqual(recipes[0], recipes[1]);
+  await drain([images, listings]);
+  assert.equal(a.previews?.[0].resizer, 'default');
+  assert.equal(b.previews?.[0].resizer, 'listings');
+});
+
+test('FrameworkMediaStore commits each profile identity once under concurrent inline ensure', async () => {
+  install();
+  const files = memoryStorage();
+  const images = new FrameworkResizer({
+    profiles,
+    storage: files.storage,
+    tasks: false,
+  });
+  const original = await images.uploadOriginal({
+    body: bytes,
+    visibility: 'private',
+  });
+  const media = await File.create({ original });
+  await Promise.all(
+    Array.from({ length: 3 }, () =>
+      images.ensure(String(media.id), ['small'], { mode: 'inline' }),
+    ),
+  );
+  const stored = await File.findById(media.id).lean().orFail();
+  assert.equal((stored.previews as unknown[]).length, 1);
+  assert.equal(images.read(stored, ['small'])[0].status, 'ready');
+});
+
+test('a named backend routed to a broker retains distinct compiled demand beside the database lane', async () => {
+  const broker = fakeQueueDriver();
+  install({
+    resize: makeResizeConfig({
+      worker: { enabled: true },
+      queues: {
+        default: {
+          driver: 'sqs',
+          queueUrl: 'https://example.invalid/queue',
+          ...timing,
+        },
+        bulk: { driver: 'database', ...timing },
+      },
+    }),
+  });
+  const media = file(new mongoose.Types.ObjectId().toString());
+  const files = memoryFiles();
+  const images = new FrameworkResizer({
+    profiles,
+    storage: files.storage,
+    media: docMedia(new Map([[String(media.id), media]])),
+    drivers: { queue: { sqs: broker } },
+  });
+  const bulk = await images.ensure(String(media.id), ['large'], {
+    mode: 'queue',
+    queue: 'bulk',
+  });
+  const own = await images.readAndQueue(media, ['small']);
+  assert.equal(bulk[0].status, 'accepted');
+  assert.equal(own.demand[0].status, 'accepted');
+  assert.equal(broker.built[0].rows[0].task.previews[0].profile, 'small');
+  await drain([images], {}, ['default', 'bulk']);
+  assert.deepEqual(
+    images.read(media, ['small', 'large']).map((row) => row.status),
+    ['ready', 'ready'],
+  );
+});
+
+test('Framework verification refuses a media schema missing commit revision fields', async () => {
+  const OldFile = connection.model(
+    'OldFile',
+    new mongoose.Schema(
+      { original: { storageRef: Object }, previews: [] },
+      { minimize: false },
+    ),
+  );
+  install(
+    { resize: makeResizeConfig({ mediaModelName: 'OldFile', queue: false }) },
+    { OldFile },
+  );
+  const images = new FrameworkResizer({
+    profiles,
+    storage: memoryStorage().storage,
+  });
+  await assert.rejects(
+    images.verify(),
+    (error: unknown) =>
+      error instanceof ResizeSetupError &&
+      error.code === 'RESIZE_MONGO_MEDIA_MODEL_OUTDATED',
   );
 });

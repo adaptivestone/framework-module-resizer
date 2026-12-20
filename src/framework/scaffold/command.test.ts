@@ -976,7 +976,7 @@ describe('runScaffold — local storage', () => {
       );
       assert.match(
         text,
-        /With a wrong name, verify\(\) and generate\(\) throw RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN, uploadOriginal\(\) succeeds, and resolve\(\) returns the variants as missing/,
+        /With a wrong name, verify\(\) throws RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN/,
       );
     });
   }
@@ -1285,9 +1285,12 @@ describe('runScaffold — local storage', () => {
     assert.match(out, /'File' is a guess/);
   });
 
-  test('eager next steps end with generate() at upload', async () => {
+  test('eager next steps end with inline ensure after saving', async () => {
     const { out } = await run(['--eager']);
-    assert.match(out, /call generate\(\) at upload/);
+    assert.match(
+      out,
+      /resizer\.ensure\(.*mode: 'inline'.*after saving the original/,
+    );
     assert.doesNotMatch(out, /npm run cli ResizeWorker/);
   });
 

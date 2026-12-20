@@ -6,7 +6,6 @@ import type {
   HookSignatures,
   HookTaps,
   ObserverName,
-  WaterfallName,
 } from './contracts/hooks.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
@@ -41,42 +40,6 @@ export class HookBus {
     } else {
       this.#taps.set(name, [fn as HookFn]);
     }
-  }
-
-  /**
-   * Thread `value` through the name's taps in order, awaiting each. Taps are HOST code
-   * on the read path, so each is GUARDED: on throw, log and keep the prior value (treat
-   * the tap as identity). No taps → returns the input unchanged.
-   */
-  async runWaterfall(
-    name: WaterfallName,
-    value: unknown,
-    ctx: Record<string, unknown>,
-    // `optional` (formatPublicUrls): no taps / every tap throws → `undefined`
-    // instead of leaking the raw decision as a DTO. Other waterfalls stay `identity`.
-    mode: 'identity' | 'optional' = 'identity',
-  ): Promise<unknown> {
-    const taps = this.#taps.get(name) ?? [];
-    if (mode === 'optional' && taps.length === 0) {
-      return undefined;
-    }
-    let succeeded = false;
-    for (const fn of taps) {
-      try {
-        value = await fn(value, ctx);
-        succeeded = true;
-      } catch (e) {
-        logNeverThrow(
-          this.#logger,
-          `resize waterfall ${name} tap failed (skipped)`,
-          e,
-        );
-      }
-    }
-    if (mode === 'optional' && !succeeded) {
-      return undefined;
-    }
-    return value;
   }
 
   /**

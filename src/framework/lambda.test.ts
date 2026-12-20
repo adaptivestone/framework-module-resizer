@@ -1,7 +1,3 @@
-// A FrameworkResizer behind createSqsHandler: the push entry needs nothing of the framework's own,
-// so a framework host's Resizer, with its task queue passed in code, serves a pushed message as any
-// other Resizer does. Nothing here touches AWS, and the recipe a framework host deploys is the
-// guide's, tried only on a minimal host.
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import {
@@ -13,33 +9,27 @@ import defaultResizeConfig from '../config/resize.ts';
 import { SqsTaskQueue } from '../drivers/sqs.ts';
 import { createSqsHandler } from '../lambda.ts';
 import { resetResizerForTests } from '../resizer.ts';
-import { clockLocks, fakeMedia, silentLogger } from '../testHelpers/fakes.ts';
+import { clockLocks, docMedia, silentLogger } from '../testHelpers/fakes.ts';
 import {
   contextOf,
   fakeSqs,
   QUEUE_URL,
   recordOf,
 } from '../testHelpers/pushHarness.ts';
-import type { Preview } from '../types.d.ts';
+import type { MediaLike } from '../types.d.ts';
 import { FrameworkResizer } from './resizer.ts';
 
 const jpeg = await sharp({
-  create: {
-    width: 64,
-    height: 48,
-    channels: 3,
-    background: { r: 200, g: 40, b: 40 },
-  },
+  create: { width: 64, height: 48, channels: 3, background: '#c22' },
 })
   .jpeg()
   .toBuffer();
-
 afterEach(() => {
   resetResizerForTests();
   resetAppInstance();
 });
 
-test('a FrameworkResizer serves a pushed message with no framework-specific code', async () => {
+test('Framework profile demand is delivered unchanged through the public SQS handler', async () => {
   setAppInstance({
     getConfig: () => ({
       ...defaultResizeConfig,
@@ -51,26 +41,28 @@ test('a FrameworkResizer serves a pushed message with no framework-specific code
     logger: silentLogger,
   } as never);
   const sqs = fakeSqs();
-  const rows = new Map<string, Preview[]>();
-  new FrameworkResizer({
+  const file: MediaLike = {
+    id: 'm1',
+    original: {
+      storageRef: { key: 'original' },
+      sourceRevision: 'framework-source',
+      format: 'jpeg',
+      width: 64,
+      height: 48,
+    },
+    previews: [],
+  };
+  const images = new FrameworkResizer({
+    profiles: {
+      small: { geometry: { mode: 'width', width: 16 }, formats: ['jpeg'] },
+      large: { geometry: { mode: 'width', width: 24 }, formats: ['jpeg'] },
+    },
     storage: {
       download: async () => jpeg,
       upload: async ({ key }) => ({ key }),
-      publicUrl: () => '',
+      publicUrl: () => '/preview',
     },
-    media: fakeMedia({
-      previews: rows,
-      load: async (id) => ({
-        id,
-        original: {
-          storageRef: { key: 'o' },
-          format: 'jpeg',
-          width: 64,
-          height: 48,
-        },
-        previews: rows.get(id) ?? [],
-      }),
-    }),
+    media: docMedia(new Map([['m1', file]])),
     locks: clockLocks(),
     tasks: new SqsTaskQueue({
       queueUrl: QUEUE_URL,
@@ -78,23 +70,30 @@ test('a FrameworkResizer serves a pushed message with no framework-specific code
       logger: silentLogger,
     }),
   });
-  const handler = createSqsHandler({ logger: silentLogger });
-  const body = {
-    resizer: 'default',
-    queue: 'default',
-    mediaId: 'm1',
-    pipeline: 'default',
-    previews: [
-      { sizeKey: '16w', format: 'jpeg', requestedWidth: 16 },
-      { sizeKey: '24w', format: 'jpeg', requestedWidth: 24 },
-    ],
-    gateOwner: 'g1',
-  };
+  const demand = await images.ensure('m1', ['small', 'large'], {
+    mode: 'queue',
+  });
+  assert.ok(demand.every((row) => row.status === 'accepted'));
+  const body = String(sqs.sends()[0].MessageBody);
+  const handler = createSqsHandler({
+    resizers: [images],
+    logger: silentLogger,
+  });
   const out = await handler(
     { Records: [recordOf('a', { body })] },
     contextOf(60_000),
   );
   assert.deepEqual(out.batchItemFailures, []);
-  assert.equal(rows.get('m1')?.length, 2);
+  assert.equal(file.previews?.length, 2);
   assert.equal(sqs.deletes(), 1);
+  assert.deepEqual(
+    images.read(file, ['small', 'large']).map((row) => row.status),
+    ['ready', 'ready'],
+  );
+  assert.deepEqual(
+    (await images.ensure('m1', ['small', 'large'], { mode: 'queue' })).map(
+      (row) => row.status,
+    ),
+    ['alreadyReady', 'alreadyReady'],
+  );
 });

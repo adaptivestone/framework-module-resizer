@@ -133,7 +133,7 @@ export class ResizeMediaError extends ResizeError {
   }
 }
 
-/** `generate` was called on a media document with no `original`. */
+/** Rendering needs a stored original. */
 export class ResizeNoOriginalError extends ResizeMediaError {
   // Narrows the base's `string | undefined` — this subclass ALWAYS has one. `declare` is
   // type-only (erased), so it adds no runtime field and the base's assignment stands.
@@ -141,14 +141,14 @@ export class ResizeNoOriginalError extends ResizeMediaError {
 
   constructor(mediaId: string) {
     super(
-      `resize generate: media ${mediaId} has no original — upload the source before generate()`,
+      `resize generate: media ${mediaId} has no original — upload the source before ensure()`,
       // A retry would load the same row without an original again.
       { mediaId, code: 'RESIZE_NO_ORIGINAL', retryable: false },
     );
   }
 }
 
-/** `generate` requested variants and every one failed (nothing created). */
+/** Rendering or checking the requested variants failed. */
 export class ResizeGenerateError extends ResizeError {
   readonly mediaId: string;
   readonly failed: number;
@@ -171,7 +171,7 @@ export class ResizeGenerateError extends ResizeError {
     retryable?: boolean;
     /**
      * What went wrong, usually the first failed variant: a queued task's row and log lines print
-     * it, and `generate()`'s caller can read it. The message stays free of it, for a host that
+     * it, and inline generation's caller can read it. The message stays free of it, for a host that
      * answers with `err.message`.
      */
     cause?: unknown;

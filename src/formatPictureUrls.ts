@@ -1,14 +1,11 @@
-// Generic `<picture>` map — a convenience, not "the" host DTO. Filtered variants
-// are omitted (they would collide on sizeKey+format); map `decision` for those.
-import { getFilterSig } from './images.ts';
-import type { PictureUrls, ReadDecision } from './types.d.ts';
+import type { PictureUrls, ProfileRead } from './types.d.ts';
 
 // A hand-built entry can hold anything, and JSON turns NaN into a null a client would render.
 const isSide = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
 export function formatPictureUrls(
-  decision: ReadDecision,
+  view: readonly ProfileRead[],
   opts: { id?: string; mediaType?: string } = {},
 ): PictureUrls {
   // Group in Maps so caller-provided keys never resolve inherited properties.
@@ -16,19 +13,16 @@ export function formatPictureUrls(
     string,
     Map<string, PictureUrls['sizes'][string][string]>
   >();
-  for (const entry of decision.ready) {
-    if (getFilterSig(entry.filters) !== 'none') {
+  for (const entry of view) {
+    if (entry.status !== 'ready' && entry.status !== 'stale') {
       continue;
     }
-    let byFormat = sizes.get(entry.sizeKey);
+    let byFormat = sizes.get(entry.profile);
     if (!byFormat) {
       byFormat = new Map();
-      sizes.set(entry.sizeKey, byFormat);
+      sizes.set(entry.profile, byFormat);
     }
-    // A preview can be smaller than its size key says, so a host reads its real size from here.
-    // `?.`: this function never read the row before, so an entry an untyped host built keeps working.
-    const width = entry.preview?.actualWidth;
-    const height = entry.preview?.actualHeight;
+    const { width, height } = entry;
     byFormat.set(entry.format, {
       url: entry.url,
       contentType: entry.contentType,

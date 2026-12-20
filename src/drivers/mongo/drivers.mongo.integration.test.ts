@@ -343,7 +343,7 @@ describe('MongoDatabase.fromConfig', () => {
       ctx,
     );
     assert.ok(parts.media instanceof MongoMediaStore);
-    assert.equal(typeof parts.media.replacePreviews, 'function');
+    assert.equal(typeof parts.media.commit, 'function');
     assert.ok(parts.locks instanceof MongoLockStore);
     assert.equal(await parts.locks.acquire('db1', 'A', 1000), true);
     assert.equal(
@@ -372,7 +372,16 @@ describe('MongoDatabase.fromConfig', () => {
       queue: 'bulk',
       mediaId: String(media._id),
       pipeline: 'default',
-      previews: [{ sizeKey: '10x10', format: 'jpeg' }],
+      previews: [
+        {
+          profile: 'thumb',
+          sizeKey: '@thumb',
+          format: 'jpeg',
+          recipe: 'thumb-v1',
+          sourceRevision: 'source-1',
+          generation: '0:0',
+        },
+      ],
     });
     assert.equal(added.status, 'added');
     assert.equal(

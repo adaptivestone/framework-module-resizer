@@ -46,10 +46,16 @@ export type {
   HookSignatures,
   HookTaps,
   ObserverName,
-  WaterfallName,
 } from './contracts/hooks.ts';
-export { LockStore } from './contracts/locks.ts';
-export { MediaStore, type ReplacedPreviews } from './contracts/media.ts';
+export { type LockOperationOptions, LockStore } from './contracts/locks.ts';
+export {
+  type MediaCommit,
+  type MediaCommitResult,
+  type MediaInvalidation,
+  type MediaInvalidationResult,
+  MediaStore,
+  type MediaWriteExpectation,
+} from './contracts/media.ts';
 export {
   type MetricContext,
   type MetricLabels,
@@ -71,6 +77,7 @@ export {
   type FailOptions,
   type LeasedTask,
   type NewTask,
+  type QueueOperationOptions,
   type TaskAddResult,
   type TaskEvent,
   type TaskEventHandler,
@@ -103,16 +110,12 @@ export {
 export {
   type CreateResizerOptions,
   createResizer,
+  type ProfileOptions,
 } from './factory/createResizer.ts';
 export type { ResizerConfig } from './factory/types.ts';
 // --- public URL formatting and size catalog helpers ---
 export { formatPictureUrls } from './formatPictureUrls.ts';
-export {
-  getSizeKey,
-  hasOriginal,
-  isCatalogCovered,
-  parseSizeKey,
-} from './images.ts';
+export { hasOriginal } from './images.ts';
 // --- metrics sinks: LogMetrics (the default: summary lines on the Resizer's logger) and
 // NoopMetrics (off); a host's own sink extends ResizeMetrics ---
 export {
@@ -136,8 +139,6 @@ export {
   RoutingTaskQueue,
   type RoutingTaskQueueOptions,
 } from './routing.ts';
-// --- data shapes and options (types.d.ts: ResolveOpts, PrewarmOpts, GenerateOpts,
-// InvalidateOpts, CoordinationOptions, …) ---
 export type * from './types.d.ts';
 // --- the framework-free worker (framework hosts run `runResizeWorker` from …/framework.js) ---
 export type { RunWorkerOptions } from './worker.ts';

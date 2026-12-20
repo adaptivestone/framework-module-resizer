@@ -26,7 +26,7 @@ import ResizeTaskModel from '../../framework/ResizeTaskModel.ts';
 import { canonicalizeVariants } from '../../images.ts';
 import { Resizer, resetResizerForTests } from '../../resizer.ts';
 import { consume } from '../../testHelpers/consume.ts';
-import { fakeMedia } from '../../testHelpers/fakes.ts';
+import { docMedia, fakeMedia } from '../../testHelpers/fakes.ts';
 import { makeImageConfig } from '../../testHelpers/resizeConfig.ts';
 import { timingOf } from '../../timing.ts';
 import type {
@@ -135,13 +135,22 @@ function configureQueue(
 
 const fid = () => new mongoose.Types.ObjectId().toString();
 
+const queueVariant = (profile = 'thumb', format = 'jpeg'): MissingPreview => ({
+  profile,
+  sizeKey: `@${profile}`,
+  format,
+  recipe: `${profile}-v1`,
+  sourceRevision: 'source-1',
+  generation: '0:0',
+});
+
 function request(over: Partial<NewTask> = {}): NewTask {
   return {
     resizer: 'default',
     queue: 'default',
     mediaId: fid(),
     pipeline: 'default',
-    previews: [{ sizeKey: '300x300', format: 'jpeg' }],
+    previews: [queueVariant('thumb', 'jpeg')],
     ...over,
   };
 }
@@ -279,7 +288,7 @@ async function insert(
       {
         fileId: new mongoose.Types.ObjectId(),
         pipeline: 'default',
-        previews: [{ sizeKey: '300x300', format: 'jpeg' }],
+        previews: [queueVariant('thumb', 'jpeg')],
         status: 'pending',
         attempts: 0,
         ...over,
@@ -552,7 +561,7 @@ describe('MongoTaskQueue setup', () => {
     await assert.rejects(tasks.findActive(claimed), outdated);
   });
 
-  test('20 reads with an outdated model log one line from the queue and one from the read path', async () => {
+  test('20 lazy profile requests report unconfirmed and log the outdated model once', async () => {
     const { cooldownUntil: _cooldownUntil, ...fields } =
       resizeTaskFields('File');
     const Ejected =
@@ -563,15 +572,23 @@ describe('MongoTaskQueue setup', () => {
       );
     const { errors } = configureQueue(() => Ejected);
     const resizer = new Resizer({
+      profiles: {
+        thumb: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
+      },
       storage: fakeStorage,
       config: makeImageConfig({ formats: ['webp'] }),
       tasks,
       media: fakeMedia(),
       logger,
     });
-    const media = { id: fid(), original: { storageRef: { key: 'o' } } };
+    const media = {
+      id: fid(),
+      original: { storageRef: { key: 'o' }, sourceRevision: 'source-1' },
+      previews: [],
+    };
     for (let i = 0; i < 20; i++) {
-      await resizer.resolve({ media, sizes: [{ width: 10, height: 10 }] });
+      const { demand } = await resizer.readAndQueue(media, ['thumb']);
+      assert.equal(demand[0].status, 'unconfirmed');
     }
     assert.equal(await Ejected.countDocuments({}), 0);
     assert.deepEqual(
@@ -582,7 +599,7 @@ describe('MongoTaskQueue setup', () => {
             ? 'read path'
             : String(message),
       ),
-      ['queue', 'read path'],
+      ['queue'],
     );
   });
 
@@ -1187,6 +1204,7 @@ describe('MongoTaskQueue setup', () => {
         findOne: async () => ({
           _id: new mongoose.Types.ObjectId(),
           status: 'pending',
+          previews: request().previews,
         }),
       });
       const { errors } = configureQueue(() => model);
@@ -1305,7 +1323,7 @@ describe('MongoTaskQueue setup', () => {
       assert.ok(claimed);
       assert.equal(await tasks.complete(claimed), true);
       assert.deepEqual(await tasks.add(request({ mediaId })), {
-        status: 'in-flight',
+        status: 'unconfirmed',
       });
       assert.equal(await model.countDocuments({ fileId: mediaId }), 1);
       assert.equal(errors.length, 1, 'logged once');
@@ -1400,12 +1418,12 @@ describe('MongoTaskQueue.add', () => {
   for (const { name, preview, errorPath } of [
     {
       name: 'empty size key',
-      preview: { sizeKey: '', format: 'jpeg' },
+      preview: { ...queueVariant(), sizeKey: '' },
       errorPath: 'previews.0.sizeKey',
     },
     {
       name: 'empty format id',
-      preview: { sizeKey: '300w', format: '' },
+      preview: { ...queueVariant(), format: '' },
       errorPath: 'previews.0.format',
     },
   ]) {
@@ -1418,7 +1436,7 @@ describe('MongoTaskQueue.add', () => {
         const result = await tasks.add(
           request({
             // Exercise validation for JavaScript callers and host hooks.
-            previews: [preview as MissingPreview],
+            previews: [preview],
           }),
         );
         assert.deepEqual(result, { status: 'unconfirmed' });
@@ -1468,7 +1486,7 @@ describe('MongoTaskQueue.add', () => {
         return null;
       },
     }));
-    assert.deepEqual(await tasks.add(request()), { status: 'in-flight' });
+    assert.deepEqual(await tasks.add(request()), { status: 'unconfirmed' });
     assert.deepEqual(calls, ['read', 'create', 'read', 'create']);
     assert.equal(errors.length, 0, 'another add holds the gate: not an error');
   });
@@ -1502,7 +1520,7 @@ describe('MongoTaskQueue.add', () => {
       },
       findOne: async () => {
         reads += 1;
-        return { _id: taskId, status: 'pending' };
+        return { _id: taskId, status: 'pending', previews: request().previews };
       },
     }));
     assert.deepEqual(await tasks.add(request()), {
@@ -1564,10 +1582,10 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
       await tasks.add(
         request({
           mediaId,
-          previews: [{ sizeKey: '600x600', format: 'webp' }],
+          previews: [queueVariant('large', 'webp')],
         }),
       ),
-      { status: 'in-flight', taskId: first },
+      { status: 'added', taskId: first },
     );
     const others = [
       await addedTaskId(request({ mediaId, pipeline: 'photo' })),
@@ -1867,58 +1885,82 @@ describe('MongoTaskQueue.findActive', () => {
     );
   });
 
-  test('prewarm confirms the active Mongo task through findActive', async () => {
-    const payload = request({
-      previews: [
-        {
-          sizeKey: '300x300',
-          format: 'jpeg',
-          requestedWidth: 300,
-          requestedHeight: 300,
-        },
-      ],
-    });
-    const existing = await addedTaskId(payload);
-    // A queue that gates by task needs no lock store: the active task is the gate.
+  test('profile ensure confirms the active Mongo task through its complete receipt', async () => {
+    const file: import('../../types.d.ts').MediaLike = {
+      id: fid(),
+      original: {
+        storageRef: { key: 'o' },
+        sourceRevision: 'source-1',
+        format: 'png',
+        width: 640,
+        height: 480,
+      },
+      previews: [],
+    };
     const resizer = new Resizer({
+      profiles: {
+        thumb: {
+          geometry: { mode: 'cover', width: 300, height: 300 },
+          formats: ['jpeg'],
+        },
+      },
       storage: fakeStorage,
       config: makeImageConfig(),
       tasks,
-      media: fakeMedia(),
+      media: docMedia(new Map([[String(file.id), file]])),
       logger,
     });
-    const result = await resizer.prewarm({
-      media: {
-        id: payload.mediaId,
-        original: { storageRef: { key: 'original.jpg' } },
-      },
-      sizes: [{ width: 300, height: 300 }],
-      formats: ['jpeg'],
+    const first = await resizer.ensure(String(file.id), ['thumb'], {
+      mode: 'queue',
     });
-    assert.equal(result.status, 'accepted');
-    assert.equal(result.tasks[0].taskId, existing);
-    assert.equal(await M.countDocuments({ fileId: payload.mediaId }), 1);
+    const repeated = await resizer.ensure(String(file.id), ['thumb'], {
+      mode: 'queue',
+    });
+    assert.equal(first[0].status, 'accepted');
+    assert.equal(repeated[0].status, 'accepted');
+    if (first[0].status === 'accepted' && repeated[0].status === 'accepted') {
+      assert.equal(first[0].taskId, repeated[0].taskId);
+    }
+    assert.equal(await M.countDocuments({ fileId: file.id }), 1);
   });
 });
 
-// The read path against the real gate index: Resizer.resolve() on this file's queue, no lock store.
+// Lazy profile demand against the real gate index, without a lock store.
 describe('the gate under concurrent reads (MongoDB)', () => {
-  const size = { width: 10, height: 10 };
-
-  /** A Resizer on this file's queue and a cold media (an original, no previews) to read. */
   function reader() {
+    const fileId = fid();
+    const media: import('../../types.d.ts').MediaLike = {
+      id: fileId,
+      original: {
+        storageRef: { key: 'o' },
+        sourceRevision: 'source-1',
+        format: 'png',
+        width: 640,
+        height: 480,
+      },
+      previews: [],
+    };
     const resizer = new Resizer({
+      profiles: {
+        small: {
+          geometry: { mode: 'cover', width: 10, height: 10 },
+          formats: ['webp'],
+        },
+        large: {
+          geometry: { mode: 'cover', width: 20, height: 20 },
+          formats: ['webp'],
+        },
+      },
       storage: fakeStorage,
       config: makeImageConfig({ formats: ['webp'] }),
       tasks,
-      media: fakeMedia(),
+      media: docMedia(new Map([[fileId, media]])),
       logger,
     });
-    const fileId = fid();
-    const media = { id: fileId, original: { storageRef: { key: 'o' } } };
     return {
       fileId,
-      read: (sizes = [size]) => resizer.resolve({ media, sizes }),
+      read: (names: readonly ('small' | 'large')[] = ['small']) =>
+        resizer.readAndQueue(media, names),
     };
   }
 
@@ -1929,7 +1971,9 @@ describe('the gate under concurrent reads (MongoDB)', () => {
       Array.from({ length: 1000 }, () => read()),
     );
     assert.equal(
-      results.filter(({ decision }) => decision.missing.length !== 1).length,
+      results.filter(
+        ({ view }) => view.length !== 1 || view[0].status !== 'missing',
+      ).length,
       0,
       'every read reports the one missing variant',
     );
@@ -1950,7 +1994,7 @@ describe('the gate under concurrent reads (MongoDB)', () => {
     // Ten reads, one of them of a new size: the gate is per media, pipeline and queue.
     await Promise.all([
       ...Array.from({ length: 9 }, () => read()),
-      read([{ width: 20, height: 20 }]),
+      read(['large']),
     ]);
     assert.equal(await M.countDocuments({ fileId }), 1);
     const row = await M.findOne({ fileId }).lean();
@@ -2266,7 +2310,7 @@ describe('MongoTaskQueue named queues and task events', () => {
     const payload = request({
       resizer: 'listings',
       queue: 'bulk',
-      previews: [{ sizeKey: '300x300', format: 'webp' }],
+      previews: [queueVariant('thumb', 'webp')],
     });
     const taskId = await addedTaskId(payload);
     const other = await addedTaskId(request({ ...payload, queue: 'default' }));
@@ -2842,7 +2886,7 @@ describe('Consumer with MongoTaskQueue', () => {
   }, async () => {
     const taskId = await addedTaskId(
       request({
-        previews: [{ sizeKey: '1x1', format: 'jpeg' }],
+        previews: [queueVariant('thumb', 'jpeg')],
       }),
     );
     const rec = makeEvents();
@@ -2869,7 +2913,7 @@ describe('Consumer with MongoTaskQueue', () => {
     configureQueue(undefined, { taskTimeoutMs: 40 });
     const taskId = await addedTaskId(
       request({
-        previews: [{ sizeKey: '1x1', format: 'jpeg' }],
+        previews: [queueVariant('thumb', 'jpeg')],
       }),
     );
     const { gate, releaseGate } = makeGate();

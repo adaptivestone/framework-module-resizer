@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BaseModel } from '@adaptivestone/framework/modules/BaseModel.js';
 import mongoose from 'mongoose';
+import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import ResizeTaskModel from './ResizeTaskModel.ts';
 
 // Tests MAY import mongoose (a devDep): the no-mongoose rule (01 · §16) is for the
@@ -81,14 +82,34 @@ describe('ResizeTaskModel.modelSchema — spec/08 §12 fields', () => {
 
   test('previews carries the requested-variant shape with an open format string', () => {
     const item = ResizeTaskModel.modelSchema.previews[0];
-    assert.equal(item.sizeKey.type, String);
-    assert.ok('filters' in item);
-    assert.ok('requestedWidth' in item);
-    assert.ok('requestedHeight' in item);
-    assert.ok('fit' in item);
+    assert.deepEqual(Object.keys(item).sort(), [
+      'format',
+      'generation',
+      'profile',
+      'recipe',
+      'sizeKey',
+      'sourceRevision',
+    ]);
+    for (const field of Object.values(item)) {
+      assert.equal(field.type, String);
+      assert.equal(field.required, true);
+    }
     assert.equal(item.format.type, String);
     assert.equal(item.format.required, true);
     assert.equal('enum' in item.format, false);
+  });
+
+  test('a strict ejected model must preserve the entire queued profile', async () => {
+    const schema = new mongoose.Schema({
+      ...ResizeTaskModel.modelSchema,
+      previews: [{ sizeKey: String, format: String }],
+    });
+    const queue = new MongoTaskQueue({ model: { schema } });
+    await assert.rejects(queue.verify(), {
+      code: 'RESIZE_MONGO_MODEL_OUTDATED',
+      message:
+        /previews\.profile.*previews\.recipe.*previews\.sourceRevision.*previews\.generation/,
+    });
   });
 
   test('lease / timestamp / error fields are present', () => {

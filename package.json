@@ -1,6 +1,6 @@
 {
   "name": "@adaptivestone/framework-module-resize",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Adaptive stone node js framework module: image resize (sharp)",
   "main": "./dist/index.js",
   "type": "module",
@@ -51,7 +51,10 @@
     "dist",
     "AGENTS.md",
     "UPGRADING.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs/0.6-render.md",
+    "docs/0.6-storage.md",
+    "docs/0.6-queue.md"
   ],
   "author": "Andrei Lahunou",
   "license": "MIT",

@@ -72,7 +72,12 @@ export class SharpDecoder extends SourceDecoder {
       height,
       pages,
       // Sharp does not rotate a multi-page image, so an EXIF-rotated one renders as one frame.
-      animated: pages > 1 && orientation <= 1,
+      // A TIFF/HEIF collection can contain several document pages without animation timing.
+      // Only animated loaders with timing metadata are animations; pages alone are insufficient.
+      animated:
+        pages > 1 &&
+        orientation <= 1 &&
+        (format === 'gif' || format === 'webp' || meta.delay !== undefined),
     };
   }
 

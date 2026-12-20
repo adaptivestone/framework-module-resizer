@@ -12,8 +12,12 @@ import {
 // building a real Schema from the spread fragment is the point of the smoke test.
 
 describe('resizeMediaPaths', () => {
-  test('lists the module fields resolve/generate read', () => {
-    assert.deepEqual(resizeMediaPaths, ['original', 'previews']);
+  test('lists the fields profile reads need', () => {
+    assert.deepEqual(resizeMediaPaths, [
+      'original',
+      'previews',
+      'resizeGenerations',
+    ]);
   });
 });
 
@@ -27,6 +31,7 @@ describe('resizeMediaSchemaFragment — shape', () => {
     const o = resizeMediaSchemaFragment.original;
     for (const k of [
       'storageRef',
+      'sourceRevision',
       'format',
       'size',
       'contentType',
@@ -41,18 +46,17 @@ describe('resizeMediaSchemaFragment — shape', () => {
     const p = resizeMediaSchemaFragment.previews[0];
     for (const k of [
       'storageRef',
+      'sourceRevision',
+      'generation',
+      'profileStamp',
       'identity',
       'resizer',
       'pipeline',
       'sizeKey',
-      'filters',
-      'requestedWidth',
-      'requestedHeight',
       'actualWidth',
       'actualHeight',
       'format',
       'contentType',
-      'fit',
       'bytes',
       'createdAt',
       'origin',
@@ -62,10 +66,24 @@ describe('resizeMediaSchemaFragment — shape', () => {
     }
   });
 
+  test('preview rows expose only profile identity and rendered dimensions', () => {
+    const p = resizeMediaSchemaFragment.previews[0];
+    for (const obsolete of [
+      'filters',
+      'requestedWidth',
+      'requestedHeight',
+      'fit',
+    ]) {
+      assert.equal(obsolete in p, false);
+    }
+    assert.equal(p.profileStamp.type, String);
+    assert.equal(p.actualWidth.type, Number);
+    assert.equal(p.actualHeight.type, Number);
+  });
+
   test('leaf types are the expected global constructors / string alias', () => {
     assert.equal(resizeMediaSchemaFragment.original.storageRef.type, 'Mixed');
     assert.equal(resizeMediaSchemaFragment.original.width.type, Number);
-    assert.equal(resizeMediaSchemaFragment.previews[0].fit.type, Boolean);
     assert.equal(resizeMediaSchemaFragment.previews[0].resizer.type, String);
     assert.equal(resizeMediaSchemaFragment.previews[0].pipeline.type, String);
     assert.equal(resizeMediaSchemaFragment.previews[0].identity.type, String);
@@ -73,8 +91,10 @@ describe('resizeMediaSchemaFragment — shape', () => {
     assert.equal(resizeMediaSchemaFragment.previews[0].createdAt.type, Date);
     assert.equal(resizeMediaSchemaFragment.previews[0].origin.type, String);
     assert.equal(resizeMediaSchemaFragment.previews[0].encodeSig.type, String);
-    // Mixed via the string alias (no mongoose import in the fragment source).
-    assert.equal(resizeMediaSchemaFragment.previews[0].filters.type, 'Mixed');
+    assert.equal(
+      resizeMediaSchemaFragment.previews[0].storageRef.type,
+      'Mixed',
+    );
   });
 });
 

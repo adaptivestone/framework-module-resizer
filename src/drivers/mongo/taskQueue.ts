@@ -2,13 +2,13 @@
 //
 // The task row is the gate: at most one row per Resizer, media, pipeline and queue is `active`,
 // and a unique partial index enforces it. So add() reads the active row first, and reports it in
-// flight: a read that finds variants missing while a task waits is the common call, and one indexed
-// read costs far less than an insert that ends in a duplicate key. With no active row it inserts,
+// flight when that row already covers the demand, otherwise it unions the additional payload. An
+// indexed read costs far less than an insert that ends in a duplicate key. With no active row it inserts,
 // and the unique index settles any race. A row stays active from add() until complete(), through
 // its retries and give-backs. A dead row stays active through its cooldown; the next add() then
 // retires it (`active: false`, its error kept for inspection) and inserts a new row.
 //
-// Every other method is one atomic findOneAndUpdate. The lease token fences every write after a
+// Completing a claim conditionally retires its demand revision, or requeues a newer revision. The lease token fences every write after a
 // claim, so a worker that lost its lease can never complete, fail or release a task another worker
 // now holds.
 import { hostname } from 'node:os';
@@ -18,6 +18,7 @@ import {
   type ClaimOptions,
   type FailOptions,
   type NewTask,
+  type QueueOperationOptions,
   type TaskAddResult,
   TaskQueue,
 } from '../../contracts/taskQueue.ts';
@@ -29,6 +30,7 @@ import {
   messageText,
 } from '../../helpers/log.ts';
 import { randomHex } from '../../helpers/random.ts';
+import { canonicalizeVariants } from '../../helpers/variants.ts';
 import type {
   EnqueueReceipt,
   MissingPreview,
@@ -36,7 +38,11 @@ import type {
   ResizeLogger,
 } from '../../types.d.ts';
 import { modelGetter } from './modelOption.ts';
-import { gateIndexKeys, gateIndexOptions } from './schemas.ts';
+import {
+  gateIndexKeys,
+  gateIndexOptions,
+  resizeTaskFields,
+} from './schemas.ts';
 
 // biome-ignore lint/suspicious/noExplicitAny: a host-registered mongoose model
 type TaskModel = any;
@@ -81,6 +87,7 @@ const WRITTEN_PATHS = [
   'completedAt',
   'deadAt',
   'error',
+  'demandVersion',
 ] as const;
 
 // The schema check of each model: its RESIZE_MONGO_MODEL_OUTDATED error, or null when the schema
@@ -99,10 +106,22 @@ function schemaError(model: TaskModel): ResizeSetupError | undefined {
     return cached ?? undefined;
   }
   const schema = model.schema;
-  const missing =
+  const missing: string[] =
     typeof schema?.path === 'function'
       ? WRITTEN_PATHS.filter((path) => !schema.path(path))
       : [];
+  // Strict subdocuments silently discard undeclared profile fields from the task.
+  const row =
+    typeof schema?.path === 'function'
+      ? schema.path('previews')?.schema
+      : undefined;
+  if (typeof row?.path === 'function' && row.options?.strict !== false) {
+    for (const key of Object.keys(resizeTaskFields('File').previews[0])) {
+      if (!row.path(key)) {
+        missing.push(`previews.${key}`);
+      }
+    }
+  }
   const error =
     missing.length > 0
       ? new ResizeSetupError(
@@ -133,6 +152,7 @@ interface TaskDoc {
   previews: MissingPreview[];
   attempts: number;
   leaseToken: string | null;
+  demandVersion?: number;
 }
 
 // The fields of the active row that add() reads before it inserts.
@@ -140,6 +160,7 @@ interface GateDoc {
   _id: { toString(): string };
   status: string;
   cooldownUntil?: Date | null;
+  previews?: MissingPreview[];
 }
 
 export class MongoTaskQueue extends TaskQueue {
@@ -231,7 +252,7 @@ export class MongoTaskQueue extends TaskQueue {
     }
   }
 
-  // At runtime a missing model is logged, not thrown: reads and prewarm never throw (verify()
+  // A missing model leaves a dispatch unconfirmed and is logged here (verify()
   // reports it at boot). A model whose schema lacks a field this queue writes throws
   // RESIZE_MONGO_MODEL_OUTDATED on first use, whether or not verify() ran: a strict schema would
   // drop the field silently (without `active` every add would store a task). add() logs it once
@@ -251,7 +272,10 @@ export class MongoTaskQueue extends TaskQueue {
     return model;
   }
 
-  async add(task: NewTask): Promise<TaskAddResult> {
+  async add(
+    task: NewTask,
+    opts?: QueueOperationOptions,
+  ): Promise<TaskAddResult> {
     const gate = {
       resizer: task.resizer,
       fileId: task.mediaId,
@@ -268,16 +292,52 @@ export class MongoTaskQueue extends TaskQueue {
         };
       }
       for (let round = 0; round < ADD_ROUNDS; round++) {
+        opts?.signal?.throwIfAborted();
         // The primary: a lagging secondary could report a finished task as in flight, and nothing
         // would be queued.
         const active = (await model.findOne(
           { ...gate, active: true },
-          { _id: 1, status: 1, cooldownUntil: 1 },
-          { readPreference: 'primary' },
+          { _id: 1, status: 1, cooldownUntil: 1, previews: 1 },
+          {
+            readPreference: 'primary',
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+          },
         )) as GateDoc | null;
         if (active) {
           const now = new Date();
           if (!canTakeOver(active, now)) {
+            if (active.status === 'pending' || active.status === 'processing') {
+              const held = new Set(
+                canonicalizeVariants(active.previews ?? []).map((v) =>
+                  JSON.stringify(v),
+                ),
+              );
+              const additional = canonicalizeVariants(task.previews).filter(
+                (v) => !held.has(JSON.stringify(v)),
+              );
+              if (additional.length > 0) {
+                const merged = await model.findOneAndUpdate(
+                  {
+                    _id: active._id,
+                    active: true,
+                    status: { $in: ['pending', 'processing'] },
+                  },
+                  {
+                    $addToSet: { previews: { $each: additional } },
+                    $inc: { demandVersion: 1 },
+                  },
+                  {
+                    returnDocument: 'after',
+                    ...(opts?.signal ? { signal: opts.signal } : {}),
+                  },
+                );
+                // Completion won the race: retry against its successor, never discard the demand.
+                if (!merged) {
+                  continue;
+                }
+                return { status: 'added', taskId: String(active._id) };
+              }
+            }
             return { status: 'in-flight', taskId: String(active._id) };
           }
           // `active: true` in the filter lets only one of several adds that read this row retire it;
@@ -285,18 +345,18 @@ export class MongoTaskQueue extends TaskQueue {
           await model.findOneAndUpdate(
             { _id: active._id, active: true, ...takeOverRule(now) },
             { $set: { active: false } },
+            opts?.signal ? { signal: opts.signal } : {},
           );
         }
-        const taskId = await insertActive(model, task);
+        const taskId = await insertActive(model, task, opts);
         if (taskId !== null) {
           this.#checkGateOnce(model);
           return { status: 'added', taskId };
         }
         // Another add won the gate between the read and the insert: the next round reads it.
       }
-      // The gate changed hands in both rounds, so other adds are winning it: report in-flight
-      // without an id.
-      return { status: 'in-flight' };
+      // The gate changed hands in both rounds. Do not claim coverage that was never confirmed.
+      return { status: 'unconfirmed' };
     } catch (err) {
       if (
         ResizeError.isResizeError(err) &&
@@ -334,7 +394,7 @@ export class MongoTaskQueue extends TaskQueue {
   async claim(
     queue: string,
     leaseMs: number,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
     opts?: ClaimOptions,
   ): Promise<ClaimedTask | null> {
     const model = this.#model();
@@ -370,29 +430,50 @@ export class MongoTaskQueue extends TaskQueue {
         },
         $inc: { attempts: 1 },
       },
-      { sort: { availableAt: 1 }, returnDocument: 'after' },
+      {
+        sort: { availableAt: 1 },
+        returnDocument: 'after',
+        ...(signal ? { signal } : {}),
+      },
     )) as TaskDoc | null;
     return doc ? toClaimedTask(doc) : null;
   }
 
-  async renew(task: ClaimedTask, leaseMs: number): Promise<boolean> {
+  async renew(
+    task: ClaimedTask,
+    leaseMs: number,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
     const leaseEnd = new Date(Date.now() + leaseMs);
-    return this.#fenced(task, {
-      $set: { leaseExpiresAt: leaseEnd, availableAt: leaseEnd },
-    });
+    return this.#fenced(
+      task,
+      {
+        $max: { leaseExpiresAt: leaseEnd, availableAt: leaseEnd },
+      },
+      opts,
+    );
   }
 
   // Done: the task stops being the gate, so the next add() stores a new task.
-  async complete(task: ClaimedTask): Promise<boolean> {
+  async complete(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
     const completedAt = new Date();
-    return this.#fenced(task, {
-      $set: {
-        status: 'completed',
-        completedAt,
-        finishedAt: completedAt,
-        active: false,
+    const completed = await this.#fenced(
+      task,
+      {
+        $set: {
+          status: 'completed',
+          completedAt,
+          finishedAt: completedAt,
+          active: false,
+        },
       },
-    });
+      opts,
+      this.#claimedDemand(task),
+    );
+    return completed || this.#continueDemand(task, opts);
   }
 
   // A retry keeps the gate. A dead task keeps it for `opts.cooldownMs` (none by default): until
@@ -406,48 +487,68 @@ export class MongoTaskQueue extends TaskQueue {
   ): Promise<boolean> {
     if (next === 'dead') {
       const deadAt = new Date();
-      return this.#fenced(task, {
-        $set: {
-          status: 'dead',
-          deadAt,
-          finishedAt: deadAt,
-          error,
-          cooldownUntil: new Date(deadAt.getTime() + (opts?.cooldownMs ?? 0)),
+      const failed = await this.#fenced(
+        task,
+        {
+          $set: {
+            status: 'dead',
+            deadAt,
+            finishedAt: deadAt,
+            error,
+            cooldownUntil: new Date(deadAt.getTime() + (opts?.cooldownMs ?? 0)),
+          },
         },
-      });
+        opts,
+        this.#claimedDemand(task),
+      );
+      return failed || this.#continueDemand(task, opts);
     }
-    return this.#fenced(task, {
-      $set: {
-        status: 'pending',
-        leaseToken: null,
-        leaseExpiresAt: null,
-        availableAt: next.retryAt,
-        error,
+    return this.#fenced(
+      task,
+      {
+        $set: {
+          status: 'pending',
+          leaseToken: null,
+          leaseExpiresAt: null,
+          availableAt: next.retryAt,
+          error,
+        },
       },
-    });
+      opts,
+    );
   }
 
   // Due at once, and the claim's attempt taken back. The task keeps the gate and its times.
-  async release(task: ClaimedTask): Promise<boolean> {
-    return this.#fenced(task, {
-      $set: {
-        status: 'pending',
-        leaseToken: null,
-        leaseExpiresAt: null,
-        availableAt: new Date(),
+  async release(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    return this.#fenced(
+      task,
+      {
+        $set: {
+          status: 'pending',
+          leaseToken: null,
+          leaseExpiresAt: null,
+          availableAt: new Date(),
+        },
+        $inc: { attempts: -1 },
       },
-      $inc: { attempts: -1 },
-    });
+      opts,
+    );
   }
 
   // The gate while it is pending or processing. A dead task still holding the gate is not
   // reported: nothing will run it.
-  async findActive(query: {
-    resizer: string;
-    mediaId: string;
-    pipeline: string;
-    queue: string;
-  }): Promise<EnqueueReceipt[]> {
+  async findActive(
+    query: {
+      resizer: string;
+      mediaId: string;
+      pipeline: string;
+      queue: string;
+    },
+    opts?: QueueOperationOptions,
+  ): Promise<EnqueueReceipt[]> {
     const model = this.#model();
     if (!model) {
       return [];
@@ -462,7 +563,10 @@ export class MongoTaskQueue extends TaskQueue {
         status: { $in: ['pending', 'processing'] },
       },
       null,
-      { readPreference: 'primary' }, // like the gate read in add()
+      {
+        readPreference: 'primary',
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
     )) as TaskDoc | null;
     return doc
       ? [{ taskId: String(doc._id), previews: doc.previews ?? [] }]
@@ -471,15 +575,58 @@ export class MongoTaskQueue extends TaskQueue {
 
   // The lease token and status are the fence: an expired-but-unclaimed lease may still finish
   // its work, while a re-claim mints a new token, so the old holder 0-matches.
-  async #fenced(task: ClaimedTask, update: object): Promise<boolean> {
+  #claimedDemand(task: ClaimedTask): object {
+    return (task.demandVersion ?? 0) === 0
+      ? { demandVersion: { $in: [0, null] } }
+      : { demandVersion: task.demandVersion };
+  }
+
+  async #continueDemand(
+    task: ClaimedTask,
+    opts?: QueueOperationOptions,
+  ): Promise<boolean> {
+    if (!this.#getModel()) {
+      return false;
+    }
+    return this.#fenced(
+      task,
+      {
+        $set: {
+          status: 'pending',
+          active: true,
+          attempts: 0,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          availableAt: new Date(),
+        },
+      },
+      opts,
+    );
+  }
+
+  async #fenced(
+    task: ClaimedTask,
+    update: object,
+    opts?: QueueOperationOptions,
+    extra: object = {},
+  ): Promise<boolean> {
+    opts?.signal?.throwIfAborted();
     const model = this.#model();
     if (!model) {
       return false;
     }
     const doc = await model.findOneAndUpdate(
-      { _id: task.taskId, leaseToken: task.token, status: 'processing' },
+      {
+        _id: task.taskId,
+        leaseToken: task.token,
+        status: 'processing',
+        ...extra,
+      },
       update,
-      { returnDocument: 'after' },
+      {
+        returnDocument: 'after',
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
     );
     return doc !== null;
   }
@@ -490,6 +637,7 @@ export class MongoTaskQueue extends TaskQueue {
 async function insertActive(
   model: TaskModel,
   task: NewTask,
+  opts?: QueueOperationOptions,
 ): Promise<string | null> {
   try {
     const [doc] = await model.create(
@@ -504,9 +652,13 @@ async function insertActive(
           attempts: 0,
           availableAt: new Date(),
           active: true,
+          demandVersion: 0,
         },
       ],
-      { writeConcern: { w: 'majority' } },
+      {
+        writeConcern: { w: 'majority' },
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
     );
     return String(doc._id);
   } catch (err) {
@@ -549,6 +701,7 @@ function toClaimedTask(doc: TaskDoc): ClaimedTask {
     previews: doc.previews ?? [],
     token: doc.leaseToken as string,
     attempts: doc.attempts,
+    demandVersion: doc.demandVersion ?? 0,
   };
 }
 

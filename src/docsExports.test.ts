@@ -172,6 +172,7 @@ const TASK_PATH = [
   'processor.ts',
   'render.ts',
   'helpers/raster.ts',
+  'helpers/mediaRevision.ts',
   'plan.ts',
   'previewRecorder.ts',
   'cleanup.ts',
@@ -236,7 +237,7 @@ const terminalScan = (
     if (flags.length === 0) {
       continue;
     }
-    // An add result, not an error: prewarm reads its `retryable`, the worker never does.
+    // An add result, not an error: queued ensure reads its `retryable`, the worker never does.
     if (/status:\s*'unconfirmed'/.test(literal[0])) {
       for (const flag of flags) {
         resolved.add(literal.index + flag.index);
@@ -283,7 +284,9 @@ test('the terminal-code scan reads every decoder and driver file, and the consum
 
 test('the README lists exactly the codes a task is dead-lettered with at once', () => {
   const expected = [
+    'RESIZE_MEDIA_COMMIT_RESULT_INVALID',
     'RESIZE_MEDIA_NO_ID',
+    'RESIZE_MEDIA_REVISION_MISSING',
     'RESIZE_MEDIA_ROW_NOT_KEPT',
     'RESIZE_NO_ORIGINAL',
     'RESIZE_SIZE_INVALID',
@@ -638,23 +641,27 @@ const retryableStated = (
   return stated;
 };
 
-test('a code in both the full table and the prewarm() table says the same, or says why not', () => {
+test('a code in both the full table and the dispatch table says the same, or says why not', () => {
   const full = new Map(
     errorTableRows(read('README.md')).map((row) => [row.code, row]),
   );
   const issues = [
-    ...readmeSubsection('### `prewarm()` issues').matchAll(
+    ...readmeSubsection('### Dispatch issues').matchAll(
       /^\| `(RESIZE_[A-Z0-9_]+)` \| .* \| (`(?:true|false)`[^|]*) \|$/gm,
     ),
   ];
-  assert.ok(issues.length >= 13, `only ${issues.length} issues read`);
+  assert.ok(issues.length >= 9, `only ${issues.length} issues read`);
   for (const [, code, cell] of issues) {
     const row = full.get(code);
     assert.ok(row, code);
     if (row.retryable === '—') {
-      // The row points at the prewarm() table, and a value it states is one that table states
+      // The row points at the dispatch table, and a value it states is one that table states
       // under the same causeCode.
-      assert.match(row.text, /`prewarm\(\)`/, `${code} does not point there`);
+      assert.match(
+        row.text,
+        /`ensure\(\)`|Dispatch issues/,
+        `${code} does not point there`,
+      );
       const issue = retryableStated(cell, /`(true|false)`/g);
       for (const [cause, values] of retryableStated(
         row.text,
@@ -663,14 +670,14 @@ test('a code in both the full table and the prewarm() table says the same, or sa
         for (const value of values) {
           assert.ok(
             issue.get(cause)?.has(value),
-            `${code}${cause ? ` with ${cause}` : ''} says \`retryable: ${value}\`, which the prewarm() table does not`,
+            `${code}${cause ? ` with ${cause}` : ''} says \`retryable: ${value}\`, which the dispatch table does not`,
           );
         }
       }
     } else {
       // A row with its own value has the issue's, or a sentence that says the issue's.
       const issue = /^`(true|false)`/.exec(cell)?.[1];
-      const said = /As a `prewarm\(\)` issue it is `(true|false)`/.exec(
+      const said = /As a queued `ensure\(\)` issue it is `(true|false)`/.exec(
         row.text,
       )?.[1];
       assert.equal(said ?? row.retryable.slice(1, -1), issue, code);
@@ -685,7 +692,7 @@ test('every symptom that left AGENTS.md has a row in the README', () => {
     'tasks stay `pending` on one queue',
     'a deleted preview is still served by the CDN',
     'first read of a new size is slow to fill',
-    'the media store did not keep the identity of',
+    'The store dropped or changed a required preview field, including the row identity',
     'Input file is missing',
     'img.composite is not a function',
     'a preview URL fails while a read calls that preview ready',
@@ -724,9 +731,9 @@ test('the README says which text matches the installed version, and what a small
   const readme = read('README.md').replace(/\s+/g, ' ');
   for (const needle of [
     'The guide and GitHub show the newest release; this file matches the version you have installed.',
-    '| `WxH` | Larger than the box on one side only | Exactly `WxH`, cropped, the short side enlarged |',
-    '`80×80` for `80x80`',
-    '`620×372` for `{ width: 620 }`',
+    '`60×60` with `cover`',
+    '`80×48` with `inside`',
+    '`620×372` with enlargement enabled',
   ]) {
     assert.ok(readme.includes(needle), needle);
   }
@@ -746,14 +753,15 @@ test('the not-started row says what a function needs, with an explicit stopBefor
   }
 });
 
-test('a forgotten media schema has a symptom row, since nothing fails at boot', () => {
+test('a missing original has a symptom row and a schema verification diagnostic', () => {
   const row = readmeSubsection('### Symptoms without a code')
     .split('\n')
-    .find((line) => line.includes('reads count `no-original`'));
+    .find((line) => line.includes('reason `no-original`'));
   assert.ok(row, 'no row');
   for (const needle of [
     '`uploadOriginal()` succeeded',
-    '`verify()` passes',
+    '`verify()`',
+    '`RESIZE_MONGO_MEDIA_MODEL_OUTDATED`',
     '`resizeMediaSchemaFragment`',
   ]) {
     assert.ok(row.includes(needle), needle);

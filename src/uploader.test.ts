@@ -2230,14 +2230,22 @@ describe('adoptOriginal', () => {
     ['EXIF-rotated jpeg', orientedJpeg],
     ...Object.entries(animatedOriginals),
   ] as const) {
-    test(`adopting what upload stored returns the same Original: ${name}`, async () => {
+    test(`adopting what upload stored preserves metadata and issues a new source revision: ${name}`, async () => {
       const { uploader, files } = adopting();
       const stored = await uploader.upload({ body, visibility: 'private' });
       const adopted = await uploader.adopt({ storageRef: stored.storageRef });
-      assert.deepEqual(adopted, stored);
+      assert.equal(typeof adopted.sourceRevision, 'string');
+      assert.notEqual(adopted.sourceRevision, stored.sourceRevision);
+      assert.deepEqual(
+        { ...adopted, sourceRevision: stored.sourceRevision },
+        stored,
+      );
       assert.deepEqual(Object.keys(adopted), Object.keys(stored));
       assert.deepEqual(
-        await uploader.adopt({ storageRef: stored.storageRef }),
+        {
+          ...(await uploader.adopt({ storageRef: stored.storageRef })),
+          sourceRevision: stored.sourceRevision,
+        },
         stored,
       ); // a second adoption too
       assert.equal(files.size, 1); // adoption stored nothing
@@ -2270,7 +2278,10 @@ describe('adoptOriginal', () => {
         'avatars',
       );
       assert.deepEqual(
-        await uploader.adopt({ storageRef: stored.storageRef }),
+        {
+          ...(await uploader.adopt({ storageRef: stored.storageRef })),
+          sourceRevision: stored.sourceRevision,
+        },
         stored,
       );
     }
@@ -2292,7 +2303,10 @@ describe('adoptOriginal', () => {
       config: makeImageConfig(),
     });
     const storageRef = { path: 'legacy/a.svg', visibility: 'private' };
-    assert.deepEqual(await uploader.adopt({ storageRef }), {
+    const adopted = await uploader.adopt({ storageRef });
+    assert.equal(typeof adopted.sourceRevision, 'string');
+    assert.deepEqual(adopted, {
+      sourceRevision: adopted.sourceRevision,
       storageRef,
       format: 'svg',
       contentType: 'image/svg+xml',
@@ -2611,6 +2625,7 @@ describe('adoptOriginal', () => {
       storageRef: { key: 'a.svg', private: true },
     });
     assert.deepEqual(original, {
+      sourceRevision: original.sourceRevision,
       storageRef: { key: 'a.svg', private: true },
       format: 'svg',
       contentType: 'image/svg+xml',

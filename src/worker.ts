@@ -351,7 +351,9 @@ export async function prepareServing(
   const logger = opts.logger ?? console;
   // The served Resizers, taken once now, so one constructed later is not served (and neither is
   // it compared below); a Resizer listed twice is served once.
-  const registered = listResizers();
+  const registered = opts.resizers?.every((r) => r.registered === false)
+    ? []
+    : listResizers();
   const resizers = [...new Set(opts.resizers ?? registered)];
   if (resizers.length === 0) {
     throw new ResizeSetupError(

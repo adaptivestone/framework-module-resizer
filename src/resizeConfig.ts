@@ -36,6 +36,7 @@ const FAIL_ON_LEVELS: ReadonlySet<unknown> = new Set([
 // host would otherwise lose these settings silently (e.g. webpAvifOnly: jpeg output returns).
 const REMOVED_KEYS: Record<string, string> = {
   webpAvifOnly: 'formats',
+  maxSize: 'profiles.<name>.geometry',
   'encode.quality': 'encode.formats.<format>.quality',
   'encode.effort': 'encode.formats.<format>.effort',
   'encode.mozjpeg': 'encode.formats.jpeg.mozjpeg',
@@ -122,17 +123,8 @@ function validateRequiredResizeConfigFields(
     );
   }
 
-  const maxSize = root.maxSize;
-  if (
-    !isRecord(maxSize) ||
-    !isPositiveSafeInteger(maxSize.width) ||
-    !isPositiveSafeInteger(maxSize.height) ||
-    typeof root.animated !== 'boolean'
-  ) {
-    invalid(
-      'resize config: maxSize dimensions must be positive integers and animated must be boolean',
-      'RESIZE_CONFIG_INVALID',
-    );
+  if (typeof root.animated !== 'boolean') {
+    invalid('resize config: animated must be boolean', 'RESIZE_CONFIG_INVALID');
   }
 
   const encode = root.encode;
@@ -220,6 +212,18 @@ function validateRequiredResizeConfigFields(
       'RESIZE_CONFIG_INVALID',
     );
   }
+  if (
+    root.cleanupRetentionMs !== undefined &&
+    (typeof root.cleanupRetentionMs !== 'number' ||
+      !Number.isSafeInteger(root.cleanupRetentionMs) ||
+      root.cleanupRetentionMs < 0 ||
+      root.cleanupRetentionMs > 8.64e15 - Date.now())
+  ) {
+    invalid(
+      'resize config: cleanupRetentionMs must be a non-negative integer within the Date range',
+      'RESIZE_CONFIG_INVALID',
+    );
+  }
   if (root.cleanup !== undefined && typeof root.cleanup !== 'boolean') {
     invalid(
       'resize config: `cleanup` must be true or false',
@@ -273,6 +277,18 @@ export function validateQueueTiming(
     if (overTimerLimit(queue[key])) {
       invalid(
         `resize queue options: ${key} must be at most ${MAX_TIMER_MS}, the longest a timer can wait`,
+        'RESIZE_CONFIG_QUEUE_INVALID',
+      );
+    }
+  }
+  for (const key of ['operationTimeoutMs', 'enqueueTimeoutMs'] as const) {
+    const value = queue[key];
+    if (
+      value !== undefined &&
+      (!isPositiveSafeInteger(value) || overTimerLimit(value))
+    ) {
+      invalid(
+        `resize queue options: ${key} must be a positive integer at most ${MAX_TIMER_MS}`,
         'RESIZE_CONFIG_QUEUE_INVALID',
       );
     }

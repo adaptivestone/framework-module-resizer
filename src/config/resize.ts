@@ -15,7 +15,6 @@ const defaultResizeConfig: ResizeConfig = {
     formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'],
     verify: 'none',
   },
-  maxSize: { width: 2000, height: 1200 },
   animated: false,
   encode: {
     formats: {
@@ -45,6 +44,8 @@ export const defaultQueueOptions = {
   maxAttempts: 5,
   idlePollMs: 1_000,
   taskTimeoutMs: 600_000,
+  operationTimeoutMs: 30_000,
+  enqueueTimeoutMs: 250,
 } satisfies QueueTimingOptions;
 
 /** Coordination defaults (a Resizer's missing coordination values). */

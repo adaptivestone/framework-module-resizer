@@ -10,7 +10,9 @@ import {
   ImageEngine,
   type ResizeRequest,
 } from '../contracts/engine.ts';
+import { ResizeConfigError } from '../errors.ts';
 import { isAvifBuffer } from '../helpers/imageFormat.ts';
+import type { ResizeConfig } from '../types.d.ts';
 import { rasterInput, readRaster } from './sharpRaster.ts';
 
 // Every id Sharp's toFormat() accepts, under the `sharp.format` entry that says whether this build
@@ -58,6 +60,39 @@ export class SharpEngine extends ImageEngine {
   // Measured with Sharp 0.35: webp and gif keep every frame; avif, jpeg and png stack the frames
   // into one tall image, and tiff writes them as pages, which no browser plays.
   readonly animatedFormats: readonly string[] = Object.freeze(['gif', 'webp']);
+
+  async verify(
+    config: Pick<ResizeConfig, 'formats' | 'encode' | 'limits'>,
+  ): Promise<void> {
+    const raster: Raster = {
+      data: Buffer.alloc(4 * 4 * 4, 255),
+      info: { width: 4, height: 4, channels: 4 },
+    };
+    for (const format of config.formats) {
+      // The core reports unsupported IDs together after this hook.
+      if (!this.formats.includes(format)) {
+        continue;
+      }
+      try {
+        await this.encode(
+          raster,
+          {
+            format,
+            options: config.encode.formats[format] ?? {},
+            ...(config.encode.flatten.formats.includes(format)
+              ? { background: config.encode.flatten.background }
+              : {}),
+          },
+          { limits: config.limits },
+        );
+      } catch (cause) {
+        throw new ResizeConfigError(
+          `resize config: encode.formats.${format} cannot encode: ${cause instanceof Error ? cause.message : String(cause)}`,
+          { code: 'RESIZE_CONFIG_INVALID', cause },
+        );
+      }
+    }
+  }
 
   resize(
     frame: Raster,

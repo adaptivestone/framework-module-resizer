@@ -8,16 +8,12 @@
 // `prototype instanceof BaseModel`, and `npm run gen` parses the superclass's defining file.
 // The scaffold's direct model import lets codegen find that BaseModel ancestor and type the shim.
 
-import type {
-  GetModelTypeFromClass,
-  TsTypeOverride,
-} from '@adaptivestone/framework/modules/BaseModel.js';
+import type { GetModelTypeFromClass } from '@adaptivestone/framework/modules/BaseModel.js';
 import { BaseModel } from '@adaptivestone/framework/modules/BaseModel.js';
 import {
   resizeTaskFields,
   resizeTaskIndexes,
 } from '../drivers/mongo/schemas.ts';
-import type { Filters } from '../types.d.ts';
 
 export default class ResizeTaskModel extends BaseModel {
   // Populate ref of `fileId`. A host shim re-points it: `static fileRef = 'Media'`.
@@ -25,20 +21,7 @@ export default class ResizeTaskModel extends BaseModel {
 
   static get modelSchema() {
     // biome-ignore lint/complexity/noThisInStatic: a host shim's `static fileRef` override must apply
-    const fields = resizeTaskFields(this.fileRef);
-    const [variant] = fields.previews;
-    return {
-      ...fields,
-      // Same runtime field; TsTypeOverride only tightens the inferred type of 'Mixed' to Filters.
-      previews: [
-        {
-          ...variant,
-          filters: variant.filters as {
-            type: 'Mixed';
-          } & TsTypeOverride<Filters>,
-        },
-      ],
-    } as const;
+    return resizeTaskFields(this.fileRef);
   }
 
   static initHooks(schema: Parameters<typeof BaseModel.initHooks>[0]) {
@@ -48,6 +31,4 @@ export default class ResizeTaskModel extends BaseModel {
   }
 }
 
-// = GetModelTypeFromClass<typeof ResizeTaskModel>: the fully-typed model
-// (inherited modelSchema statics included; `filters` typed as Filters via TsTypeOverride).
 export type TResizeTask = GetModelTypeFromClass<typeof ResizeTaskModel>;

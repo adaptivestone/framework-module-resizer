@@ -1,8 +1,59 @@
 # Upgrading `@adaptivestone/framework-module-resize`
 
-Read the section for the version you are on, and every section above it, in order from the bottom up:
-a host on 0.2.x reads all three. This file says what a host may have to do. Every change is in the
-[changelog](./CHANGELOG.md).
+Read the sections from your current version upwards, starting with the oldest applicable change.
+See the [changelog](./CHANGELOG.md) for the release summary.
+
+## From 0.5.x to 0.6.0
+
+1. Stop old producers and drain pending tasks before switching workers. Update API and worker
+   together. The recipe and broker gate formats changed. The stock task model picks up new
+   fields automatically. Regenerate an ejected model or copy the new `demandVersion` and
+   preview fields into it. Keep the active-task unique index. See [queue changes](./docs/0.6-queue.md).
+2. Spread the current `resizeMediaSchemaFragment`. Include `resizeMediaPaths` in projections.
+   For existing originals persist a unique opaque `sourceRevision` once per record. Keep the
+   storage ref and measured dimensions. For every future replacement save the new
+   `uploadOriginal` or `adoptOriginal` result in full. Give new uploads distinct keys.
+   Invalidate old raw-size rows when retiring that catalog. A profile uses separate identities.
+3. Implement the [revisioned store contract](./docs/0.6-storage.md) in custom drivers. Schedule
+   `drainCleanup` for due entries. The default delay is 24 hours. Remove eager deletion of
+   replaced files from observers. For immediate removal use `revoke` and purge cached copies.
+4. Await `createResizer`. Connect first and create indexes in a migration before calling it.
+   Pass factory instances explicitly to `runWorker({ signal, resizers: [images] })`.
+   Direct `new Resizer` instances need `register: true` for discovery via `getResizer`.
+   Framework applications keep their registered adapter and await `verify()` at boot.
+5. Move the size allowlist to `profiles` as in [the example](./README.md#profiles-in-06).
+   Use `read(file, names)` for DTOs, `ensure(String(file.id), names, { mode: 'inline' })` at
+   upload, `mode: 'queue'` for background work or `readAndQueue` for lazy generation.
+   Inspect each result and reload the document after a write. Apply request-specific selection
+   to the names and use `formatPictureUrls(view)`. Version any pixel changes to pipeline steps.
+6. Check [geometry and animation](./docs/0.6-render.md). Profiles default to no enlargement
+   and hide stale rows. Set `upscale: true` for an exact crop larger than the original.
+   Old recipes regenerate on demand. Configure `operationTimeoutMs` above the broker long poll
+   and tune `enqueueTimeoutMs` to your read budget.
+
+### Removed API
+
+| 0.5 call or field | 0.6 replacement |
+|---|---|
+| `resolve({ media, sizes, enqueueMissing: false })` | `resizer.read(media, names)` after initialization |
+| `resolve({ media, sizes })` | `await resizer.readAndQueue(media, names)` returns `view` and `demand` |
+| `prewarm({ media, sizes, queue })` | `await resizer.ensure(mediaId, names, { mode: 'queue', queue })` |
+| `generate({ media, sizes })` | `await resizer.ensure(mediaId, names, { mode: 'inline' })` after persisting the original |
+| `invalidate({ media, pipeline })` | `await resizer.invalidate({ mediaId, pipeline })` |
+| Pipeline `variantSteps` | Rename to `steps`. Keep `beforeSteps` for processing the full image before resize. |
+| Request filters or individual dimensions in a task | Define distinct profiles and use `variant.profile` and `variant.geometry` inside a step. Workers use the local catalog. |
+| `SizeInput`, `getSizeKey`, `parseSizeKey`, `isCatalogCovered` | Declare `ProfileCatalog` in code. Check each `read` entry for `ready`. |
+| `maxSize` and `{ fit: true }` | An `inside` profile with explicit bounds |
+| `resolveSizes`, `beforeEnqueue`, `formatPublicUrls` | Select names in the host, dispatch explicitly and map the view or use `formatPictureUrls(view)` |
+| `appendPreviews` and `replacePreviews` | `commit` and `invalidatePreviews` with the full write expectations |
+
+There is no non-persisting generation mode. An upload handler must save the original before
+requesting previews. Inspect individual outcomes even when the promise fulfilled. In a public
+DTO, translate profile names to the external keys your clients already use. For existing cards
+that have baked-in borders, regenerate from the original with `cover` and remove any pipeline
+step that pads the frame. Keep a separate `inside` profile for the full photo.
+
+The sections below document historical migrations. Their sample calls target those releases.
 
 ## From 0.4.x to 0.5.0
 

@@ -1,20 +1,6 @@
-// The enqueue half of the read path, and prewarm's strict counterpart. One dispatch turns the
-// missing variants of one media and pipeline into ONE task on one queue, behind one gate per
-// Resizer, media, pipeline and queue: while a task of theirs is queued, running, waiting for a
-// retry or cooling down after a dead-letter, no other task is queued for them. A request on
-// another queue is a separate task. A task queue with gatesByTask (the database queue) keeps the
-// gate itself, so one `add` is the whole dispatch, and it reports `in-flight` while the gate is
-// held. Beside a queue without it (SQS), the Dispatcher takes the gate lock with a fresh owner for
-// coordination.gateTtlMs and hands the owner to the task as `gateOwner`; the worker then holds
-// that lock until the task ends. When the queue does not say it stored the task, the lock is
-// shortened to one lease of the call's queue, or gateTtlMs when that is shorter (see #dispatch).
-// Each call asks these questions of the backend that carries its queue (carrierOf): on a router,
-// one name may be on a queue that gates by task and another on one that needs the gate lock. A
-// call on a queue name nothing carries, whose backend cannot be built, whose timing is invalid, or
-// whose backend needs a gate lock with no lock store, queues nothing. The read path never throws
-// and counts only an added task; prewarm accepts only what the new task, or the active one, holds.
-// A Dispatcher needs only the task queue, the lock store (beside a backend without gatesByTask),
-// the coordination, the timing of each queue name, its Resizer's name and a logger.
+// Bounded enqueue for read and ensure. Mongo retains a durable union in its active task;
+// broker queues deduplicate identical canonical payloads with a payload gate, while distinct
+// demand is always sent. Concurrent identical requests share one in-flight dispatch only.
 import type { LockStore } from './contracts/locks.ts';
 import type {
   NewTask,
@@ -23,10 +9,11 @@ import type {
 } from './contracts/taskQueue.ts';
 import type { Coordination } from './coordination.ts';
 import { ResizeError } from './errors.ts';
-import { codeText, firstTime, logNeverThrow } from './helpers/log.ts';
+import { logNeverThrow } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
 import { canonicalizeVariants, getPreviewIdentity } from './images.ts';
-import { gateKey } from './lockKeys.ts';
+import { payloadGateKey } from './lockKeys.ts';
+import { queueIo } from './queueIo.ts';
 import {
   carrierOf,
   type UnavailableReason,
@@ -35,7 +22,6 @@ import {
 } from './routing.ts';
 import type { QueueTiming } from './timing.ts';
 import type {
-  EnqueueIssue,
   EnqueueReceipt,
   MissingPreview,
   PreviewScope,
@@ -62,17 +48,36 @@ export interface DispatchRequest {
   queue: string;
 }
 
+interface EnqueueIssue {
+  code:
+    | 'RESIZE_ENQUEUE_NO_QUEUE'
+    | 'RESIZE_ENQUEUE_LOCK_CONTENDED'
+    | 'RESIZE_ENQUEUE_LOCK_FAILED'
+    | 'RESIZE_ENQUEUE_QUEUE_FAILED'
+    | 'RESIZE_ENQUEUE_UNCONFIRMED'
+    | 'RESIZE_ENQUEUE_CONFIRM_FAILED'
+    | 'RESIZE_ENQUEUE_VARIANT_CONFLICT'
+    | 'RESIZE_TASK_IN_FLIGHT' // a task of this media, pipeline and queue is active or cooling down
+    | 'RESIZE_PIPELINE_UNKNOWN' // the pipeline is not registered on this Resizer
+    | 'RESIZE_QUEUE_NOT_SERVED';
+  // The code of the error behind the issue when that code is not one of the above, e.g.
+  // RESIZE_PEER_MISSING or a custom driver's code behind RESIZE_ENQUEUE_QUEUE_FAILED,
+  // RESIZE_LOCKS_REQUIRED behind RESIZE_ENQUEUE_LOCK_FAILED, or what a task queue names behind
+  // RESIZE_ENQUEUE_UNCONFIRMED (RESIZE_MONGO_MODEL_OUTDATED).
+  causeCode?: string;
+  message: string;
+  retryable: boolean;
+  previews: MissingPreview[];
+}
+
 export interface ConfirmedEnqueueResult {
   accepted: MissingPreview[];
   unconfirmed: MissingPreview[];
   tasks: EnqueueReceipt[];
   issues: EnqueueIssue[];
-  // Set only when the timing of the request's queue is invalid: nothing was queued, and the caller
-  // reports this error as it reports a task queue that cannot be used.
-  timingError?: unknown;
 }
 
-/** Prewarm without a task queue (an eager-only Resizer): nothing is queued, and no retry helps. */
+/** Ensure without a task queue (an eager-only Resizer): nothing is queued, and no retry helps. */
 export function noQueueResult(
   previews: MissingPreview[],
 ): ConfirmedEnqueueResult {
@@ -124,11 +129,10 @@ const notServed = (
 const locksMissing = (queue: string, name: string): string =>
   `cannot queue to '${queue}': its backend has no gatesByTask, so the gate needs a lock store, and Resizer '${name}' has no \`locks\``;
 
-// The issue codes prewarm reports: a backend's build error with one of them keeps it; any other
+// The issue codes ensure reports: a backend's build error with one of them keeps it; any other
 // code travels in `causeCode`.
 const ISSUE_CODES: ReadonlySet<string> = new Set(
   Object.keys({
-    RESIZE_ENQUEUE_NO_ORIGINAL: true,
     RESIZE_ENQUEUE_NO_QUEUE: true,
     RESIZE_ENQUEUE_LOCK_CONTENDED: true,
     RESIZE_ENQUEUE_LOCK_FAILED: true,
@@ -138,9 +142,7 @@ const ISSUE_CODES: ReadonlySet<string> = new Set(
     RESIZE_ENQUEUE_VARIANT_CONFLICT: true,
     RESIZE_TASK_IN_FLIGHT: true,
     RESIZE_PIPELINE_UNKNOWN: true,
-    RESIZE_FORMAT_NOT_CONFIGURED: true,
     RESIZE_QUEUE_NOT_SERVED: true,
-    RESIZE_ENQUEUE_INTERNAL_ERROR: true,
   } satisfies Record<EnqueueIssue['code'], true>),
 );
 
@@ -194,141 +196,16 @@ function isTaskAddResult(result: unknown): result is TaskAddResult {
 /** Queues missing variants for one Resizer. */
 export class Dispatcher {
   readonly #deps: DispatcherDeps;
+  readonly #dispatches = new Map<string, Promise<DispatchOutcome>>();
   // An add result in none of the TaskAddResult shapes is logged once, not on every read.
   #warnedInvalidAdd = false;
   // So is an `in-flight` without a task id from a queue that gates by task.
   #warnedIdlessInFlight = false;
-  // An `unconfirmed` add on the read path is logged once, then again only after an add was
-  // confirmed: a queue that cannot store tasks (e.g. an outdated model) would log every read.
-  #loggedUnconfirmed = false;
-  // The queue names a read found not served, with invalid timing, or on a backend that needs a
-  // lock store there is not: each is logged once, since every later read on that name meets the
-  // same answer. A backend that failed to build is logged once per name and message, so a
-  // different failure is logged too. A message can differ every time, so firstTime caps each set.
-  readonly #loggedNotServed = new Set<string>();
-  readonly #loggedTimingInvalid = new Set<string>();
-  readonly #loggedLocksMissing = new Set<string>();
-  readonly #loggedRouteFailed = new Set<string>();
-
   constructor(deps: DispatcherDeps) {
     this.#deps = deps;
   }
 
-  /**
-   * The read path's best-effort enqueue (prewarm uses enqueueConfirmed instead): queue the missing
-   * variants, one per identity, as one task. Returns the number of variants in the task it added;
-   * 0 when nothing was added: a task of this media, pipeline and queue is in flight, its gate lock
-   * is held, the add or the lock failed (logged), or nothing carries the queue, its backend failed
-   * to build, its timing is invalid or its backend needs a lock store there is not (each logged
-   * once per queue name). Never throws.
-   */
-  async enqueue(req: DispatchRequest): Promise<number> {
-    return (await this.enqueueWithOutcome(req)).added;
-  }
-
-  /**
-   * enqueue(), also saying what became of the request, as a read counts it: `enqueued` (a task
-   * was added), `in-flight` (a task of this media, pipeline and queue is active, or another
-   * request holds its gate lock), `suppressed` (no variant to queue) or `failed` (nothing was
-   * added for any other reason, logged as enqueue() logs it). Never throws.
-   */
-  async enqueueWithOutcome(req: DispatchRequest): Promise<{
-    added: number;
-    outcome: 'enqueued' | 'in-flight' | 'suppressed' | 'failed';
-  }> {
-    const { logger, name } = this.#deps;
-    const { mediaId } = req;
-    const failed = { added: 0, outcome: 'failed' } as const;
-    // Canonical first, so equivalent nested filter objects and list permutations reach the task
-    // queue in one stable form; then one variant per identity.
-    const variants = [...firstPerIdentity(req.previews, this.#scope(req))];
-    if (variants.length === 0) {
-      return { added: 0, outcome: 'suppressed' };
-    }
-    const outcome = await this.#dispatch(req, variants);
-    switch (outcome.status) {
-      case 'added':
-        return { added: variants.length, outcome: 'enqueued' };
-      case 'in-flight':
-      case 'gate-held':
-        // Normal: the active task, or the request that holds the gate lock, covers the media.
-        return { added: 0, outcome: 'in-flight' };
-      case 'not-served':
-        if (firstTime(this.#loggedNotServed, req.queue)) {
-          logNeverThrow(
-            logger,
-            `resize enqueue: Resizer '${name}' ${notServed(req.queue, outcome.reason)} — nothing is queued (logged once per queue name)`,
-            undefined,
-            'warn',
-          );
-        }
-        return failed;
-      case 'route-failed': {
-        const { message } = routeFailureIssue(outcome.error);
-        const key = `${req.queue}\u0000${message}`;
-        if (firstTime(this.#loggedRouteFailed, key)) {
-          logNeverThrow(
-            logger,
-            `resize enqueue: Resizer '${name}' cannot queue to '${req.queue}': its backend could not be built — nothing is queued (logged once per queue name and error)`,
-            outcome.error,
-          );
-        }
-        return failed;
-      }
-      case 'locks-missing':
-        if (firstTime(this.#loggedLocksMissing, req.queue)) {
-          logNeverThrow(
-            logger,
-            `resize enqueue: ${locksMissing(req.queue, name)} — nothing is queued (logged once per queue name)`,
-          );
-        }
-        return failed;
-      case 'timing-invalid':
-        if (firstTime(this.#loggedTimingInvalid, req.queue)) {
-          logNeverThrow(
-            logger,
-            `resize enqueue: Resizer '${this.#deps.name}' cannot queue to '${req.queue}': its timing is invalid — nothing is queued (logged once per queue name)`,
-            outcome.error,
-          );
-        }
-        return failed;
-      case 'unconfirmed':
-        if (!this.#loggedUnconfirmed) {
-          this.#loggedUnconfirmed = true;
-          // A queue's cause code can hold a line break: codeText keeps this one line.
-          logger.error(
-            outcome.retryable === false
-              ? `resize enqueue: the task queue did not confirm the task for media ${mediaId} and says no call can queue it until its cause is fixed (cause code ${codeText({ code: outcome.causeCode })}; further unconfirmed adds are not logged until one is confirmed)`
-              : `resize enqueue: the task queue did not confirm the task for media ${mediaId} — a later read queues it (further unconfirmed adds are not logged until one is confirmed)`,
-          );
-        }
-        return failed;
-      case 'add-failed':
-        logNeverThrow(
-          logger,
-          `resize enqueue: adding the task threw for media ${mediaId} — a later read queues it`,
-          outcome.error,
-        );
-        return failed;
-      case 'gate-failed':
-        logNeverThrow(
-          logger,
-          `resize enqueue: the gate lock of media ${mediaId} could not be acquired — nothing queued`,
-          outcome.error,
-        );
-        return failed;
-      default:
-        // An add result in none of the TaskAddResult shapes, logged once.
-        return failed;
-    }
-  }
-
-  /**
-   * Strict counterpart to enqueue(), for prewarm: the same dispatch, reported per variant. A
-   * variant is accepted only when the task added now holds it, or, after an `in-flight` add, when
-   * the active task that findActive() reports holds it with the same canonical payload. Every
-   * other variant is unconfirmed, with an issue that says why and whether a retry can help.
-   */
+  /** Retain every requested canonical variant, with receipts for confirmed demand. */
   async enqueueConfirmed(
     req: DispatchRequest,
   ): Promise<ConfirmedEnqueueResult> {
@@ -384,7 +261,7 @@ export class Dispatcher {
           false,
         );
       case 'route-failed':
-        // No prewarm advice here: the error says itself whether a retry can help.
+        // No ensure advice here: the error says itself whether a retry can help.
         return failed(routeFailureIssue(outcome.error));
       case 'locks-missing':
         return failed({
@@ -394,14 +271,7 @@ export class Dispatcher {
           retryable: false,
         });
       case 'timing-invalid':
-        // No issue here: the caller reports the error as for a task queue that cannot be used.
-        return {
-          accepted: [],
-          unconfirmed: [...requested, ...conflicts],
-          tasks: [],
-          issues: [],
-          timingError: outcome.error,
-        };
+        throw outcome.error;
       case 'in-flight':
         return this.#confirmActive(
           outcome.carrier,
@@ -422,13 +292,17 @@ export class Dispatcher {
       case 'add-failed':
         logNeverThrow(
           logger,
-          `resize prewarm: adding the task threw for media ${mediaId}`,
+          `resize ensure: adding the task threw for media ${mediaId}`,
           outcome.error,
         );
-        return none(
-          'RESIZE_ENQUEUE_QUEUE_FAILED',
-          'adding the task failed; outcome is unconfirmed',
-        );
+        return failed({
+          code: 'RESIZE_ENQUEUE_QUEUE_FAILED',
+          ...(ResizeError.isResizeError(outcome.error)
+            ? { causeCode: outcome.error.code }
+            : {}),
+          message: 'adding the task failed; outcome is unconfirmed',
+          retryable: true,
+        });
       case 'gate-held':
         return none(
           'RESIZE_ENQUEUE_LOCK_CONTENDED',
@@ -437,7 +311,7 @@ export class Dispatcher {
       case 'gate-failed':
         logNeverThrow(
           logger,
-          `resize prewarm: the gate lock of media ${mediaId} could not be acquired`,
+          `resize ensure: the gate lock of media ${mediaId} could not be acquired`,
           outcome.error,
         );
         return none(
@@ -477,17 +351,69 @@ export class Dispatcher {
    *   that time; otherwise the lock lapses and a later read queues the task, unless the add was
    *   `unconfirmed` with `retryable: false`: calling again cannot help until someone fixes what
    *   `causeCode` names.
-   * An `in-flight` outcome carries the carrier, which prewarm asks for the active task. Never
+   * An `in-flight` outcome carries the carrier, which ensure asks for the active task. Never
    * rejects.
    */
   async #dispatch(
     req: DispatchRequest,
     variants: MissingPreview[],
   ): Promise<DispatchOutcome> {
+    const key = JSON.stringify([
+      req.mediaId,
+      req.pipeline,
+      req.queue,
+      canonicalizeVariants(variants),
+    ]);
+    const pending = this.#dispatches.get(key);
+    if (pending) {
+      return pending;
+    }
+    const dispatch = this.#dispatchBounded(req, variants);
+    this.#dispatches.set(key, dispatch);
+    try {
+      return await dispatch;
+    } finally {
+      if (this.#dispatches.get(key) === dispatch) {
+        this.#dispatches.delete(key);
+      }
+    }
+  }
+
+  async #dispatchBounded(
+    req: DispatchRequest,
+    variants: MissingPreview[],
+  ): Promise<DispatchOutcome> {
+    if (this.#deps.tasks.servesQueue?.(req.queue) === false) {
+      return {
+        status: 'not-served',
+        reason: unavailableReason(this.#deps.tasks, req.queue),
+      };
+    }
+    let budget: number;
+    try {
+      budget = this.#deps.timingOf(req.queue).enqueueTimeoutMs ?? 250;
+    } catch (error) {
+      return { status: 'timing-invalid', error };
+    }
+    try {
+      return await queueIo(budget, (signal) =>
+        this.#dispatchWithin(req, variants, signal),
+      );
+    } catch (error) {
+      return { status: 'add-failed', error };
+    }
+  }
+
+  async #dispatchWithin(
+    req: DispatchRequest,
+    variants: MissingPreview[],
+    signal: AbortSignal,
+  ): Promise<DispatchOutcome> {
     const { tasks, locks, coordination, name } = this.#deps;
     let carrier: TaskQueue | undefined;
     try {
       carrier = await carrierOf(tasks, req.queue);
+      signal.throwIfAborted();
     } catch (error) {
       return { status: 'route-failed', error };
     }
@@ -510,11 +436,11 @@ export class Dispatcher {
       pipeline: req.pipeline,
       previews: canonicalizeVariants(variants),
     };
-    // An in-flight add names the carrier, so prewarm asks it which variants the active task holds.
+    // An in-flight add names the carrier, so ensure asks it which variants the active task holds.
     const routed = (outcome: AddOutcome): DispatchOutcome =>
       outcome.status === 'in-flight' ? { ...outcome, carrier } : outcome;
     if (carrier.gatesByTask) {
-      const outcome = await this.#add(carrier, task);
+      const outcome = await this.#add(carrier, task, signal);
       // Rare by design (the gate changed hands while add ran), constant when a unique index on the
       // gate keys lacks its partial filter: every add after a completed task then meets that row.
       if (
@@ -535,16 +461,30 @@ export class Dispatcher {
     if (!locks) {
       return { status: 'locks-missing' };
     }
-    const key = gateKey(name, req.queue, req.mediaId, req.pipeline);
+    // A distinct durable payload must never be suppressed by an unrelated active task.
+    const key = payloadGateKey(
+      name,
+      req.queue,
+      req.mediaId,
+      req.pipeline,
+      task.previews,
+    );
     const owner = randomHex();
     try {
-      if (!(await locks.acquire(key, owner, coordination.gateTtlMs))) {
+      if (
+        !(await locks.acquire(key, owner, coordination.gateTtlMs, { signal }))
+      ) {
         return { status: 'gate-held' };
       }
+      signal.throwIfAborted();
     } catch (error) {
       return { status: 'gate-failed', error };
     }
-    const outcome = await this.#add(carrier, { ...task, gateOwner: owner });
+    const outcome = await this.#add(
+      carrier,
+      { ...task, gateOwner: owner, gateKey: key },
+      signal,
+    );
     const stored =
       outcome.status === 'added' ||
       (outcome.status === 'invalid' && outcome.stored);
@@ -556,6 +496,7 @@ export class Dispatcher {
           key,
           owner,
           Math.min(timing.leaseMs, coordination.gateTtlMs),
+          { signal },
         );
       } catch (err) {
         logNeverThrow(
@@ -569,17 +510,19 @@ export class Dispatcher {
   }
 
   /** `carrier.add(task)`: its result, a throw, or a result in none of the TaskAddResult shapes. */
-  async #add(carrier: TaskQueue, task: NewTask): Promise<AddOutcome> {
+  async #add(
+    carrier: TaskQueue,
+    task: NewTask,
+    signal: AbortSignal,
+  ): Promise<AddOutcome> {
     let result: unknown;
     try {
-      result = await carrier.add(task);
+      signal.throwIfAborted();
+      result = await carrier.add(task, { signal });
     } catch (error) {
       return { status: 'add-failed', error };
     }
     if (isTaskAddResult(result)) {
-      if (result.status !== 'unconfirmed') {
-        this.#loggedUnconfirmed = false; // the queue confirms again: log the next one
-      }
       return result;
     }
     if (!this.#warnedInvalidAdd) {
@@ -621,18 +564,25 @@ export class Dispatcher {
     const receipts: EnqueueReceipt[] = [];
     const receiptConflicts = new Map<string, MissingPreview>();
     if (carrier.findActive) {
+      const findActive = carrier.findActive.bind(carrier);
       let active: EnqueueReceipt[];
       try {
-        active = await carrier.findActive({
-          resizer: name,
-          mediaId,
-          pipeline,
-          queue,
-        });
+        const budget = this.#deps.timingOf(req.queue).enqueueTimeoutMs ?? 250;
+        active = await queueIo(budget, (signal) =>
+          findActive(
+            {
+              resizer: name,
+              mediaId,
+              pipeline,
+              queue,
+            },
+            { signal },
+          ),
+        );
       } catch (error) {
         logNeverThrow(
           logger,
-          `resize prewarm: active-task confirmation failed for media ${mediaId}`,
+          `resize ensure: active-task confirmation failed for media ${mediaId}`,
           error,
         );
         return {
@@ -666,7 +616,13 @@ export class Dispatcher {
         // Inspect the complete receipt before matching any requested payload. Filtering to the
         // requested payload first would hide a second payload that makes the identity ambiguous
         // in the active task.
-        const receiptGroups = groupVariants(receipt.previews ?? [], scope);
+        // A durable union can contain the same logical identity for multiple source/recipe
+        // generations. Only payloads for the requested generation can conflict with each other.
+        const relevant = (receipt.previews ?? []).filter((preview) => {
+          const requested = unresolved.get(identityOf(scope, preview));
+          return requested && epochKey(preview) === epochKey(requested);
+        });
+        const receiptGroups = groupVariants(relevant, scope);
         for (const identity of receiptGroups.conflicts.keys()) {
           const preview = unresolved.get(identity);
           if (preview && !receiptConflicts.has(identity)) {
@@ -726,31 +682,19 @@ export class Dispatcher {
 }
 
 function identityOf(scope: PreviewScope, preview: MissingPreview): string {
-  return getPreviewIdentity(
-    scope,
-    preview.sizeKey,
-    preview.format,
-    preview.filters,
-  );
+  return getPreviewIdentity(scope, preview.sizeKey, preview.format);
 }
 
 function variantPayloadKey(variant: MissingPreview): string {
   return JSON.stringify(canonicalizeVariants([variant])[0]);
 }
 
-/** The canonical variants, the first of each identity (the read path's dedup). */
-function firstPerIdentity(
-  variants: readonly MissingPreview[],
-  scope: PreviewScope,
-): Iterable<MissingPreview> {
-  const byIdentity = new Map<string, MissingPreview>();
-  for (const variant of canonicalizeVariants(variants)) {
-    const identity = identityOf(scope, variant);
-    if (!byIdentity.has(identity)) {
-      byIdentity.set(identity, variant);
-    }
-  }
-  return byIdentity.values();
+function epochKey(variant: MissingPreview): string {
+  return JSON.stringify([
+    variant.recipe,
+    variant.sourceRevision,
+    variant.generation,
+  ]);
 }
 
 interface VariantGroups {

@@ -43,9 +43,11 @@ describe('timingOf', () => {
     assert.deepEqual(
       Object.keys(timingOf(new MemoryTaskQueue(), 'default')).sort(),
       [
+        'enqueueTimeoutMs',
         'idlePollMs',
         'leaseMs',
         'maxAttempts',
+        'operationTimeoutMs',
         'retryBackoffMs',
         'taskTimeoutMs',
       ],

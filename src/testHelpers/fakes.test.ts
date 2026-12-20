@@ -6,7 +6,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { NewTask } from '../contracts/taskQueue.ts';
-import type { Preview } from '../types.d.ts';
+import { writeExpectation } from '../helpers/mediaRevision.ts';
+import type { MediaLike, Preview } from '../types.d.ts';
 import {
   clockLocks,
   fakeMedia,
@@ -28,7 +29,16 @@ const newTask = (over: Partial<NewTask> = {}): NewTask => ({
   queue: 'default',
   mediaId: 'm1',
   pipeline: 'default',
-  previews: [{ sizeKey: '10x10', format: 'webp' }],
+  previews: [
+    {
+      profile: 'thumb',
+      sizeKey: '@thumb',
+      format: 'webp',
+      recipe: 'thumb-v1',
+      sourceRevision: 'source-1',
+      generation: '0:0',
+    },
+  ],
   ...over,
 });
 
@@ -50,72 +60,110 @@ test('memoryLocks honours owners', async () => {
   assert.equal(await locks.acquire('k', 'B', 1), true);
 });
 
-test('fakeMedia keeps one row per identity and resolves with the stored rows', async () => {
-  const previews = new Map<string, Preview[]>();
-  const media = fakeMedia({ previews });
+test('fakeMedia commits one row per identity atomically and replaces observed rows', async () => {
+  const doc: MediaLike = {
+    id: 'm1',
+    original: { sourceRevision: 'v1', storageRef: { key: 'o' } },
+    previews: [],
+  };
+  const media = fakeMedia({ docs: new Map([['m1', doc]]) });
   const a = preview('a', 'a1');
   const b = preview('b', 'b1');
-
   assert.deepEqual(
-    await media.appendPreviews('m1', [a, b, preview('a', 'a2')]),
-    [a, b],
+    await media.commit({
+      mediaId: 'm1',
+      expected: writeExpectation(doc, m1),
+      rows: [a, b, preview('a', 'duplicate')],
+    }),
+    { status: 'committed', stored: [a, b], removed: [] },
   );
-  assert.deepEqual(await media.appendPreviews('m1', [preview('a', 'a3')]), []);
-  // Identities are per media.
-  assert.deepEqual(await media.appendPreviews('m2', [a]), [a]);
-  // A preview without an identity is always stored.
-  const plain = preview(undefined, 'plain');
-  assert.deepEqual(await media.appendPreviews('m1', [plain, plain]), [
-    plain,
-    plain,
-  ]);
-  assert.deepEqual(previews.get('m1'), [a, b, plain, plain]);
-  assert.deepEqual(previews.get('m2'), [a]);
+  const next = preview('a', 'a2');
+  assert.deepEqual(
+    await media.commit({
+      mediaId: 'm1',
+      expected: writeExpectation(doc, m1),
+      rows: [next],
+    }),
+    { status: 'committed', stored: [next], removed: [a] },
+  );
+  assert.deepEqual(doc.previews, [b, next]);
 });
 
-test("fakeMedia's replacePreviews follows the contract", async () => {
-  const legacy = preview(undefined, 'x0');
-  const a1 = preview('a', 'a1');
-  const b1 = preview('b', 'b1');
-  const previews = new Map([['m1', [legacy, a1, b1]]]);
-  const media = fakeMedia({ previews });
-  const a9 = preview('a', 'a9');
-
-  // The rows' own identities are replaced too; of two rows with one identity the first is stored.
-  assert.deepEqual(
-    await media.replacePreviews('m1', ['zzz'], [a9, preview('a', 'a-repeat')]),
-    { stored: [a9], removed: [a1] },
-  );
-  assert.deepEqual(previews.get('m1'), [legacy, b1, a9]);
-  // No rows: it only removes; a row without an identity is never removed.
-  assert.deepEqual(await media.replacePreviews('m1', ['a', 'b'], []), {
-    stored: [],
-    removed: [b1, a9],
+test('fakeMedia rejects a late same-identity commit and distinguishes deleted media', async () => {
+  const doc: MediaLike = {
+    original: { sourceRevision: 'v1', storageRef: { key: 'o' } },
+    previews: [],
+  };
+  const docs = new Map([['m1', doc]]);
+  const media = fakeMedia({ docs });
+  const expected = writeExpectation(doc, m1);
+  await media.commit({
+    mediaId: 'm1',
+    expected,
+    rows: [preview('a', 'winner')],
   });
-  assert.deepEqual(previews.get('m1'), [legacy]);
+  assert.equal(
+    (
+      await media.commit({
+        mediaId: 'm1',
+        expected,
+        rows: [preview('a', 'late')],
+      })
+    ).status,
+    'superseded',
+  );
+  docs.delete('m1');
+  assert.equal(
+    (await media.commit({ mediaId: 'm1', expected, rows: [] })).status,
+    'gone',
+  );
+});
 
-  // A replacePreviews part replaces the default.
-  const calls: unknown[][] = [];
-  const custom = fakeMedia({
-    replacePreviews: async (...args) => {
+test('fakeMedia increments an empty invalidation generation and fences dimension-only work', async () => {
+  const doc: MediaLike = {
+    original: { sourceRevision: 'v1', storageRef: { key: 'o' } },
+    previews: [],
+  };
+  const media = fakeMedia({ docs: new Map([['m1', doc]]) });
+  const expected = writeExpectation(doc, m1);
+  assert.equal(
+    (
+      await media.invalidatePreviews({
+        mediaId: 'm1',
+        resizer: 'default',
+        pipeline: 'default',
+      })
+    ).status,
+    'committed',
+  );
+  const result = await media.commit({
+    mediaId: 'm1',
+    expected,
+    rows: [],
+    backfillDims: { width: 80, height: 60 },
+  });
+  assert.equal(result.status, 'superseded');
+  assert.equal(doc.original?.width, undefined);
+});
+
+test('fakeMedia command overrides receive the complete atomic argument', async () => {
+  const calls: unknown[] = [];
+  const media = fakeMedia({
+    commit: async (args) => {
       calls.push(args);
-      return { stored: [], removed: [] };
+      return { status: 'gone', stored: [], removed: [] };
     },
   });
-  assert.deepEqual(await custom.replacePreviews('m2', ['a'], [a9]), {
-    stored: [],
-    removed: [],
-  });
-  assert.deepEqual(calls, [['m2', ['a'], [a9]]]);
-});
-
-test('fakeMedia treats seeded previews as already stored', async () => {
-  const seeded = preview('a', 'other-worker');
-  const media = fakeMedia({ previews: new Map([['m1', [seeded]]]) });
-  assert.deepEqual(
-    await media.appendPreviews('m1', [preview('a', 'late')]),
-    [],
-  );
+  const args = {
+    mediaId: 'm1',
+    expected: writeExpectation(
+      { original: { sourceRevision: 'v1', storageRef: { key: 'o' } } },
+      m1,
+    ),
+    rows: [preview('a', 'a1')],
+  };
+  assert.equal((await media.commit(args)).status, 'gone');
+  assert.deepEqual(calls, [args]);
 });
 
 test('MemoryTaskQueue gates by task: one active task per Resizer, media, pipeline and queue', async () => {
@@ -130,10 +178,19 @@ test('MemoryTaskQueue gates by task: one active task per Resizer, media, pipelin
   assert.deepEqual(
     await tasks.add(
       newTask({
-        previews: [{ sizeKey: '20x20', format: 'webp' }],
+        previews: [
+          {
+            profile: 'large',
+            sizeKey: '@large',
+            format: 'webp',
+            recipe: 'large-v1',
+            sourceRevision: 'source-1',
+            generation: '0:0',
+          },
+        ],
       }),
     ),
-    { status: 'in-flight', taskId: 'task-1' },
+    { status: 'added', taskId: 'task-1' },
   );
   assert.equal((await tasks.add(newTask({ pipeline: 'wm' }))).status, 'added');
   assert.equal(
