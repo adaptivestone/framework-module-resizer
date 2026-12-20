@@ -33,12 +33,12 @@ jobs:
       # mongodb-memory-server downloads a ~150 MB mongod binary on the first test run.
       # v11 defaults to PREFER_GLOBAL_PATH=true, so the download lands in
       # ~/.cache/mongodb-binaries. Restore it BEFORE install + test so a cache hit skips
-      # the download entirely. Keyed on runner OS + the mongodb-memory-server major (11).
+      # the download entirely. Keyed on runner OS + the mongodb-memory-server major (12).
       - name: Cache mongod binary (mongodb-memory-server)
         uses: actions/cache@v4
         with:
           path: ~/.cache/mongodb-binaries
-          key: mongod-${{ runner.os }}-mms11
+          key: mongod-${{ runner.os }}-mms12
 
       # sharp needs no special handling: `npm ci` pulls the prebuilt @img/sharp-linux-*
       # platform package via sharp's optionalDependencies on ubuntu-latest.
@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mongodb-binaries
-          key: mongod-${{ runner.os }}-mms11
+          key: mongod-${{ runner.os }}-mms12
 
       - name: npm clean install
         run: npm ci

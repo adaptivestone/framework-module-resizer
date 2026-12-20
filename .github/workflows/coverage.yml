@@ -64,13 +64,13 @@ jobs:
           cache: 'npm'
 
       # Restore the ~150 MB mongod binary (mongodb-memory-server v11, PREFER_GLOBAL_PATH) before
-      # install + test so a cache hit skips the download. Keyed on runner OS + the mms major (11),
+      # install + test so a cache hit skips the download. Keyed on runner OS + the mms major (12),
       # matching ci.yml.
       - name: Cache mongod binary (mongodb-memory-server)
         uses: actions/cache@v4
         with:
           path: ~/.cache/mongodb-binaries
-          key: mongod-${{ runner.os }}-mms11
+          key: mongod-${{ runner.os }}-mms12
 
       - name: npm clean install
         run: npm ci
