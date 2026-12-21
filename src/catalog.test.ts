@@ -67,14 +67,14 @@ test('workers accept only configured profiles and use local geometry', () => {
   }
   const overridden = { ...request, requestedWidth: 999999 };
   assert.deepEqual(
-    catalog.taskVariants({ original }, scope, [request, overridden]),
+    catalog.taskVariants({ original }, scope, [request, overridden]).requested,
     [variant],
   );
   assert.deepEqual(
     catalog.taskVariants({ original }, scope, [
       { ...request, sourceRevision: 's2' },
       { ...request, generation: '0:1' },
-    ]),
+    ]).requested,
     [],
   );
 });

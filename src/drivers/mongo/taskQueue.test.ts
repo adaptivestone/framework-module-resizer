@@ -26,7 +26,11 @@ import ResizeTaskModel from '../../framework/ResizeTaskModel.ts';
 import { canonicalizeVariants } from '../../images.ts';
 import { Resizer, resetResizerForTests } from '../../resizer.ts';
 import { consume } from '../../testHelpers/consume.ts';
-import { docMedia, fakeMedia } from '../../testHelpers/fakes.ts';
+import {
+  docMedia,
+  fakeMedia,
+  recordingMetrics,
+} from '../../testHelpers/fakes.ts';
 import { makeImageConfig } from '../../testHelpers/resizeConfig.ts';
 import { timingOf } from '../../timing.ts';
 import type {
@@ -2479,6 +2483,37 @@ describe('MongoTaskQueue.complete fencing', () => {
 });
 
 describe('MongoTaskQueue.fail and the Consumer retry policy', () => {
+  test('only a persisted demand continuation notifies a dead-letter caller', async () => {
+    const payload = request();
+    const taskId = await addedTaskId(payload);
+    const claimed = await tasks.claim('default', 5_000);
+    assert.ok(claimed);
+    await tasks.add({ ...payload, previews: [queueVariant('large')] });
+    let continued = 0;
+    const opts = {
+      cooldownMs: 60_000,
+      onContinued: () => {
+        continued++;
+      },
+    };
+    assert.equal(await tasks.fail(claimed, 'dead', 'old failure', opts), true);
+    assert.equal(continued, 1);
+    const pending = await M.findById(taskId).lean();
+    assert.equal(pending?.status, 'pending');
+    assert.equal(pending?.attempts, 0);
+    assert.equal(pending?.deadAt, undefined);
+    assert.equal(pending?.cooldownUntil, undefined);
+    assert.equal(
+      await tasks.fail(claimed, 'dead', 'stale failure', opts),
+      false,
+    );
+    assert.equal(continued, 1);
+    const next = await tasks.claim('default', 5_000);
+    assert.ok(next);
+    assert.equal(await tasks.fail(next, 'dead', 'final failure', opts), true);
+    assert.equal(continued, 1);
+    assert.equal((await M.findById(taskId).lean())?.status, 'dead');
+  });
   test('below maxAttempts returns to pending with a future retry date and failed event', async () => {
     const inserted = await insert();
     const before = Date.now();
@@ -2869,6 +2904,97 @@ describe('Consumer with exhausted Mongo leases', () => {
 });
 
 describe('Consumer with MongoTaskQueue', () => {
+  for (const reason of ['not retryable', 'last attempt'] as const) {
+    test(`a ${reason} failure with added demand reports failed before the next delivery completes`, {
+      timeout: 10_000,
+    }, async () => {
+      configureQueue(undefined, { maxAttempts: 1, leaseMs: 5_000 });
+      const payload = request();
+      const taskId = await addedTaskId(payload);
+      const failure = new ResizeGenerateError({
+        mediaId: payload.mediaId,
+        failed: 1,
+        requested: 1,
+        retryable: reason !== 'not retryable',
+      });
+      const metrics = recordingMetrics();
+      const reports: {
+        event: string;
+        status: unknown;
+        attempts: unknown;
+        error: unknown;
+      }[] = [];
+      const deliveries: LeasedTask[] = [];
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const stop = new AbortController();
+      const timeout = setTimeout(() => stop.abort(), 5_000);
+      try {
+        await consume(tasks, {
+          queue: 'default',
+          signal: stop.signal,
+          logger: {
+            info() {},
+            warn: (line) => warnings.push(String(line)),
+            error: (line) => errors.push(String(line)),
+          },
+          metricsOf: () => metrics,
+          handle: async (task) => {
+            deliveries.push(task);
+            if (deliveries.length === 1) {
+              await tasks.add({
+                ...payload,
+                previews: [queueVariant('large')],
+              });
+              throw failure;
+            }
+          },
+          onEvent: async (event, _task, error) => {
+            const row = await M.findById(taskId).lean();
+            reports.push({
+              event,
+              status: row?.status,
+              attempts: row?.attempts,
+              error,
+            });
+            if (event === 'completed') {
+              stop.abort();
+            }
+          },
+        });
+      } finally {
+        clearTimeout(timeout);
+        stop.abort();
+      }
+      assert.deepEqual(reports, [
+        { event: 'failed', status: 'pending', attempts: 0, error: failure },
+        {
+          event: 'completed',
+          status: 'completed',
+          attempts: 1,
+          error: undefined,
+        },
+      ]);
+      assert.deepEqual(
+        deliveries.map((task) => task.attempts),
+        [1, 1],
+      );
+      assert.equal(deliveries[1].previews.length, 2);
+      assert.deepEqual(
+        metrics.calls
+          .filter((call) => call.name === 'resize.task')
+          .map((call) => call.labels.outcome),
+        ['failed', 'completed'],
+      );
+      assert.equal(errors.length, 0);
+      assert.ok(
+        warnings.some((line) => line.includes('additional demand is queued')),
+      );
+      const row = await M.findById(taskId).lean();
+      assert.equal(row?.deadAt, undefined);
+      assert.equal(row?.cooldownUntil, undefined);
+    });
+  }
   test('add, claim, handle, and complete report the completed task', async () => {
     const payload = request({ pipeline: 'photo' });
     const taskId = await addedTaskId(payload);

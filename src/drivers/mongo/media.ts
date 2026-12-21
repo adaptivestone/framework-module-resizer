@@ -642,14 +642,66 @@ export class MongoMediaStore extends MediaStore {
     now: Date,
     limit: number,
   ): Promise<DeferredDelete[]> {
-    const media = await this.loadMedia(mediaId);
-    return (media?.resizeCleanup ?? [])
-      .filter(
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new RangeError('cleanup limit must be a positive safe integer');
+    }
+    const dueEntries = (media: MediaLike | null) =>
+      (media?.resizeCleanup ?? []).filter(
         (entry) =>
           entry.resizer === resizer &&
           new Date(entry.notBefore).getTime() <= now.getTime(),
-      )
-      .slice(0, limit);
+      );
+    const loaded = dueEntries(await this.loadMedia(mediaId));
+    if (loaded.length <= limit) {
+      return loaded;
+    }
+    const pending = { $ifNull: ['$resizeCleanup', []] };
+    const isDue = {
+      $and: [
+        { $eq: ['$$entry.resizer', { $literal: resizer }] },
+        { $ne: [{ $ifNull: ['$$entry.notBefore', null] }, null] },
+        { $lte: ['$$entry.notBefore', { $literal: now }] },
+      ],
+    };
+    const due = { $filter: { input: pending, as: 'entry', cond: isDue } };
+    // $slice accepts an int32; revoke deliberately asks for Number.MAX_SAFE_INTEGER.
+    const batchSize = { $min: [limit, { $size: pending }] };
+    // Rotate the selected batch before returning it, including entries a drain will keep or
+    // fail to delete. The order is persisted atomically so another process, or a retry after a
+    // restart, advances beyond a permanently failing first batch. Nothing is acknowledged here.
+    const media = (await this.mediaModel().findOneAndUpdate(
+      {
+        _id: mediaId,
+        resizeCleanup: { $elemMatch: { resizer, notBefore: { $lte: now } } },
+      },
+      [
+        {
+          $set: {
+            resizeCleanup: {
+              $cond: [
+                { $gt: [{ $size: due }, limit] },
+                {
+                  $concatArrays: [
+                    {
+                      $filter: {
+                        input: pending,
+                        as: 'entry',
+                        cond: { $not: [isDue] },
+                      },
+                    },
+                    { $slice: [due, batchSize, { $size: pending }] },
+                    { $slice: [due, batchSize] },
+                  ],
+                },
+                pending,
+              ],
+            },
+          },
+        },
+      ],
+      { ...PREVIEWS_BEFORE, projection: { resizeCleanup: 1 } },
+    )) as MediaLike | null;
+    return dueEntries(media).slice(0, limit);
   }
 
   async acknowledgeCleanup(mediaId: string, ids: string[]): Promise<void> {

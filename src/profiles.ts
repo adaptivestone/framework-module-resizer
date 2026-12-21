@@ -126,6 +126,8 @@ export class Profiles {
         ) {
           invalid(name, `format '${format}' is not configured or supported`);
         }
+        const animated =
+          engine.animatedFormats.includes(format) && config.animated;
         // Quality is the only setting allowed to differ for a stale response.
         const stamp = shortHash(
           canonicalJson({
@@ -133,13 +135,13 @@ export class Profiles {
             pipeline,
             version: steps.version,
             engine: engine.id,
-            animated:
-              engine.animatedFormats.includes(format) && config.animated,
+            animated,
             before: steps.beforeSteps?.length ?? 0,
             after: steps.steps?.length ?? 0,
             settings: qualityIndependentSignature(config, {
               format,
               fit: inside,
+              animated,
             }),
           }),
         );
@@ -154,6 +156,7 @@ export class Profiles {
               format,
               fit: inside,
               version: stamp,
+              animated,
             }),
           }),
         );

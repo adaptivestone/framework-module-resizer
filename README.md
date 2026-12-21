@@ -729,7 +729,9 @@ identical payloads. New sizes or revisions can run concurrently. A separate queu
 has its own gate. See [the delivery contract](./docs/0.6-queue.md).
 
 Mongo uses an active row per Resizer, media, pipeline and queue. A durable merge preserves new
-demand while a task is running. A task that exhausts attempts holds the gate until cooldown.
+demand while a task is running. A failed delivery with additional pending demand emits
+`onTaskFailed` and the next claim starts with a fresh attempt budget. A confirmed dead task
+emits `onTaskDeadLettered` and holds the gate until cooldown.
 A broker uses an owner token and a lock per canonical payload. Its lease must cover the time
 spent waiting for a worker to claim the message. The worker renews the lock while processing.
 A lost or expired gate can permit duplicate delivery. Atomic media commits check the rendered
@@ -1023,7 +1025,10 @@ is queued, and that owner travels with the task. `MongoLockStore` keeps the owne
   - `renew(task, leaseMs)`, `complete(task)`, `fail(task, { retryAt } | 'dead', error, opts?)` act
     only while the token still holds (`false` = lease lost). With `'dead'`, `opts.cooldownMs`
     (`FailOptions`) is how long a queue with `gatesByTask` keeps the dead task as the gate (the
-    core always passes it; absent counts as 0). A queue without `gatesByTask` ignores it. Once
+    core always passes it; absent counts as 0). A queue without `gatesByTask` ignores it.
+    A driver that keeps new demand pending on a terminal failure calls `opts.onContinued?.()`
+    after the write succeeds and before returning `true`. This reports a failed delivery
+    without a dead-letter event or cooldown. Once
     `renew` reports the lease lost, the core makes no further call for that delivery, and none for
     a delivery still running at the stop deadline (`stopGraceMs`).
   - Optionally `release(task)`: give a claimed task back unprocessed (`false` = lease lost). It
@@ -2324,7 +2329,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_S3_VISIBILITY_INVALID` | `false` | `S3Storage.upload` got a `visibility` other than `'public'` or `'private'`: pass one of those. |
 | `RESIZE_SECURITY` | `false` | The default code of a `ResizeSecurityError` whose throw names none. It comes from a host's or a custom driver's code: read its message. |
 | `RESIZE_SETUP` | `true` | The default code of a `ResizeSetupError` whose throw names none: a host's own, or one of the module's internal checks. Read its message. |
-| `RESIZE_SIZE_INVALID` | `false` | A profile is unknown, a queued recipe differs from the worker catalog, or a requested size has invalid dimensions. A task with it is dead at once. Fix the size in your catalog. |
+| `RESIZE_SIZE_INVALID` | `false` | A profile is unknown, a requested size has invalid dimensions, or a queued profile and format have no recipe matching the worker catalog. For merged recipes of the same identity, a matching request wins. The worker saves compatible variants before reporting an unmatched recipe. Check the profile and deploy matching catalogs. |
 | `RESIZE_SOURCE_DAMAGED` | `false` | The source is cut or unreadable: the engine refused its header, or refused its pixels at `limits.failOn` (the worker's dead line then names the level). Dead-lettered on its first delivery, since no retry can help — replace the original (one replaced while the task ran is retried under `RESIZE_WORKER_INCOMPLETE` and renders the new one). Previews made from a damaged original before this version stay fresh: see **Damaged originals** under [Operations](#operations). A download whose length differs from `original.size` stays the retryable `RESIZE_SOURCE_DECODE_FAILED`. On a stored format no decoder of this process lists, damage stays retryable too: `RESIZE_DECODER_MISSING` at `inspect`, `RESIZE_SOURCE_DECODE_FAILED` at render. Damage the engine reports with an error the module does not classify as damage (usually a cut TIFF, or a PNG cut to its 8 signature bytes) is `RESIZE_SOURCE_DECODE_FAILED` too, retried until `maxAttempts`, and a cut animated GIF can still render the frames it has |
 | `RESIZE_SOURCE_DECODE_FAILED` | `true` | Sharp (or a host decoder) could not decode the source, with an error the module does not classify as damage, so the source may still be damaged (a PNG cut to its 8 signature bytes gives `Input buffer has corrupt header`); the error's `cause` says why — retried, then dead-lettered |
 | `RESIZE_SOURCE_FORMAT_UNSUPPORTED` | `false` | Every decoder refused the bytes: no decoder of this process reads that format. On a task it is dead-lettered at once; from `uploadOriginal()` or `adoptOriginal()` it is `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED`. Add a decoder for it, or reject the file. A bare ref to a non-image (an mp4, HTML, an empty object) is not this code: its task is `RESIZE_SOURCE_DECODE_FAILED`, retried up to `maxAttempts`, where `adoptOriginal()` refuses it at once |

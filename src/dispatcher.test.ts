@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TaskQueue } from './contracts/taskQueue.ts';
 import { Dispatcher, noQueueResult } from './dispatcher.ts';
+import { type MongoLockModel, MongoLockStore } from './drivers/mongo/locks.ts';
 import { ResizeSetupError } from './errors.ts';
 import { canonicalizeVariants } from './helpers/variants.ts';
 import { payloadGateKey } from './lockKeys.ts';
@@ -282,6 +283,79 @@ test('an add timeout cancels I/O and reports an unknown mutation outcome', async
   assert.equal(result.issues[0].retryable, true);
   assert.equal(signal?.aborted, true);
 });
+
+for (const stage of ['send', 'acquire-response', 'acquire-error'] as const) {
+  test(`a timeout during ${stage} shortens the Mongo gate with a fresh signal`, {
+    timeout: 2_000,
+  }, async () => {
+    const recovered = Promise.withResolvers<void>();
+    let originalSignal: AbortSignal | undefined;
+    let recoverySignal: AbortSignal | undefined;
+    let acquired: { owner: string; expiredAt: Date } | undefined;
+    let expiresAt: Date | undefined;
+    let addCalls = 0;
+    const model: MongoLockModel = {
+      async findOneAndUpdate(_filter, update, opts) {
+        originalSignal = opts.signal;
+        acquired = (update as { $set: typeof acquired }).$set;
+        expiresAt = acquired?.expiredAt;
+        if (stage !== 'send') {
+          await new Promise<void>((resolve) => {
+            opts.signal?.addEventListener('abort', () => resolve(), {
+              once: true,
+            });
+          });
+          if (stage === 'acquire-error') {
+            opts.signal?.throwIfAborted();
+          }
+        }
+        return acquired;
+      },
+      async updateOne(filter, update, opts) {
+        opts?.signal?.throwIfAborted();
+        recoverySignal = opts?.signal;
+        assert.equal((filter as { owner: string }).owner, acquired?.owner);
+        expiresAt = (update as { $set: { expiredAt: Date } }).$set.expiredAt;
+        recovered.resolve();
+        return { matchedCount: 1 };
+      },
+      async deleteOne() {
+        assert.fail('an unknown send outcome must keep the gate');
+      },
+    };
+    const tasks: TaskQueue = new PlainTaskQueue();
+    tasks.add = async (_task, opts) => {
+      addCalls++;
+      assert.equal(opts?.signal, originalSignal);
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener(
+          'abort',
+          () => reject(opts.signal?.reason),
+          { once: true },
+        );
+      });
+    };
+    const dispatcher = new Dispatcher({
+      tasks,
+      locks: new MongoLockStore({ model }),
+      name: 'default',
+      coordination: { gateTtlMs: 600_000, cooldownMs: 600_000 },
+      timingOf: () => fillTiming({ leaseMs: 60_000, enqueueTimeoutMs: 20 }),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const result = await dispatcher.enqueueConfirmed(request());
+    assert.equal(result.issues[0].causeCode, 'RESIZE_QUEUE_TIMEOUT');
+    assert.deepEqual(result.accepted, []);
+    await recovered.promise;
+    assert.equal(originalSignal?.aborted, true);
+    assert.ok(recoverySignal);
+    assert.notEqual(recoverySignal, originalSignal);
+    assert.equal(recoverySignal.aborted, false);
+    assert.ok(expiresAt && expiresAt.getTime() > Date.now() + 59_000);
+    assert.ok(expiresAt && expiresAt.getTime() <= Date.now() + 60_000);
+    assert.equal(addCalls, stage === 'send' ? 1 : 0);
+  });
+}
 
 test('an active-task confirmation failure is reported for every requested profile', async () => {
   const tasks = new MemoryTaskQueue();

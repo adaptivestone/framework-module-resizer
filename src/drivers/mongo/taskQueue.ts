@@ -501,7 +501,14 @@ export class MongoTaskQueue extends TaskQueue {
         opts,
         this.#claimedDemand(task),
       );
-      return failed || this.#continueDemand(task, opts);
+      if (failed) {
+        return true;
+      }
+      const continued = await this.#continueDemand(task, opts);
+      if (continued) {
+        opts?.onContinued?.();
+      }
+      return continued;
     }
     return this.#fenced(
       task,

@@ -659,6 +659,7 @@ export class MemoryTaskQueue extends RowQueue {
       (row.demandVersion ?? 0) !== (task.demandVersion ?? 0)
     ) {
       this.#continueDemand(row);
+      opts?.onContinued?.();
       return true;
     }
     if (!row || !(await super.fail(task, next, error))) {

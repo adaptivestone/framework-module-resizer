@@ -919,10 +919,17 @@ export class Consumer {
       if (dead) {
         const cooldownMs =
           coordination?.cooldownMs ?? defaultCoordination.cooldownMs;
+        let continued = false;
         const failed = await this.#untilCut(
           `failing task ${task.taskId}`,
           (ioSignal) =>
-            tasks.fail(task, 'dead', text, { cooldownMs, signal: ioSignal }),
+            tasks.fail(task, 'dead', text, {
+              cooldownMs,
+              signal: ioSignal,
+              onContinued: () => {
+                continued = true;
+              },
+            }),
           opts.run?.lease,
         );
         if (failed === TIMED_OUT) {
@@ -934,6 +941,24 @@ export class Consumer {
         if (failed) {
           if (opts.run) {
             opts.run.terminal = true;
+          }
+          if (continued) {
+            logNeverThrow(
+              logger,
+              `resize worker: task ${task.taskId} of media ${task.mediaId} failed (${attempt}) — additional demand is queued for another delivery: ${text}`,
+              undefined,
+              'warn',
+            );
+            await this.#holdUntil(
+              task,
+              gate,
+              Date.now() + timing.leaseMs,
+              always,
+              gateDeadline,
+              opts.run,
+            );
+            await this.#report('failed', task, error, opts.claim);
+            return;
           }
           logNeverThrow(
             logger,

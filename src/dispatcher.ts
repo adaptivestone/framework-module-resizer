@@ -341,7 +341,8 @@ export class Dispatcher {
    * On a carrier with gatesByTask it is one `add`. Without it, the gate is a lock: with no lock
    * store that is `locks-missing`; else acquire the gate lock with a fresh owner for gateTtlMs,
    * then `add` the task carrying that owner. The lock, by outcome:
-   * - held by another request, or the acquire failed: this call never had it;
+   * - held by another request: this call never had it;
+   * - the acquire failed: it may still have committed, so shorten only this owner's lock;
    * - `added`, even with an unusable task id: kept for gateTtlMs (a worker extends it once it
    *   claims the task), so no second task is queued;
    * - anything else (`unconfirmed`, a throw, an invalid result, an `in-flight` that such a queue
@@ -476,8 +477,10 @@ export class Dispatcher {
       ) {
         return { status: 'gate-held' };
       }
-      signal.throwIfAborted();
     } catch (error) {
+      // Cancellation can arrive after the acquire committed, before its response was received.
+      // Only this owner's live lock can match, so an ambiguous acquire is safe to shorten too.
+      await this.#shortenGate(locks, key, owner, timing);
       return { status: 'gate-failed', error };
     }
     const outcome = await this.#add(
@@ -491,22 +494,34 @@ export class Dispatcher {
     if (!stored) {
       // Maybe stored: keep the gate for one lease instead of opening it (see above). `false` (the
       // lock is gone) changes nothing.
-      try {
-        await locks.extend(
-          key,
-          owner,
-          Math.min(timing.leaseMs, coordination.gateTtlMs),
-          { signal },
-        );
-      } catch (err) {
-        logNeverThrow(
-          this.#deps.logger,
-          `resize enqueue: failed to shorten the gate lock ${key} to one lease`,
-          err,
-        );
-      }
+      await this.#shortenGate(locks, key, owner, timing);
     }
     return routed(outcome);
+  }
+
+  /** A recovery write needs its own bounded budget after enqueue cancellation. */
+  async #shortenGate(
+    locks: LockStore,
+    key: string,
+    owner: string,
+    timing: QueueTiming,
+  ): Promise<void> {
+    try {
+      await queueIo(timing.enqueueTimeoutMs ?? 250, (signal) =>
+        locks.extend(
+          key,
+          owner,
+          Math.min(timing.leaseMs, this.#deps.coordination.gateTtlMs),
+          { signal },
+        ),
+      );
+    } catch (err) {
+      logNeverThrow(
+        this.#deps.logger,
+        `resize enqueue: failed to shorten the gate lock ${key} to one lease`,
+        err,
+      );
+    }
   }
 
   /** `carrier.add(task)`: its result, a throw, or a result in none of the TaskAddResult shapes. */

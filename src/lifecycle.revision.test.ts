@@ -11,15 +11,19 @@ async function fixture(step?: (raster: Raster) => Promise<Raster>) {
   const media = docMedia(docs);
   const { storage } = memoryStorage();
   const deleted: unknown[] = [];
+  const warnings: unknown[][] = [];
   storage.delete = async (ref) => {
     deleted.push(ref);
   };
-  const build = (quality = 80) =>
+  const build = (quality = 80, cleanupRetentionMs?: number) =>
     createResizer({
       storage,
       media,
-      logger: silentLogger,
-      config: { encode: { formats: { jpeg: { quality } } } },
+      logger: { ...silentLogger, warn: (...args) => void warnings.push(args) },
+      config: {
+        cleanupRetentionMs,
+        encode: { formats: { jpeg: { quality } } },
+      },
       profiles: {
         thumb: {
           geometry: { mode: 'width', width: 10, upscale: false },
@@ -39,7 +43,7 @@ async function fixture(step?: (raster: Raster) => Promise<Raster>) {
   });
   const doc: MediaLike = { id: 'm', original, previews: [] };
   docs.set('m', doc);
-  return { docs, media, resizer, deleted, doc, build };
+  return { docs, media, resizer, deleted, warnings, doc, build };
 }
 
 test('commands use ids and leave a frozen read snapshot untouched', async () => {
@@ -84,6 +88,69 @@ test('ordinary replacement retains old URLs until persistent cleanup is drained'
   });
   assert.deepEqual(f.deleted, [old]);
 });
+
+for (const stage of [
+  'pendingCleanup',
+  'loadMedia',
+  'acknowledgeCleanup',
+] as const) {
+  test(`a failed immediate cleanup ${stage} preserves the committed result and replacement observer`, async () => {
+    const f = await fixture();
+    await f.resizer.ensure('m', ['thumb'], { mode: 'inline' });
+    const old = f.doc.previews?.[0];
+    assert.ok(old);
+    const next = await f.build(70, 0);
+    const replaced: unknown[] = [];
+    next.hook('onPreviewReplaced', (row) => void replaced.push(row));
+    const error = new Error(`cleanup ${stage} failed`);
+    const original = {
+      pendingCleanup: f.media.pendingCleanup,
+      loadMedia: f.media.loadMedia,
+      acknowledgeCleanup: f.media.acknowledgeCleanup,
+    };
+    let draining = false;
+    f.media.pendingCleanup = async (...args) => {
+      draining = true;
+      if (stage === 'pendingCleanup') {
+        throw error;
+      }
+      return original.pendingCleanup(...args);
+    };
+    f.media.loadMedia = async (...args) => {
+      if (stage === 'loadMedia' && draining) {
+        throw error;
+      }
+      return original.loadMedia(...args);
+    };
+    f.media.acknowledgeCleanup = async (...args) => {
+      if (stage === 'acknowledgeCleanup') {
+        throw error;
+      }
+      return original.acknowledgeCleanup(...args);
+    };
+
+    const result = await next.ensure('m', ['thumb'], { mode: 'inline' });
+    assert.equal(result[0].status, 'created');
+    assert.equal(next.read(f.doc, ['thumb'])[0].status, 'ready');
+    assert.notDeepEqual(f.doc.previews?.[0]?.storageRef, old.storageRef);
+    assert.deepEqual(replaced, [old]);
+    assert.equal(f.doc.resizeCleanup?.length, 1);
+    assert.deepEqual(
+      f.deleted,
+      stage === 'acknowledgeCleanup' ? [old.storageRef] : [],
+    );
+    assert.ok(
+      f.warnings.some(
+        ([line, cause]) =>
+          String(line).includes('pending cleanup will be retried') &&
+          cause === error,
+      ),
+    );
+    Object.assign(f.media, original);
+    await next.drainCleanup({ mediaId: 'm' });
+    assert.equal(f.doc.resizeCleanup?.length, 0);
+  });
+}
 
 test('immediate revocation also deletes previous retained versions of the pipeline', async () => {
   const f = await fixture();

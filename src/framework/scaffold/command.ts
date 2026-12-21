@@ -46,9 +46,18 @@ const EJECTED_MODEL_FIELDS = [
   /\bavailableAt:\s*\{\s*type:/,
   /\bactive:\s*\{\s*type:/,
   /\bcooldownUntil:\s*\{\s*type:/,
+  /\bdemandVersion:\s*\{\s*type:/,
   /\bstartedAt:\s*\{\s*type:/,
   /\bfinishedAt:\s*\{\s*type:/,
 ];
+const EJECTED_PREVIEW_FIELDS = [
+  'profile',
+  'sizeKey',
+  'format',
+  'recipe',
+  'sourceRevision',
+  'generation',
+].map((field) => new RegExp(`\\b${field}:\\s*\\{\\s*type:`));
 // The worker command imports the construction site AND re-exports the module's command, so the
 // worker process has the Resizers its tasks name (a bare re-export starts with none).
 const COMMAND_MARKERS = [
@@ -114,6 +123,30 @@ function braceDepths(code: string): number[] {
     }
   }
   return depths;
+}
+
+/** The task's profile fields belong in its preview subdocument, not elsewhere on the model. */
+function isEjectedModel(content: string): boolean {
+  const code = withoutLineComments(content);
+  if (
+    !EJECTED_MODEL_MARKERS.every((marker) => code.includes(marker)) ||
+    !EJECTED_MODEL_FIELDS.every((field) => field.test(code))
+  ) {
+    return false;
+  }
+  const preview = /\bpreviews:\s*\[\s*\{/.exec(code);
+  if (!preview) {
+    return false;
+  }
+  const start = preview.index + preview[0].lastIndexOf('{');
+  const depths = braceDepths(code);
+  for (let end = start + 1; end < code.length; end += 1) {
+    if (code[end] === '}' && depths[end + 1] === depths[start]) {
+      const row = code.slice(start, end + 1);
+      return EJECTED_PREVIEW_FIELDS.every((field) => field.test(row));
+    }
+  }
+  return false;
 }
 
 /** Whether a config file's code is in the old shape. A `queue` entry inside `queues` is not. */
@@ -259,9 +292,8 @@ async function checkFiles(root: string, eager: boolean): Promise<number> {
         target: MODEL,
         validate: (c) =>
           MODEL_MARKERS.every((marker) => c.includes(marker)) ||
-          (EJECTED_MODEL_MARKERS.every((marker) => c.includes(marker)) &&
-            EJECTED_MODEL_FIELDS.every((field) => field.test(c))),
-        hint: 'must extend ResizeTaskModel from @adaptivestone/framework-module-resize/framework/ResizeTaskModel.js (or be an ejected BaseModel with resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields) — delete the file and re-run npx --no -- resize-scaffold for a fresh shim; for an ejected model, port the resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields (and the gate index), or delete the file and re-run npx --no -- resize-scaffold --eject',
+          isEjectedModel(c),
+        hint: 'must extend ResizeTaskModel from @adaptivestone/framework-module-resize/framework/ResizeTaskModel.js (or be an ejected BaseModel with resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields, demandVersion and the profile preview schema) — delete the file and re-run npx --no -- resize-scaffold for a fresh shim; for an ejected model, port the resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields (and the gate index), demandVersion and previews.profile, sizeKey, format, recipe, sourceRevision and generation, or delete the file and re-run npx --no -- resize-scaffold --eject',
       },
       {
         target: COMMAND,

@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import sharp from 'sharp';
+import { SharpEngine } from './engines/sharp.ts';
+import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
+import { refKey } from './testHelpers/fakes.ts';
+import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
+import type { ProfileGeometry } from './types.d.ts';
+
+const svg = Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="red"/></svg>',
+);
+
+async function render(geometry: ProfileGeometry, names: string[]) {
+  const decoded: number[][] = [];
+  const resized: number[][] = [];
+  const engine = new SharpEngine();
+  const resize = engine.resize.bind(engine);
+  engine.resize = (raster, request, opts) => {
+    resized.push([
+      raster.info.width,
+      raster.info.height,
+      request.width,
+      request.height,
+    ]);
+    return resize(raster, request, opts);
+  };
+  const world = await profileWorld({
+    body: svg,
+    engine,
+    profiles: {
+      A: { geometry, formats: ['webp'] },
+      B: {
+        geometry: { mode: 'width', width: 400, upscale: true },
+        formats: ['webp'],
+      },
+    },
+    pipelines: {
+      default: {
+        beforeSteps: [
+          (raster, meta) => {
+            decoded.push([raster.info.width, raster.info.height, meta.scale]);
+            return sharpToRaster(
+              rasterToSharp(raster).extract({
+                left: 0,
+                top: 0,
+                width: raster.info.width / 2,
+                height: raster.info.height,
+              }),
+            );
+          },
+        ],
+      },
+    },
+  });
+  const rows = createdRows(
+    await world.images.ensure('m', names, { mode: 'inline' }),
+  );
+  assert.equal(rows.length, names.length);
+  for (const row of rows) {
+    const bytes = world.files.get(refKey(row.storageRef));
+    assert.ok(bytes);
+    const meta = await sharp(bytes).metadata();
+    assert.deepEqual(
+      [meta.width, meta.height],
+      [row.actualWidth, row.actualHeight],
+    );
+  }
+  const row = rows.find((candidate) => candidate.sizeKey === '@A');
+  assert.ok(row);
+  return { row, decoded, resized };
+}
+
+for (const [name, geometry, expected] of [
+  ['width without enlargement', { mode: 'width', width: 200 }, [50, 100]],
+  [
+    'width with enlargement',
+    { mode: 'width', width: 200, upscale: true },
+    [200, 400],
+  ],
+  [
+    'cover without enlargement',
+    { mode: 'cover', width: 200, height: 200 },
+    [50, 50],
+  ],
+] as const) {
+  test(`SVG beforeSteps plan ${name} from natural dimensions regardless of sibling profiles`, async () => {
+    const alone = await render(geometry, ['A']);
+    const together = await render(geometry, ['A', 'B']);
+    for (const { row } of [alone, together]) {
+      assert.deepEqual([row.actualWidth, row.actualHeight], expected);
+    }
+    assert.equal(alone.row.encodeSig, together.row.encodeSig);
+    assert.deepEqual(together.decoded, [[400, 400, 4]]);
+    // The larger output uses the high-density crop, without first reducing it to 50×100.
+    assert.ok(
+      together.resized.some(
+        ([width, height, outputWidth, outputHeight]) =>
+          width === 200 &&
+          height === 400 &&
+          outputWidth === 400 &&
+          outputHeight === 800,
+      ),
+    );
+  });
+}
