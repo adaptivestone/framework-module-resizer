@@ -3,6 +3,22 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.6.0 to 0.6.1
+
+Keep the same profile definitions, indexes and media schema. Update the API and workers
+together. With the built-in engine and unchanged settings, existing recipes stay valid.
+Run `npx --no -- resize-scaffold --check` if you own an ejected task model. The check
+now requires `demandVersion` and the profile fields inside `previews`.
+
+- For a size-changing SVG `beforeStep`, the renderer now normalizes the output to
+  natural units. If earlier runs cached inconsistent sizes, invalidate the affected media
+  or bump that pipeline's version and regenerate its previews.
+- Custom engines animating formats beyond GIF and WebP now sign their frame and pixel
+  limits when animation is enabled. Drain affected jobs before replacing the workers
+  and request those previews again after upgrading.
+- A Mongo delivery that fails while new work keeps the task pending now emits
+  `onTaskFailed`. Use `onTaskDeadLettered` for final failures only.
+
 ## From 0.5.x to 0.6.0
 
 1. Stop old producers and drain pending tasks before switching workers. Update API and worker

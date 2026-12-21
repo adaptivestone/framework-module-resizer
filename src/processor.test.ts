@@ -228,6 +228,28 @@ test('missing original dimensions are atomically backfilled without mutating a f
   );
 });
 
+test('measuring a missing dimension can prove all or part of an inline request ready', async () => {
+  const { images, doc } = await profileWorld({ body, profiles });
+  const inline = { mode: 'inline' } as const;
+  const [article] = createdRows(await images.ensure('m', ['article'], inline));
+  assert.ok(doc.original);
+  for (const mixed of [false, true]) {
+    delete doc.original.width;
+    const result = await images.ensure(
+      'm',
+      mixed ? ['article', 'thumb'] : ['article'],
+      inline,
+    );
+    assert.deepEqual(
+      statuses(result),
+      mixed ? ['alreadyReady', 'created', 'created'] : ['alreadyReady'],
+    );
+    assert.equal(result[0].status, 'alreadyReady');
+    assert.deepEqual(result[0].preview.storageRef, article.storageRef);
+    assert.equal(doc.original.width, 100);
+  }
+});
+
 test('display orientation drives profile geometry and previews omit EXIF', async () => {
   const oriented = await sharp(body)
     .jpeg()
@@ -367,6 +389,81 @@ test('queued delivery resolves catalog recipes and stored fresh coverage is idem
   assert.equal((await processor.processTask(task)).rendered, 0);
   assert.equal(world.files.size, before);
   assert.equal(world.images.read(world.doc, ['preview'])[0].status, 'ready');
+});
+
+for (const all of [false, true]) {
+  test(`a competing commit covering ${all ? 'all' : 'part'} of a task checks remaining demand`, async () => {
+    const queue = new MemoryTaskQueue();
+    const names = ['article', 'thumb'];
+    let first = true;
+    const { images, doc } = await profileWorld({
+      body,
+      profiles,
+      queue,
+      wrapMedia: (store) => ({
+        ...store,
+        async commit(request) {
+          if (first) {
+            first = false;
+            await images.ensure('m', all ? names : ['article'], {
+              mode: 'inline',
+            });
+          }
+          return store.commit(request);
+        },
+      }),
+    });
+    await images.ensure('m', names, { mode: 'queue' });
+    const task = await queue.claim('default', 60000);
+    assert.ok(task);
+    const worker = processorOf(images);
+    if (!all) {
+      await assert.rejects(worker.processTask(task), {
+        code: 'RESIZE_WORKER_INCOMPLETE',
+        retryable: true,
+      });
+    }
+    assert.equal((await worker.processTask(task)).rendered, all ? 0 : 2);
+    assert.deepEqual(
+      images.read(doc, names).map((v) => v.status),
+      ['ready', 'ready', 'ready'],
+    );
+  });
+}
+
+test('a merged task keeps local recipes in either order and reports unmatched demand after writing', async () => {
+  for (const order of ['first', 'last', 'unmatched']) {
+    const queue = new MemoryTaskQueue();
+    const { images, doc } = await profileWorld({ body, profiles, queue });
+    await images.ensure('m', ['article', 'thumb'], { mode: 'queue' });
+    const task = await queue.claim('default', 60000);
+    assert.ok(task);
+    const current = task.previews.find((v) => v.profile === 'article');
+    assert.ok(current);
+    const foreign = { ...current, recipe: 'old-recipe' };
+    const worker = processorOf(images);
+    if (order === 'unmatched') {
+      const previews = [foreign, ...task.previews.filter((v) => v !== current)];
+      await assert.rejects(worker.processTask({ ...task, previews }), {
+        code: 'RESIZE_SIZE_INVALID',
+      });
+      assert.equal(images.read(doc, ['article'])[0].status, 'missing');
+    } else {
+      const previews =
+        order === 'first'
+          ? [foreign, ...task.previews]
+          : [...task.previews, foreign];
+      assert.equal(
+        (await worker.processTask({ ...task, previews })).rendered,
+        3,
+      );
+      assert.equal(images.read(doc, ['article'])[0].status, 'ready');
+    }
+    assert.deepEqual(
+      images.read(doc, ['thumb']).map((v) => v.status),
+      ['ready', 'ready'],
+    );
+  }
 });
 
 test('a forged transport geometry cannot change a compiled profile', async () => {

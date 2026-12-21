@@ -241,12 +241,14 @@ export async function drainDeferredCleanup(args: {
   if (!Number.isSafeInteger(limit) || limit < 1) {
     throw new RangeError('cleanup limit must be a positive safe integer');
   }
-  const due = await args.media.pendingCleanup(
-    args.mediaId,
-    args.resizer,
-    args.now ?? new Date(),
-    limit,
-  );
+  const due = (
+    await args.media.pendingCleanup(
+      args.mediaId,
+      args.resizer,
+      args.now ?? new Date(),
+      limit,
+    )
+  ).slice(0, limit);
   if (due.length === 0) {
     return { deleted: [], failed: [] };
   }

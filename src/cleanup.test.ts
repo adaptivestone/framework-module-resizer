@@ -9,8 +9,9 @@ import {
   type DeletableStorage,
   deleteRefs,
   deleteUnreferenced,
+  drainDeferredCleanup,
 } from './cleanup.ts';
-import { memoryStorage } from './testHelpers/fakes.ts';
+import { fakeMedia, memoryStorage } from './testHelpers/fakes.ts';
 import type { MediaLike, ResizeLogger, StorageRef } from './types.d.ts';
 
 function recordingLogger() {
@@ -377,4 +378,30 @@ test('off, or a storage without delete: nothing is deleted or logged', async () 
   assert.deepEqual(await deleteUnreferenced(without.args), []);
   assert.equal(without.files.size, 3);
   assert.deepEqual(without.logs, { info: [], warn: [], error: [] });
+});
+
+test('a deferred drain never exceeds its limit when a custom store returns an oversized batch', async () => {
+  const { storage, deleted, files } = world();
+  const acknowledged: string[][] = [];
+  const media = fakeMedia({
+    pendingCleanup: async () =>
+      ['a', 'b', 'c'].map((id) => ({
+        id,
+        resizer: 'r',
+        ref: { key: id },
+        notBefore: new Date(0),
+      })),
+    acknowledgeCleanup: async (_id, ids) => void acknowledged.push(ids),
+  });
+  const result = await drainDeferredCleanup({
+    media,
+    storage,
+    mediaId: 'm',
+    resizer: 'r',
+    limit: 1,
+  });
+  assert.deepEqual(result, { deleted: [{ key: 'a' }], failed: [] });
+  assert.deepEqual(deleted, ['a']);
+  assert.deepEqual([...files.keys()], ['b', 'c']);
+  assert.deepEqual(acknowledged, [['a']]);
 });

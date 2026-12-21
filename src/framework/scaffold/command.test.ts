@@ -484,6 +484,7 @@ describe('runScaffold — --check', () => {
     ['availableAt'],
     ['active'],
     ['cooldownUntil'],
+    ['demandVersion'],
     ['startedAt'],
     ['finishedAt'],
     ['startedAt', 'finishedAt'],
@@ -525,6 +526,57 @@ describe('runScaffold — --check', () => {
       );
     });
   }
+
+  for (const field of [
+    'profile',
+    'sizeKey',
+    'format',
+    'recipe',
+    'sourceRevision',
+    'generation',
+  ]) {
+    test(`an ejected model missing previews.${field} is drift`, async () => {
+      await run(['--eject']);
+      const ejected = await read(MODEL);
+      const outdated = ejected.replace(
+        new RegExp(`^ {10}${field}: \\{[^\\n]+\\n`, 'm'),
+        '',
+      );
+      assert.notEqual(
+        outdated,
+        ejected,
+        `the template declares previews.${field}`,
+      );
+      await writeFile(join(root, MODEL), outdated);
+      const { code, out } = await run(['--check']);
+      assert.equal(code, 1);
+      assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
+      assert.match(
+        out,
+        /demandVersion and previews\.profile, sizeKey, format, recipe, sourceRevision and generation/,
+      );
+      assert.equal(
+        await read(MODEL),
+        outdated,
+        '--check never rewrites an ejected model',
+      );
+    });
+  }
+
+  test('a profile field outside previews does not satisfy the ejected preview schema check', async () => {
+    await run(['--eject']);
+    const ejected = await read(MODEL);
+    const misplaced = ejected
+      .replace(/^ {10}profile: \{[^\n]+\n/m, '')
+      .replace(
+        '      status: {',
+        '      profile: { type: String },\n      status: {',
+      );
+    await writeFile(join(root, MODEL), misplaced);
+    const { code, out } = await run(['--check']);
+    assert.equal(code, 1);
+    assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
+  });
 
   test('the --eject template declares startedAt and finishedAt and passes --check', async () => {
     await run(['--eject']);

@@ -1,3 +1,25 @@
+# 0.6.1
+
+**Fixes**
+
+- Workers recheck all requested previews after a concurrent write wins part of a batch.
+  Missing work retries. A changed source or generation still cancels the old work.
+- When Mongo merges requests across a recipe change, an explicitly requested matching
+  recipe takes precedence for each profile and format. Compatible work is saved even if
+  another profile has no matching recipe.
+- A failed delivery that leaves more Mongo work pending emits `onTaskFailed`.
+  Only a confirmed dead task emits `onTaskDeadLettered`. Broker enqueue timeouts now
+  use a separate deadline to shorten the owner's lock.
+- Inline `ensure` reports `alreadyReady` when measuring missing original dimensions
+  proves a stored row fresh. A failed immediate cleanup preserves the successful
+  replacement result and its observer notification.
+- Mongo rotates oversized cleanup batches so a failed deletion cannot block later files.
+  Scaffold checks now catch missing 0.6 fields in ejected task models.
+- A size-changing SVG preprocessing step uses natural dimensions across different
+  profile batches. Custom animated formats include frame and pixel limits in their recipes.
+
+See [upgrading from 0.6.0](./UPGRADING.md#from-060-to-061) for rollout details.
+
 # 0.6.0
 
 Breaking release. Read [the migration guide](./UPGRADING.md) before deploying.

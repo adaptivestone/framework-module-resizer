@@ -3,7 +3,7 @@
 // the unavailable reasons are kept beside the task queue they belong to.
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import type { TaskQueue } from './contracts/taskQueue.ts';
+import type { FailOptions, TaskQueue } from './contracts/taskQueue.ts';
 import { ResizeError, ResizeSetupError } from './errors.ts';
 import { Resizer, resetResizerForTests } from './resizer.ts';
 import {
@@ -72,6 +72,36 @@ test('add, claim, renew, complete and fail go to the route of the queue name', a
   );
   assert.equal(memory.rows[0].status, 'pending');
   assert.equal(memory.rows[0].error, 'boom');
+});
+
+test('fail forwards the demand continuation notification through nested routes', async () => {
+  const memory = new MemoryTaskQueue();
+  const router = new RoutingTaskQueue({
+    default: new RoutingTaskQueue({ default: memory }),
+  });
+  const payload = taskOn('default');
+  await router.add(payload);
+  const task = await router.claim('default', 60_000);
+  assert.ok(task);
+  await router.add({
+    ...payload,
+    previews: [{ ...payload.previews[0], format: 'jpeg' }],
+  });
+  let continued = 0;
+  const opts: FailOptions = {
+    cooldownMs: 60_000,
+    onContinued: () => {
+      continued++;
+    },
+  };
+  assert.equal(
+    await router.fail(task, 'dead', 'old demand failed', opts),
+    true,
+  );
+  assert.equal(continued, 1);
+  assert.equal(memory.rows[0].status, 'pending');
+  assert.equal(memory.rows[0].attempts, 0);
+  assert.equal(memory.rows[0].cooldownUntil, undefined);
 });
 
 test('a builder route is built once, on first need; a rejected build is forgotten', async () => {

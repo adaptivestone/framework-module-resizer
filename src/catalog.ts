@@ -12,6 +12,13 @@ import type {
   PreviewScope,
 } from './types.d.ts';
 
+function invalidTaskProfile(sizeKey: string | undefined) {
+  return new ResizeSetupError(
+    `resize: profile '${sizeKey}' does not match this worker's catalog`,
+    { code: 'RESIZE_SIZE_INVALID', retryable: false },
+  );
+}
+
 export class Catalog {
   readonly profiles?: Profiles;
 
@@ -88,9 +95,10 @@ export class Catalog {
     media: MediaLike,
     scope: PreviewScope,
     variants: readonly MissingPreview[],
-  ): CompiledVariant[] {
+  ) {
     const generation = generationOf(media, scope);
     const selected = new Set<CompiledVariant>();
+    const otherRecipes = new Set<CompiledVariant>();
     for (const variant of variants) {
       if (
         variant?.sourceRevision &&
@@ -107,17 +115,26 @@ export class Catalog {
       if (
         !compiled ||
         compiled.profile !== variant.profile ||
-        compiled.recipe !== variant.recipe ||
+        typeof variant.recipe !== 'string' ||
+        !variant.recipe ||
         !variant.sourceRevision ||
         !variant.generation
       ) {
-        throw new ResizeSetupError(
-          `resize: profile '${variant?.sizeKey}' does not match this worker's catalog`,
-          { code: 'RESIZE_SIZE_INVALID', retryable: false },
-        );
+        throw invalidTaskProfile(variant?.sizeKey);
       }
-      selected.add(compiled);
+      // Mongo can merge demand across a settings change. The worker may only render
+      // an explicitly requested local recipe, regardless of the order in the task.
+      if (compiled.recipe === variant.recipe) {
+        selected.add(compiled);
+      } else {
+        otherRecipes.add(compiled);
+      }
     }
-    return [...selected];
+    const unmatched = [...otherRecipes].find((v) => !selected.has(v));
+    const mismatch = unmatched && invalidTaskProfile(unmatched.sizeKey);
+    if (mismatch && !selected.size) {
+      throw mismatch;
+    }
+    return { requested: [...selected], mismatch };
   }
 }

@@ -318,6 +318,15 @@ export class ProfileOperations {
             cell.scope,
             cell.variant,
           );
+          const fresh = result.measuredFresh?.get(identity);
+          if (fresh) {
+            results.set(cell, {
+              ...key,
+              status: 'alreadyReady',
+              preview: fresh,
+            });
+            continue;
+          }
           if (result.variantFailures.has(identity)) {
             results.set(cell, {
               ...key,

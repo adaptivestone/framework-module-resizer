@@ -566,6 +566,8 @@ interface RenderPendingArgs {
 
 interface RenderPendingResult {
   commitStatus: 'committed' | 'superseded' | 'gone';
+  // Rows proven fresh after measuring an original without stored dimensions.
+  measuredFresh?: ReadonlyMap<string, Preview>;
   // Previews this call committed.
   generated: Preview[];
   // Copies of the rows of `generated`, and of those the store left out although it holds no row of
@@ -593,6 +595,7 @@ interface RenderPendingResult {
 
 export interface InlineRenderResult {
   status: 'committed' | 'superseded' | 'gone';
+  measuredFresh?: ReadonlyMap<string, Preview>;
   created: Preview[];
   variantFailures: ReadonlyMap<string, unknown>;
 }
@@ -686,6 +689,10 @@ export class Processor {
     await this.#afterPersist(mediaId, 'resize ensure', pending, fresh);
     return {
       status: pending.commitStatus,
+      measuredFresh:
+        pending.commitStatus === 'committed'
+          ? pending.measuredFresh
+          : undefined,
       created: pending.commitStatus === 'committed' ? pending.generated : [],
       variantFailures: pending.failures,
     };
@@ -785,14 +792,12 @@ export class Processor {
       throw new ResizeNoOriginalError(task.mediaId);
     }
     const scope: PreviewScope = { resizer: name, pipeline: task.pipeline };
-    const requestedByIdentity = new Map<string, CompiledVariant>();
-    for (const preview of catalog.taskVariants(media, scope, task.previews)) {
-      const identity = catalog.identity(scope, preview);
-      if (!requestedByIdentity.has(identity)) {
-        requestedByIdentity.set(identity, preview);
-      }
-    }
-    const requested = [...requestedByIdentity.values()];
+    const generation = generationOf(media, scope);
+    const { requested, mismatch } = catalog.taskVariants(
+      media,
+      scope,
+      task.previews,
+    );
     if (requested.length === 0 && task.previews.length > 0) {
       return { requested: task.previews.length, rendered: 0 };
     }
@@ -822,7 +827,7 @@ export class Processor {
       if (!replaced) {
         throw err;
       }
-      const missing = [...requestedByIdentity.keys()];
+      const missing = requested.map((v) => catalog.identity(scope, v));
       throw new ResizeGenerateError({
         mediaId: task.mediaId,
         failed: missing.length,
@@ -877,13 +882,11 @@ export class Processor {
       );
       return { requested: requested.length, rendered: 0 };
     }
+    // A competing writer can win just one identity and fence our entire batch.
+    // Only a change of source or generation makes the remaining demand obsolete.
     if (
-      pending.commitStatus !== 'committed' ||
-      task.previews.every(
-        (variant) =>
-          variant.generation !== generationOf(refreshed, scope) ||
-          variant.sourceRevision !== refreshed.original?.sourceRevision,
-      )
+      held.sourceRevision !== refreshed.original?.sourceRevision ||
+      generation !== generationOf(refreshed, scope)
     ) {
       return { requested: requested.length, rendered: 0 };
     }
@@ -957,6 +960,10 @@ export class Processor {
         retryable: !allFinal,
         cause: failed[0],
       });
+    }
+    // Preserve compatible work before reporting an identity that has no local recipe.
+    if (mismatch) {
+      throw mismatch;
     }
     return { requested: requested.length, rendered: generated.length };
   }
@@ -1043,8 +1050,19 @@ export class Processor {
         this.#deps.config.cleanupRetentionMs) === 0 &&
       !detached?.aborted
     ) {
-      const drained = await this.drainCleanup({ mediaId });
-      undeleted.push(...drained.failed.map(({ ref }) => ref));
+      try {
+        const drained = await this.drainCleanup({ mediaId });
+        undeleted.push(...drained.failed.map(({ ref }) => ref));
+      } catch (error) {
+        // The replacement and its retirement records are already committed. A failed drain
+        // must neither turn that write into a failure nor suppress its replacement observers.
+        logNeverThrow(
+          logger,
+          `${who}: could not drain retired preview files of media ${mediaId}; pending cleanup will be retried`,
+          error,
+          'warn',
+        );
+      }
     }
     for (const row of pending.removed) {
       await hooks.runObservers('onPreviewReplaced', row, {});
@@ -1089,10 +1107,12 @@ export class Processor {
     let candidates: StorageRef[] = [];
     let written: Preview[] = [];
     let commitStatus: RenderPendingResult['commitStatus'] = 'committed';
+    let measuredFresh: ReadonlyMap<string, Preview> | undefined;
     const failures = new Map<string, unknown>();
     const finalFailures = new Set<string>();
     const nothing = (): RenderPendingResult => ({
       commitStatus,
+      measuredFresh,
       generated,
       written: [],
       failedCount,
@@ -1201,7 +1221,8 @@ export class Processor {
     );
     if (stored === undefined) {
       // Measured now, before any pixel decode: the rows signed with this size are fresh after all.
-      const fresh = catalog.freshIdentities(atStart, scope, mediaDims);
+      const fresh = catalog.splitStored(atStart, scope, mediaDims).fresh;
+      measuredFresh = fresh;
       pending = pending.filter((v) => !fresh.has(catalog.identity(scope, v)));
       if (pending.length === 0) {
         // Nothing to render, but the dimensions are recorded, so the next read proves the rows
@@ -1272,16 +1293,21 @@ export class Processor {
           { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
         );
       }
-      // A step that changed the size made a new image: every variant is planned from its pixels.
+      // A step that changed the size made a new image. A vector's decoded pixels may be denser
+      // because of a sibling profile: plan from the result's natural size, not that decode density.
       let planned = info;
       if (width !== rendered.width || height !== rendered.height) {
         planned = {
           ...info,
-          width,
-          height,
+          width: info.vector ? (width / rendered.width) * info.width : width,
+          height: info.vector
+            ? (height / rendered.height) * info.height
+            : height,
           pages: 1,
           animated: false,
-          vector: false,
+          // Keep the vector's density available to larger outputs: reduceToBox never enlarges,
+          // and must not first discard it by clamping the box to the natural size.
+          vector: info.vector === true,
         };
         plans = planVariants(planned, pending, rules);
       }
@@ -1456,6 +1482,7 @@ export class Processor {
     return {
       generated,
       commitStatus,
+      measuredFresh,
       written,
       failedCount,
       removed,

@@ -4,7 +4,8 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import { drainDeferredCleanup } from '../../cleanup.ts';
 import { generationOf, writeExpectation } from '../../helpers/mediaRevision.ts';
-import { memoryStorage } from '../../testHelpers/fakes.ts';
+import { createResizer } from '../../index.ts';
+import { memoryStorage, silentLogger } from '../../testHelpers/fakes.ts';
 import type { MediaLike, Preview } from '../../types.d.ts';
 import { MongoMediaStore } from './media.ts';
 import { resizeMediaSchemaFragment } from './mediaFragment.ts';
@@ -228,6 +229,152 @@ test('revocation expedites retained URLs of its pipeline without touching anothe
   assert.equal(
     (await store.pendingCleanup(id, scope.resizer, future, 100)).length,
     3,
+  );
+});
+
+test('a failing or still-referenced first cleanup entry does not starve later bounded drains', async () => {
+  const { id, store } = await world();
+  const now = new Date();
+  const future = new Date(now.getTime() + 60_000);
+  const entry = (id: string, key = id) => ({
+    id,
+    ...scope,
+    ref: { key },
+    notBefore: now,
+  });
+  await model().updateOne(
+    { _id: id },
+    {
+      $set: {
+        resizeCleanup: [
+          entry('first'),
+          entry('referenced', 'original'),
+          entry('second'),
+          { ...entry('future'), notBefore: future },
+          { ...entry('other'), resizer: 'other' },
+        ],
+      },
+    },
+  );
+  const { storage } = memoryStorage();
+  const attempts: string[] = [];
+  storage.delete = async (ref) => {
+    const key = (ref as { key: string }).key;
+    attempts.push(key);
+    if (key === 'first') {
+      throw new Error('unavailable');
+    }
+  };
+  const reports = [];
+  for (let i = 0; i < 4; i += 1) {
+    const before = attempts.length;
+    reports.push(
+      await drainDeferredCleanup({
+        media: new MongoMediaStore({ model: model() }),
+        storage,
+        mediaId: id,
+        resizer: scope.resizer,
+        now,
+        limit: 1,
+      }),
+    );
+    assert.ok(attempts.length - before <= 1, 'each drain respects its limit');
+  }
+  assert.deepEqual(attempts, ['first', 'second', 'first']);
+  assert.equal(reports[0].failed.length, 1);
+  assert.deepEqual(reports[1], { deleted: [], failed: [] });
+  assert.deepEqual(reports[2], { deleted: [{ key: 'second' }], failed: [] });
+  assert.deepEqual(
+    (await store.loadMedia(id))?.resizeCleanup?.map(({ id }) => id).sort(),
+    ['first', 'future', 'other', 'referenced'],
+  );
+});
+
+test('concurrent cleanup selections rotate atomically and keep unacknowledged entries', async () => {
+  const { id, store } = await world();
+  const now = new Date();
+  await model().updateOne(
+    { _id: id },
+    {
+      $set: {
+        resizeCleanup: ['a', 'b', 'c'].map((id) => ({
+          id,
+          ...scope,
+          ref: { key: id },
+          notBefore: now,
+        })),
+      },
+    },
+  );
+  const batches = await Promise.all(
+    [0, 1].map(() =>
+      new MongoMediaStore({ model: model() }).pendingCleanup(
+        id,
+        scope.resizer,
+        now,
+        1,
+      ),
+    ),
+  );
+  assert.deepEqual(
+    batches.flatMap((batch) => batch.map(({ id }) => id)).sort(),
+    ['a', 'b'],
+  );
+  assert.deepEqual(
+    (await store.pendingCleanup(id, scope.resizer, now, 1)).map(({ id }) => id),
+    ['c'],
+  );
+  assert.equal((await store.loadMedia(id))?.resizeCleanup?.length, 3);
+});
+
+test('public revoke drains current and retained URLs with the unbounded safe-integer limit', async () => {
+  const { id, store } = await world([row('current')]);
+  const future = new Date(Date.now() + 86_400_000);
+  await model().updateOne(
+    { _id: id },
+    {
+      $set: {
+        resizeCleanup: [
+          {
+            id: 'retired',
+            ...scope,
+            ref: { key: 'retired' },
+            notBefore: future,
+          },
+          {
+            id: 'other',
+            ...scope,
+            pipeline: 'other',
+            ref: { key: 'other' },
+            notBefore: future,
+          },
+        ],
+      },
+    },
+  );
+  const { storage, deleted } = memoryStorage({ withDelete: true });
+  const resizer = await createResizer({
+    name: scope.resizer,
+    storage,
+    media: store,
+    logger: silentLogger,
+    profiles: {
+      thumb: { geometry: { mode: 'width', width: 10 }, formats: ['jpeg'] },
+    },
+    pipelines: { default: {} },
+  });
+  const result = await resizer.revoke({
+    mediaId: id,
+    pipeline: scope.pipeline,
+  });
+  assert.equal(result.status, 'committed');
+  assert.deepEqual(deleted.sort(), ['current', 'retired']);
+  assert.deepEqual(result.failed, []);
+  const fresh = await store.loadMedia(id);
+  assert.equal(fresh?.previews?.length, 0);
+  assert.deepEqual(
+    fresh?.resizeCleanup?.map(({ id }) => id),
+    ['other'],
   );
 });
 

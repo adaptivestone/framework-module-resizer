@@ -91,6 +91,12 @@ export interface ClaimOptions {
 export interface FailOptions {
   signal?: AbortSignal;
   /**
+   * With `'dead'`: notify after a successful fenced write kept additional durable demand
+   * claimable instead of dead-lettering it, before resolving `true`. The callback must not
+   * throw. The core then reports this delivery as `failed`, without a dead-letter cooldown.
+   */
+  onContinued?: () => void;
+  /**
    * With `'dead'`: how long a queue with `gatesByTask` must keep the dead task as the gate, from
    * now (the core always passes the cooldown of the task's Resizer; absent counts as 0, the gate
    * opens at once). A queue without `gatesByTask` ignores it: the core holds its gate lock for the
@@ -192,7 +198,8 @@ export abstract class TaskQueue {
   /**
    * Retry later (`{ retryAt }`; on a queue with `gatesByTask` the task stays active) or give up
    * (`'dead'`, keeping `error` for inspection; such a queue keeps the dead task as the gate for
-   * `opts.cooldownMs`, see `gatesByTask`). `false` means the lease was lost.
+   * `opts.cooldownMs`, see `gatesByTask`). If additional demand is made claimable instead of
+   * dead-lettering it, call `opts.onContinued` before resolving `true`. `false`: lease lost.
    */
   abstract fail(
     task: ClaimedTask,

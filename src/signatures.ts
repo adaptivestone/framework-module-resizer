@@ -19,8 +19,8 @@ export function locatorJson(ref: StorageRef): StorageRef | undefined {
 
 // The formats whose rows sign `config.animated`, `limits.animationFrames` and the pixel budget. A
 // deliberate frozen copy of what `SharpEngine.animatedFormats` holds, not an import of it: this list
-// is part of the recipe. An engine that animates another format does not grow it, because the
-// signatures already stored for that format's rows must not change.
+// is part of the recipe. Profiles can also opt in a custom engine's animated output without
+// changing the recipes of that format's still outputs or of the built-in engine.
 const ANIMATED_FORMATS: readonly string[] = Object.freeze(['gif', 'webp']);
 
 /** The first 16 hex digits of the SHA-256 of `text`. */
@@ -76,7 +76,7 @@ export function previewOrigin(
  */
 export function encodeSignature(
   config: ResizeConfig,
-  row: { format: string; fit: boolean; version?: string },
+  row: { format: string; fit: boolean; version?: string; animated?: boolean },
   codec = config.encode.formats[row.format] ?? {},
 ): string {
   const { format, fit, version } = row;
@@ -92,21 +92,22 @@ export function encodeSignature(
         ? config.encode.flatten.background
         : null,
       resultDimension: config.limits.resultDimension,
-      animated: ANIMATED_FORMATS.includes(format)
-        ? {
-            animated: config.animated,
-            // 0.6 budgets frames per output. An older row may be a still
-            // solely because a larger sibling shared the decode.
-            ...(config.animated ? { framePolicy: 'per-size' } : {}),
-            animationFrames: config.limits.animationFrames,
-            // The budget that also caps the frames rendered, at the larger of the source's and
-            // the preview's size (framesToDecode in src/plan.ts).
-            pixelBudget: Math.min(
-              config.limits.sourcePixels,
-              config.limits.inputPixels,
-            ),
-          }
-        : null,
+      animated:
+        ANIMATED_FORMATS.includes(format) || row.animated
+          ? {
+              animated: config.animated,
+              // 0.6 budgets frames per output. An older row may be a still
+              // solely because a larger sibling shared the decode.
+              ...(config.animated ? { framePolicy: 'per-size' } : {}),
+              animationFrames: config.limits.animationFrames,
+              // The budget that also caps the frames rendered, at the larger of the source's and
+              // the preview's size (framesToDecode in src/plan.ts).
+              pixelBudget: Math.min(
+                config.limits.sourcePixels,
+                config.limits.inputPixels,
+              ),
+            }
+          : null,
       version: version ?? null,
     }),
   );
@@ -115,7 +116,7 @@ export function encodeSignature(
 /** Compatibility for stale delivery permits a change in encoder quality alone. */
 export function qualityIndependentSignature(
   config: ResizeConfig,
-  row: { format: string; fit: boolean; version?: string },
+  row: { format: string; fit: boolean; version?: string; animated?: boolean },
 ): string {
   const { quality: _quality, ...codec } =
     config.encode.formats[row.format] ?? {};
