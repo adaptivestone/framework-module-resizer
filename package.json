@@ -86,11 +86,11 @@
     }
   },
   "devDependencies": {
-    "@adaptivestone/framework": "^5.7.5",
-    "@aws-sdk/client-s3": "^3.1195.0",
-    "@aws-sdk/client-sqs": "^3.1195.0",
-    "@aws-sdk/s3-request-presigner": "^3.1195.0",
-    "@biomejs/biome": "^2.6.11",
+    "@adaptivestone/framework": "^5.7.6",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/client-sqs": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
+    "@biomejs/biome": "^2.6.12",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "express": "^5.3.0",
