@@ -59,7 +59,8 @@ export interface Original {
 
 export interface UploadOriginalOpts {
   body: Buffer | Uint8Array;
-  visibility: 'public' | 'private';
+  /** Originals are private unless explicitly made public. */
+  visibility?: 'public' | 'private';
   namespace?: string;
   // What this call accepts, within upload.*: it narrows and never widens. A key left out, or null,
   // narrows nothing. Malformed (an unknown key or an object that is not plain included), or a format
@@ -151,12 +152,12 @@ export type ProfileGeometry = { upscale?: boolean } & (
   | { mode: 'inside'; width?: number; height: number }
 );
 
-export interface ResizeProfile {
-  geometry: ProfileGeometry;
-  formats: readonly PreviewFormat[];
+export type ResizeProfile = ProfileGeometry & {
+  /** Ordered by preference for url(). Defaults to WebP. */
+  formats?: readonly PreviewFormat[];
   pipeline?: string;
   stale?: 'never' | 'same-source-and-pipeline';
-}
+};
 
 export type ProfileCatalog = Readonly<Record<string, ResizeProfile>>;
 
@@ -191,6 +192,14 @@ export type ProfileResult<Name extends string = string> = {
     }
 );
 
+/** An accepted queue task is successful, but its preview may not exist yet. */
+export interface PreviewReport<Name extends string = string> {
+  ok: boolean;
+  ready: boolean;
+  issues: Extract<ProfileResult<Name>, { reason: string }>[];
+  results: ProfileResult<Name>[];
+}
+
 /** Only profile data is exposed to a pixel step. Storage and queue keys stay internal. */
 export interface ProfileVariant {
   readonly profile: string;
@@ -218,14 +227,18 @@ export interface PictureUrls {
   mediaType?: string;
   id?: string;
   sizes: {
-    [sizeKey: string]: {
-      [format: string]: {
-        url: string;
-        contentType?: string;
-        width?: number; // the preview's real size, when its row records it
-        height?: number;
-      };
-    };
+    [sizeKey: string]:
+      | {
+          [format: string]:
+            | {
+                url: string;
+                contentType?: string;
+                width?: number; // the preview's real size, when its row records it
+                height?: number;
+              }
+            | undefined;
+        }
+      | undefined;
   };
 }
 
@@ -297,6 +310,9 @@ export interface ResizeConfig {
   /** Old URLs remain readable for this long; stores persist deferred deletes. Default 24 hours. */
   cleanupRetentionMs?: number;
 }
+
+/** Image settings supplied in code or a config file; missing nested keys take package defaults. */
+export type ResizeConfigInput = DeepPartial<ResizeConfig>;
 
 // Queue timing: a task queue's timing (MongoTaskQueue / SqsTaskQueue `timing`; in a framework host,
 // each entry of `queues` in src/config/resize.ts sets its own queue's). How long locks last is not
@@ -461,7 +477,7 @@ export interface ResizerSections<D extends DriverRegistryShape = {}> {
 // adds its `storage` and `queues` sections.
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
 export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
-  extends ResizeConfig {
+  extends ResizeConfigInput {
   mediaModelName: string; // host media model, e.g. 'File' or 'Media'
   storage?: StorageConfig | StorageSectionOf<D>; // required unless the code passes `storage`
   /**

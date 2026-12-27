@@ -1,5 +1,6 @@
 // Atomic, revision-fenced media commands through the host's Mongoose model.
 import {
+  type LoadedMedia,
   type MediaCommit,
   type MediaCommitResult,
   type MediaInvalidation,
@@ -55,25 +56,26 @@ const PREVIEWS_BEFORE: MongoMediaUpdateOptions = {
   strictQuery: false,
 };
 
-// The rows a replacement writes: the first row per identity (a row without an identity cannot be
-// de-duplicated and is kept), each without its undefined-valued keys, which the driver would store
-// as null. Only top-level keys are stripped: nested storage refs come from drivers that omit
-// absent keys.
-function uniqueRows(rows: Preview[]): Preview[] {
-  const seen = new Set<string>();
-  const unique: Preview[] = [];
+// Validate new rows once, retaining the first occurrence of each identity. The same keys
+// drive the replacement filter. Strip top-level undefined values that Mongo would store as null.
+function uniqueRows(rows: Preview[]): Map<string, Preview> {
+  const unique = new Map<string, Preview>();
   for (const row of rows) {
-    if (typeof row.identity === 'string') {
-      if (seen.has(row.identity)) {
-        continue;
-      }
-      seen.add(row.identity);
+    const identity = row?.identity;
+    if (typeof identity !== 'string' || identity.length === 0) {
+      throw new ResizeSetupError(
+        'resize: every committed preview needs a non-empty identity',
+        { code: 'RESIZE_MEDIA_ROW_NOT_KEPT' },
+      );
     }
-    unique.push(
-      Object.fromEntries(
-        Object.entries(row).filter(([, value]) => value !== undefined),
-      ) as Preview,
-    );
+    if (!unique.has(identity)) {
+      unique.set(
+        identity,
+        Object.fromEntries(
+          Object.entries(row).filter(([, value]) => value !== undefined),
+        ) as Preview,
+      );
+    }
   }
   return unique;
 }
@@ -97,17 +99,22 @@ function removedRows(
 // not seen, or was seen but not with its encodeSig; `null` matches an absent signature), and no
 // row exists of a removed identity `expected` has none of. Field operators only inside
 // `$elemMatch`: Mongoose casts a logical operator there against the root schema, so on an array of
-// Mixed or a plain array `strictQuery` would drop its paths (or throw). Nothing when there is no
-// `expected`, or no identity is removed: MongoDB refuses an empty `$nor`. Built per call: Mongoose
-// casts a filter in place.
+// Mixed or a plain array `strictQuery` would drop its paths (or throw). MongoDB refuses
+// an empty `$nor`. Build per call because Mongoose casts a filter in place.
 function fenceOf(
   remove: string[],
-  expected:
-    | Array<Pick<Preview, 'identity' | 'origin' | 'encodeSig'>>
-    | undefined,
+  expected: MediaCommit['expected']['previews'],
 ): object {
-  if (expected === undefined || remove.length === 0) {
+  if (remove.length === 0) {
     return {};
+  }
+  if (!Array.isArray(expected)) {
+    throw new ResizeSetupError(
+      'resize: commit requires the observed previews',
+      {
+        code: 'RESIZE_MEDIA_ROW_NOT_KEPT',
+      },
+    );
   }
   return {
     $nor: remove.flatMap((identity) => {
@@ -395,8 +402,23 @@ export class MongoMediaStore extends MediaStore {
     }
   }
 
-  async loadMedia(mediaId: string): Promise<MediaLike | null> {
-    return (await this.mediaModel().findById(mediaId)) as MediaLike | null;
+  async loadMedia(mediaId: string): Promise<LoadedMedia | null> {
+    const doc = (await this.mediaModel().findById(mediaId)) as
+      | (MediaLike & { isSelected?: (path: string) => boolean })
+      | null;
+    if (!doc) {
+      return null;
+    }
+    // An excluded array is not an empty array: it may hide stored rows.
+    if (
+      doc.isSelected?.('previews') === false ||
+      !Array.isArray(doc.previews)
+    ) {
+      throw new ResizeSetupError(
+        `resize: media ${mediaId} must be loaded with its previews array`,
+      );
+    }
+    return doc as LoadedMedia;
   }
 
   async commit(args: MediaCommit): Promise<MediaCommitResult> {
@@ -408,18 +430,10 @@ export class MongoMediaStore extends MediaStore {
         { code: 'RESIZE_MEDIA_REVISION_MISSING' },
       );
     }
-    if (
-      args.rows.some(
-        (row) => typeof row.identity !== 'string' || row.identity.length === 0,
-      )
-    ) {
-      throw new ResizeSetupError(
-        'resize: every committed preview needs a non-empty identity',
-        { code: 'RESIZE_MEDIA_ROW_NOT_KEPT' },
-      );
-    }
     const keys = generationKeys(expected.scope);
-    const unique = withRowIds(model, uniqueRows(args.rows));
+    const rows = uniqueRows(args.rows);
+    const remove = [...rows.keys()];
+    const unique = withRowIds(model, [...rows.values()]);
     let written = unique;
     if (model.castObject) {
       const cast = Array.from(
@@ -430,13 +444,6 @@ export class MongoMediaStore extends MediaStore {
         unique,
       );
     }
-    const remove = [
-      ...new Set(
-        args.rows.flatMap((row) =>
-          typeof row.identity === 'string' ? [row.identity] : [],
-        ),
-      ),
-    ];
     const removed = {
       $filter: {
         input: { $ifNull: ['$previews', []] },

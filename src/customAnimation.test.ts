@@ -54,12 +54,14 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   const engine = new AnimatedAvifEngine();
   const profiles = {
     animation: {
-      geometry: { mode: 'inside', width: 2 },
+      mode: 'inside',
+      width: 2,
       formats: ['avif'],
       stale: 'same-source-and-pipeline',
     },
     still: {
-      geometry: { mode: 'inside', width: 2 },
+      mode: 'inside',
+      width: 2,
       formats: ['jpeg'],
     },
   } as const satisfies ProfileCatalog;
@@ -75,7 +77,7 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   });
   const names = ['animation', 'still'] as const;
   const [first] = createdRows(
-    await world.images.ensure('m', names, { mode: 'inline' }),
+    (await world.images.ensure('m', names, { mode: 'inline' })).results,
   );
   assert.ok(first);
   assert.deepEqual(engine.frameCounts, [10]);
@@ -92,7 +94,8 @@ test('custom animated formats invalidate stored output for frame and pixel limit
       images.read(world.doc, names).map((row) => row.status),
       ['missing', 'ready'],
     );
-    const results = await images.ensure('m', names, { mode: 'inline' });
+    const results = (await images.ensure('m', names, { mode: 'inline' }))
+      .results;
     assert.deepEqual(
       results.map((row) => row.status),
       ['created', 'alreadyReady'],
@@ -129,7 +132,8 @@ test('the built-in engine signs inside profiles consistently across animation se
     const catalog = new Catalog(
       {
         thumb: {
-          geometry: { mode: 'inside', width: 200 },
+          mode: 'inside',
+          width: 200,
           formats: ['jpeg', 'webp', 'avif'],
         },
       },

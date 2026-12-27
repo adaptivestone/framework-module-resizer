@@ -110,14 +110,18 @@ test('refs survive media save/load and fresh-driver preview generation', async (
         storage: createStorage(),
         profiles: {
           thumb: {
-            geometry: { mode: 'cover', width: 8, height: 8 },
+            mode: 'cover',
+            width: 8,
+            height: 8,
             formats: ['webp'],
           },
         },
       });
-      const [result] = await worker.ensure(String(row.id), ['thumb'], {
-        mode: 'inline',
-      });
+      const [result] = (
+        await worker.ensure(String(row.id), ['thumb'], {
+          mode: 'inline',
+        })
+      ).results;
       assert.equal(result.status, 'created');
       const reloaded = (await Media.findById(
         row.id,

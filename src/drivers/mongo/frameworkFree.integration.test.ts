@@ -23,16 +23,20 @@ const bytes = await sharp({
   .toBuffer();
 const profiles = {
   small: {
-    geometry: { mode: 'inside', width: 10 },
+    mode: 'inside',
+    width: 10,
     formats: ['webp'],
     stale: 'same-source-and-pipeline',
   },
   large: {
-    geometry: { mode: 'inside', width: 30, height: 30 },
+    mode: 'inside',
+    width: 30,
+    height: 30,
     formats: ['webp'],
   },
   marked: {
-    geometry: { mode: 'inside', width: 10 },
+    mode: 'inside',
+    width: 10,
     formats: ['webp'],
     pipeline: 'watermark',
   },
@@ -152,7 +156,8 @@ test('an eager profile factory needs no Framework application or queue', async (
   docs.set('memory', file);
   assert.equal(images.read(file, ['small'])[0].status, 'missing');
   assert.equal(
-    (await images.ensure('memory', ['small'], { mode: 'inline' }))[0].status,
+    (await images.ensure('memory', ['small'], { mode: 'inline' })).results[0]
+      .status,
     'created',
   );
   const view = images.read(file, ['small'])[0];
@@ -161,7 +166,8 @@ test('an eager profile factory needs no Framework application or queue', async (
     assert.equal(view.width, 10);
   }
   assert.equal(
-    (await images.ensure('memory', ['small'], { mode: 'queue' }))[0].status,
+    (await images.ensure('memory', ['small'], { mode: 'queue' })).results[0]
+      .status,
     'alreadyReady',
   );
 });
@@ -169,13 +175,15 @@ test('an eager profile factory needs no Framework application or queue', async (
 test('Mongo drivers retain both queued profiles and the core worker commits their recipes', async () => {
   const s = await mongoWorld();
   const first = await s.images.readAndQueue(s.file, ['small']);
-  const [second] = await s.images.ensure(String(s.file.id), ['large'], {
-    mode: 'queue',
-  });
-  assert.equal(first.demand[0].status, 'accepted');
+  const [second] = (
+    await s.images.ensure(String(s.file.id), ['large'], {
+      mode: 'queue',
+    })
+  ).results;
+  assert.equal(first.results[0].status, 'accepted');
   assert.equal(second.status, 'accepted');
-  if (first.demand[0].status === 'accepted' && second.status === 'accepted') {
-    assert.equal(first.demand[0].taskId, second.taskId);
+  if (first.results[0].status === 'accepted' && second.status === 'accepted') {
+    assert.equal(first.results[0].taskId, second.taskId);
   }
   assert.equal(
     await connection.models.ResizeTask.countDocuments({ active: true }),
@@ -199,7 +207,7 @@ test('Mongo drivers retain both queued profiles and the core worker commits thei
       await s.images.ensure(String(s.file.id), ['small', 'large'], {
         mode: 'inline',
       })
-    ).map((row) => row.status),
+    ).results.map((row) => row.status),
     ['alreadyReady', 'alreadyReady'],
   );
 });
@@ -222,7 +230,7 @@ test('pipeline invalidation increments its generation and lazy demand only rebui
   );
   const lazy = await s.images.readAndQueue(snapshot, ['small', 'marked']);
   assert.deepEqual(
-    lazy.demand.map((row) => row.status),
+    lazy.results.map((row) => row.status),
     ['alreadyReady', 'accepted'],
   );
   await drain(s.images, String(s.file.id));
@@ -240,8 +248,8 @@ test('a quality-only recipe change serves opt-in stale output until an inline en
   const before = await File.findById(s.file.id).lean().orFail();
   assert.equal(images.read(before, ['small'])[0].status, 'stale');
   assert.equal(
-    (await images.ensure(String(s.file.id), ['small'], { mode: 'inline' }))[0]
-      .status,
+    (await images.ensure(String(s.file.id), ['small'], { mode: 'inline' }))
+      .results[0].status,
     'created',
   );
   const after = await File.findById(s.file.id).lean().orFail();
@@ -268,8 +276,8 @@ test('re-adoption issues a new source revision and a queued ensure rebuilds its 
   );
   assert.equal(s.images.read(file, ['small'])[0].status, 'missing');
   assert.equal(
-    (await s.images.ensure(String(file.id), ['small'], { mode: 'queue' }))[0]
-      .status,
+    (await s.images.ensure(String(file.id), ['small'], { mode: 'queue' }))
+      .results[0].status,
     'accepted',
   );
   await drain(s.images, String(file.id));
@@ -289,9 +297,11 @@ test('a bare locator without a source revision requires adoption before any rend
   const file = await File.findById(s.file.id).lean().orFail();
   assert.equal(hasOriginal(file), true);
   assert.equal(s.images.read(file, ['small'])[0].status, 'unavailable');
-  const [result] = await s.images.ensure(String(s.file.id), ['small'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await s.images.ensure(String(s.file.id), ['small'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(result.status, 'failed');
   if (result.status === 'failed') {
     assert.equal(result.reason, 'RESIZE_MEDIA_REVISION_MISSING');
@@ -320,8 +330,8 @@ test('local filesystem storage works with the same profile factory and shipped M
     });
     const file = await File.create({ original });
     assert.equal(
-      (await images.ensure(String(file.id), ['small'], { mode: 'inline' }))[0]
-        .status,
+      (await images.ensure(String(file.id), ['small'], { mode: 'inline' }))
+        .results[0].status,
       'created',
     );
     const read = images.read(await File.findById(file.id).lean().orFail(), [

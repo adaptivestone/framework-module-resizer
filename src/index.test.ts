@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import * as drivers from './drivers.ts';
 import * as api from './index.ts';
+import * as pipeline from './pipeline.ts';
+import * as testing from './testing.ts';
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -13,35 +16,12 @@ const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 // re-exports (contract interfaces, TResizeTask, types.d.ts) are erased and never appear here.
 const EXPECTED_VALUE_EXPORTS = [
   'Resizer',
-  'ResizeConfigError',
   'ResizeError',
-  'ResizeGenerateError',
-  'ResizeMediaError',
-  'ResizeNoOriginalError',
-  'ResizeOriginalError',
-  'ResizeSecurityError',
-  'ResizeSetupError',
-  'ResizeStorageError',
-  'formatPictureUrls',
+  'createResizer',
   'getResizer',
   'hasOriginal',
-  'LockStore',
-  'MediaStore',
-  'ResizeStorage',
-  'rasterToSharp',
-  'ImageEngine',
-  'SharpEngine',
-  'SourceDecoder',
-  'resetResizerForTests',
+  'formatPictureUrls',
   'runWorker',
-  'sharpToRaster',
-  'TaskQueue',
-  'RoutingTaskQueue',
-  'carrierOf',
-  'createResizer',
-  'LogMetrics',
-  'NoopMetrics',
-  'ResizeMetrics',
 ];
 
 // Drivers are SUBPATH-ONLY (the uniform rule 02 · §6) — they must NEVER appear on the main entry.
@@ -59,7 +39,7 @@ const DRIVER_NAMES = [
   'ResizeWorker',
   'runResizeWorker',
   'FrameworkResizer',
-  // Push delivery lives at …/lambda.js.
+  // Removed experimental push handler.
   'createSqsHandler',
 ];
 
@@ -74,17 +54,17 @@ describe('public API surface (src/index.ts)', () => {
   });
 
   test('the classes are constructors (function with a prototype)', () => {
-    for (const name of [
-      'Resizer',
-      'ResizeStorage',
-      'MediaStore',
-      'LockStore',
-      'TaskQueue',
-      'SourceDecoder',
-      'ImageEngine',
-      'SharpEngine',
+    for (const v of [
+      api.Resizer,
+      drivers.ResizeStorage,
+      drivers.MediaStore,
+      drivers.LockStore,
+      drivers.TaskQueue,
+      drivers.SourceDecoder,
+      drivers.ImageEngine,
+      drivers.SharpEngine,
     ]) {
-      const v = asRecord[name];
+      const name = v.name;
       assert.equal(typeof v, 'function', `${name} should be a class/function`);
       assert.ok(
         (v as { prototype?: unknown }).prototype,
@@ -97,12 +77,9 @@ describe('public API surface (src/index.ts)', () => {
     for (const name of [
       'createResizer',
       'getResizer',
-      'resetResizerForTests',
       'runWorker',
       'hasOriginal',
       'formatPictureUrls',
-      'rasterToSharp',
-      'sharpToRaster',
     ]) {
       assert.equal(
         typeof asRecord[name],
@@ -110,6 +87,12 @@ describe('public API surface (src/index.ts)', () => {
         `${name} should be a function`,
       );
     }
+  });
+
+  test('extension helpers and test reset live outside the application API', () => {
+    assert.equal(typeof testing.resetResizerForTests, 'function');
+    assert.equal(typeof pipeline.rasterToSharp, 'function');
+    assert.equal(typeof pipeline.sharpToRaster, 'function');
   });
 
   test('raw sizes, legacy operations and unguarded media writes are absent', () => {

@@ -61,7 +61,10 @@ export interface ClaimedTask extends LeasedTask {
  *   unioned into an active task;
  * - `in-flight`: only from a queue with `gatesByTask`: an active task of this Resizer, media,
  *   pipeline and queue exists, so nothing was stored. Give its `taskId` whenever the queue knows
- *   it (dispatch confirms variants through it; an `in-flight` without an id is logged once);
+ *   it (an `in-flight` without an id is logged once). Optional `previews`, with a non-empty
+ *   `taskId`, is the COMPLETE canonical payload read from that pending or processing active
+ *   task, with the same consistency as `findActive`. Dispatch matches that snapshot instead of
+ *   reading the task again. Omit it for a dead task holding the gate during cooldown;
  * - `unconfirmed`: the queue cannot say whether the task was stored (a write error, a response
  *   lost after the write). The core counts nothing as queued: the read path logs it (once, until
  *   an add is confirmed again) and queues nothing more, and queued ensure reports the variants with
@@ -74,7 +77,7 @@ export interface ClaimedTask extends LeasedTask {
  */
 export type TaskAddResult =
   | { status: 'added'; taskId: string }
-  | { status: 'in-flight'; taskId?: string }
+  | { status: 'in-flight'; taskId?: string; previews?: MissingPreview[] }
   | { status: 'unconfirmed'; retryable?: false; causeCode?: string };
 
 /** Options for `claim()`. */
@@ -128,8 +131,9 @@ export abstract class TaskQueue {
    *   active one (the dead one stops being the gate). A queue that keeps a dead task active
    *   blocks its media for good;
    * - while a task is active, `add()` retains additional canonical payloads and reports `added`;
-   *   identical demand reports `in-flight` with its id. A claimed payload is a snapshot: additional
-   *   demand must survive completion of that delivery and become claimable without another read;
+   *   identical demand reports `in-flight` with its id and may include its complete payload.
+   *   A claimed payload is a snapshot: additional demand must survive completion of that delivery
+   *   and become claimable without another read;
    * - `findActive` returns the active task while it is pending or processing, and `[]` while a
    *   dead one cools down.
    *
@@ -223,8 +227,8 @@ export abstract class TaskQueue {
    * Optional: the active tasks (pending or processing) of this Resizer, media, pipeline and
    * queue, each with the previews it covers; `[]` when there are none. A queue with `gatesByTask`
    * returns at most one, and `[]` while a dead task holds the gate. The Dispatcher reads it only
-   * after an `in-flight` add: dispatch then accepts the variants the active task holds. Omit when
-   * tasks can't be queried (e.g. SQS).
+   * after an `in-flight` add without a payload snapshot: dispatch then accepts the variants the
+   * active task holds. Omit when tasks can't be queried (e.g. SQS).
    */
   findActive?(
     query: {

@@ -11,7 +11,7 @@ export function formatPictureUrls(
   // Group in Maps so caller-provided keys never resolve inherited properties.
   const sizes = new Map<
     string,
-    Map<string, PictureUrls['sizes'][string][string]>
+    Map<string, NonNullable<NonNullable<PictureUrls['sizes'][string]>[string]>>
   >();
   for (const entry of view) {
     if (entry.status !== 'ready' && entry.status !== 'stale') {

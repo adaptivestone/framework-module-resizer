@@ -6,8 +6,7 @@ import type {
 
 // The core defaults for a plain `new Resizer()`, pure data: the default export is the image config
 // (what `new Resizer({ config })` takes), `defaultQueueOptions` fills a task queue's missing timing
-// and `defaultCoordination` a Resizer's missing coordination. Framework hosts import
-// `defaultFrameworkResizeConfig` and `defaultWorkerOptions` from …/framework.js instead.
+// and `defaultCoordination` a Resizer's missing coordination. Framework hosts need only supply overrides.
 const defaultResizeConfig: ResizeConfig = {
   upload: {
     maxBytes: 25 * 1024 * 1024,

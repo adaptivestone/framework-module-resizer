@@ -1,10 +1,12 @@
 # Rendering profiles
 
 ```ts
-geometry: { mode: 'cover', width: 360, height: 270 }
-geometry: { mode: 'inside', width: 1200, height: 800 }
-geometry: { mode: 'inside', width: 620 }
-geometry: { mode: 'inside', height: 400 }
+const profiles = {
+  card: { mode: 'cover', width: 360, height: 270 },
+  gallery: { mode: 'inside', width: 1200, height: 800 },
+  column: { mode: 'inside', width: 620 },
+  strip: { mode: 'inside', height: 400 },
+} as const;
 ```
 
 Use `cover` for a centre crop that fills the frame and `inside` to preserve the

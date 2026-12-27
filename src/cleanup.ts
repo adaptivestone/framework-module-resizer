@@ -127,17 +127,9 @@ export async function deleteUnreferenced(
   }
   let toDelete = candidates;
   if (fresh !== null) {
-    // The refs the media still names: its original and the rows of every Resizer and pipeline.
-    const named = new Set<string>();
+    let named: Set<string>;
     try {
-      for (const ref of [
-        fresh.original?.storageRef,
-        ...(fresh.previews ?? []).map((row) => row?.storageRef),
-      ]) {
-        if (ref !== null && ref !== undefined) {
-          named.add(refText(ref));
-        }
-      }
+      named = referencedFiles(fresh);
     } catch (error) {
       return keep(
         `a preview row or the original of media ${mediaId} has a storage ref that cannot be read`,
@@ -253,15 +245,7 @@ export async function drainDeferredCleanup(args: {
     return { deleted: [], failed: [] };
   }
   const fresh = await args.media.loadMedia(args.mediaId);
-  const named = new Set<string>();
-  for (const ref of [
-    fresh?.original?.storageRef,
-    ...(fresh?.previews ?? []).map((row) => row?.storageRef),
-  ]) {
-    if (ref != null) {
-      named.add(refText(ref));
-    }
-  }
+  const named = referencedFiles(fresh);
   const candidates = due.filter((entry) => {
     const key = refKey(entry.ref);
     return key !== undefined && !named.has(key);
@@ -278,4 +262,19 @@ export async function drainDeferredCleanup(args: {
       .map((entry) => entry.id),
   );
   return result;
+}
+
+// Include the original and every resizer and pipeline. An unreadable reference must stop
+// deletion. The caller chooses whether to log and keep the files or propagate the error.
+function referencedFiles(media: MediaLike | null): Set<string> {
+  const named = new Set<string>();
+  for (const ref of [
+    media?.original?.storageRef,
+    ...(media?.previews ?? []).map((row) => row?.storageRef),
+  ]) {
+    if (ref != null) {
+      named.add(refText(ref));
+    }
+  }
+  return named;
 }

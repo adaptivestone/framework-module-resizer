@@ -43,7 +43,8 @@ test('custom engine startup receives every selected profile encoder and validate
   await profileWorld({
     profiles: {
       card: {
-        geometry: { mode: 'inside', width: 20 },
+        mode: 'inside',
+        width: 20,
         formats: ['jpeg', 'webp'],
       },
     },
@@ -80,7 +81,7 @@ test('a profile format must have an encoder entry', async () => {
   await assert.rejects(
     profileWorld({
       profiles: {
-        card: { geometry: { mode: 'inside', width: 20 }, formats: ['jpeg'] },
+        card: { mode: 'inside', width: 20, formats: ['jpeg'] },
       },
       config: { encode: { formats: { webp: {} } } },
     }),
@@ -97,7 +98,7 @@ for (const [format, options] of [
     await assert.rejects(
       profileWorld({
         profiles: {
-          card: { geometry: { mode: 'inside', width: 20 }, formats: [format] },
+          card: { mode: 'inside', width: 20, formats: [format] },
         },
         config: { encode: { formats: { [format]: options } } },
       }),
@@ -113,7 +114,7 @@ test('only selected profile formats are passed to engine verification', async ()
   const checks: string[][] = [];
   await profileWorld({
     profiles: {
-      card: { geometry: { mode: 'inside', width: 20 }, formats: ['webp'] },
+      card: { mode: 'inside', width: 20, formats: ['webp'] },
     },
     engine: engineOf({
       formats: ['webp'],
@@ -140,7 +141,7 @@ test('an upload-only instance probes no encoders and a jpg typo suggests a safe 
   await assert.rejects(
     profileWorld({
       profiles: {
-        card: { geometry: { mode: 'inside', width: 50 }, formats: ['jpg'] },
+        card: { mode: 'inside', width: 50, formats: ['jpg'] },
       },
     }),
     /jpeg.*encode.flatten.formats/,
@@ -162,7 +163,7 @@ test('JPEG aliases use their own encoder and flatten settings', async () => {
     const world = await profileWorld({
       body,
       profiles: {
-        card: { geometry: { mode: 'inside', width: 20 }, formats: ['jpg'] },
+        card: { mode: 'inside', width: 20, formats: ['jpg'] },
       },
       config: {
         encode: {
@@ -172,7 +173,7 @@ test('JPEG aliases use their own encoder and flatten settings', async () => {
       },
     });
     const [row] = createdRows(
-      await world.images.ensure('m', ['card'], { mode: 'inline' }),
+      (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
     );
     assert.equal(row.format, 'jpg');
     assert.equal(row.contentType, 'image/jpeg');

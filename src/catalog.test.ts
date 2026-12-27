@@ -11,7 +11,9 @@ const scope = { resizer: 'default', pipeline: 'default' };
 const catalog = new Catalog(
   {
     card: {
-      geometry: { mode: 'cover', width: 360, height: 270 },
+      mode: 'cover',
+      width: 360,
+      height: 270,
       formats: ['webp'],
     },
   },
@@ -144,7 +146,9 @@ test('unchanged 0.6.1 cover and inside profiles reuse rows and accept queued rec
     const next = new Catalog(
       {
         card: {
-          geometry: { mode, width: 360, height: 270 },
+          mode,
+          width: 360,
+          height: 270,
           formats: ['webp'],
         },
       },
@@ -168,7 +172,7 @@ test('one-sided inside profiles reject jobs made with the old sharpening rules',
     [{ height: 270 }, '4799e13f0e265183'],
   ] as const) {
     const next = new Catalog(
-      { card: { geometry: { mode: 'inside', ...bounds }, formats: ['webp'] } },
+      { card: { mode: 'inside', ...bounds, formats: ['webp'] } },
       makeImageConfig(),
       new PipelineRegistry(),
       new SharpEngine(),

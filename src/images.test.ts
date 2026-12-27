@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  DEFAULT_SCOPE,
   getPreviewIdentity,
   hasOriginal,
   previewScope,
@@ -9,6 +8,8 @@ import {
   storedPreviewRows,
 } from './images.ts';
 import type { MediaLike, Preview } from './types.d.ts';
+
+const DEFAULT_SCOPE = { resizer: 'default', pipeline: 'default' };
 
 test('hasOriginal requires a stored locator and accepts valid falsy scalar locators', () => {
   for (const media of [

@@ -18,7 +18,9 @@ const photo = async (width = 200, height = 100) =>
     .toBuffer();
 const profiles = {
   card: {
-    geometry: { mode: 'inside', width: 100, height: 50 },
+    mode: 'inside',
+    width: 100,
+    height: 50,
     formats: ['jpeg', 'webp'],
   },
 } as const satisfies ProfileCatalog;
@@ -106,7 +108,7 @@ test('steps run sequentially and may explicitly resize their own output', async 
     },
   });
   const [row] = createdRows(
-    await world.images.ensure('m', ['preview'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['preview'], { mode: 'inline' })).results,
   );
   assert.deepEqual(order, ['first', 'second']);
   assert.deepEqual([row.actualWidth, row.actualHeight], [12, 9]);
@@ -143,7 +145,7 @@ test('beforeSteps run once and their geometry is used to plan every named output
     },
   });
   const rows = createdRows(
-    await world.images.ensure('m', ['card'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
   );
   assert.equal(before, 1);
   assert.deepEqual(seen, [50, 50]);
@@ -169,9 +171,11 @@ for (const [name, output] of [
       body: await photo(),
       pipelines: { default: { steps: [() => output as never] } },
     });
-    const [result] = await world.images.ensure('m', ['preview'], {
-      mode: 'inline',
-    });
+    const [result] = (
+      await world.images.ensure('m', ['preview'], {
+        mode: 'inline',
+      })
+    ).results;
     assert.equal(
       result.status === 'failed' && result.reason,
       'RESIZE_PIPELINE_STEP_INVALID',
@@ -191,7 +195,7 @@ test('transparency added by a step is flattened according to the requested encod
     },
   });
   const rows = createdRows(
-    await world.images.ensure('m', ['card'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
   );
   for (const row of rows) {
     const bytes = world.files.get(refKey(row.storageRef));
@@ -207,11 +211,15 @@ test('a slow Sharp step is bounded while a different named output can succeed', 
     body: await photo(2000, 1000),
     profiles: {
       large: {
-        geometry: { mode: 'inside', width: 2000, height: 1000 },
+        mode: 'inside',
+        width: 2000,
+        height: 1000,
         formats: ['webp'],
       },
       small: {
-        geometry: { mode: 'inside', width: 40, height: 20 },
+        mode: 'inside',
+        width: 40,
+        height: 20,
         formats: ['webp'],
       },
     },
@@ -232,9 +240,11 @@ test('a slow Sharp step is bounded while a different named output can succeed', 
       },
     },
   });
-  const result = await world.images.ensure('m', ['large', 'small'], {
-    mode: 'inline',
-  });
+  const result = (
+    await world.images.ensure('m', ['large', 'small'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.deepEqual(statuses(result), ['failed', 'created']);
   assert.ok(warnings.some((value) => /timeout/.test(String(value))));
 });
@@ -244,7 +254,9 @@ test('a second Sharp chain in a step retains its processing timeout', async () =
     body: await photo(2000, 1000),
     profiles: {
       large: {
-        geometry: { mode: 'inside', width: 2000, height: 1000 },
+        mode: 'inside',
+        width: 2000,
+        height: 1000,
         formats: ['webp'],
       },
     },
@@ -261,7 +273,9 @@ test('a second Sharp chain in a step retains its processing timeout', async () =
     },
   });
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['large'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['large'], { mode: 'inline' })).results,
+    ),
     ['failed'],
   );
 });

@@ -125,7 +125,7 @@ function schemaError(model: TaskModel): ResizeSetupError | undefined {
   const error =
     missing.length > 0
       ? new ResizeSetupError(
-          `resize: the ResizeTask model has no ${missing.join(', ')} field(s), so Mongoose would drop them from every task — delete src/models/ResizeTask.ts and re-run npx --no -- resize-scaffold (add --eject for a full editable model); for a hand-written model, port the fields from resizeTaskFields()`,
+          `resize: the ResizeTask model has no ${missing.join(', ')} field(s), so Mongoose would drop them from every task — delete src/models/ResizeTask.ts and re-run npx --no -- resize-scaffold; for a hand-written model, port the fields from resizeTaskFields()`,
           { code: 'RESIZE_MONGO_MODEL_OUTDATED' },
         )
       : null;
@@ -307,11 +307,8 @@ export class MongoTaskQueue extends TaskQueue {
           const now = new Date();
           if (!canTakeOver(active, now)) {
             if (active.status === 'pending' || active.status === 'processing') {
-              const held = new Set(
-                canonicalizeVariants(active.previews ?? []).map((v) =>
-                  JSON.stringify(v),
-                ),
-              );
+              const previews = canonicalizeVariants(active.previews ?? []);
+              const held = new Set(previews.map((v) => JSON.stringify(v)));
               const additional = canonicalizeVariants(task.previews).filter(
                 (v) => !held.has(JSON.stringify(v)),
               );
@@ -337,6 +334,13 @@ export class MongoTaskQueue extends TaskQueue {
                 }
                 return { status: 'added', taskId: String(active._id) };
               }
+              // The primary read already observed the complete runnable payload. Dispatch uses
+              // the same conflict checks as findActive, without reading this row a second time.
+              return {
+                status: 'in-flight',
+                taskId: String(active._id),
+                previews,
+              };
             }
             return { status: 'in-flight', taskId: String(active._id) };
           }

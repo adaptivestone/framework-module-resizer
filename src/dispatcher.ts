@@ -109,7 +109,7 @@ type AddOutcome =
 type DispatchOutcome =
   | Exclude<AddOutcome, { status: 'in-flight' }>
   // Another task holds the gate; `carrier` is the backend to ask which variants it holds.
-  | { status: 'in-flight'; taskId?: string; carrier: TaskQueue }
+  | (Extract<TaskAddResult, { status: 'in-flight' }> & { carrier: TaskQueue })
   // Nothing carries the request's queue; `reason`, when the name's backend is unavailable.
   | { status: 'not-served'; reason: UnavailableReason | undefined }
   | { status: 'route-failed'; error: unknown } // the backend of the request's queue failed to build
@@ -176,7 +176,7 @@ function routeFailureIssue(error: unknown): Omit<EnqueueIssue, 'previews'> {
 }
 
 const TASK_ADD_RESULT =
-  "TaskAddResult ({ status: 'added', taskId } | { status: 'in-flight', taskId? } | { status: 'unconfirmed' })";
+  "TaskAddResult ({ status: 'added', taskId } | { status: 'in-flight', taskId?, previews? } | { status: 'unconfirmed' })";
 
 /** True for a result in one of the TaskAddResult shapes; an added task needs a non-empty id. */
 function isTaskAddResult(result: unknown): result is TaskAddResult {
@@ -190,7 +190,17 @@ function isTaskAddResult(result: unknown): result is TaskAddResult {
       result.taskId.length > 0
     );
   }
-  return result.status === 'in-flight' || result.status === 'unconfirmed';
+  if (result.status === 'in-flight') {
+    return (
+      !('previews' in result) ||
+      result.previews === undefined ||
+      ('taskId' in result &&
+        typeof result.taskId === 'string' &&
+        result.taskId.trim().length > 0 &&
+        Array.isArray(result.previews))
+    );
+  }
+  return result.status === 'unconfirmed';
 }
 
 /** Queues missing variants for one Resizer. */
@@ -279,6 +289,11 @@ export class Dispatcher {
           requested,
           conflicts,
           issues,
+          outcome.carrier.gatesByTask &&
+            outcome.taskId !== undefined &&
+            outcome.previews !== undefined
+            ? { taskId: outcome.taskId, previews: outcome.previews }
+            : undefined,
         );
       case 'unconfirmed':
         return failed({
@@ -352,8 +367,8 @@ export class Dispatcher {
    *   that time; otherwise the lock lapses and a later read queues the task, unless the add was
    *   `unconfirmed` with `retryable: false`: calling again cannot help until someone fixes what
    *   `causeCode` names.
-   * An `in-flight` outcome carries the carrier, which ensure asks for the active task. Never
-   * rejects.
+   * An `in-flight` outcome carries the carrier, which ensure asks for the active task unless add
+   * supplied its complete runnable payload. Never rejects.
    */
   async #dispatch(
     req: DispatchRequest,
@@ -437,7 +452,7 @@ export class Dispatcher {
       pipeline: req.pipeline,
       previews: canonicalizeVariants(variants),
     };
-    // An in-flight add names the carrier, so ensure asks it which variants the active task holds.
+    // An in-flight add names the carrier, for confirmation when it supplied no payload snapshot.
     const routed = (outcome: AddOutcome): DispatchOutcome =>
       outcome.status === 'in-flight' ? { ...outcome, carrier } : outcome;
     if (carrier.gatesByTask) {
@@ -561,7 +576,8 @@ export class Dispatcher {
    * payload, with that task as their receipt. A requested identity for which the active task holds
    * two payloads is a conflict; the rest wait for the active task (RESIZE_TASK_IN_FLIGHT). The
    * carrier of the request's queue is asked, not a router over it. Without its findActive, or
-   * when it finds no active task (a dead one that is cooling down), nothing is accepted.
+   * when it finds no active task (a dead one that is cooling down), nothing is accepted. A complete
+   * snapshot from add uses the same matching below without another read.
    */
   async #confirmActive(
     carrier: TaskQueue,
@@ -569,6 +585,7 @@ export class Dispatcher {
     requested: MissingPreview[],
     conflicts: MissingPreview[],
     issues: EnqueueIssue[],
+    snapshot?: EnqueueReceipt,
   ): Promise<ConfirmedEnqueueResult> {
     const { name, logger } = this.#deps;
     const { mediaId, pipeline, queue } = req;
@@ -578,9 +595,9 @@ export class Dispatcher {
     );
     const receipts: EnqueueReceipt[] = [];
     const receiptConflicts = new Map<string, MissingPreview>();
-    if (carrier.findActive) {
+    let active = snapshot ? [snapshot] : undefined;
+    if (active === undefined && carrier.findActive) {
       const findActive = carrier.findActive.bind(carrier);
-      let active: EnqueueReceipt[];
       try {
         const budget = this.#deps.timingOf(req.queue).enqueueTimeoutMs ?? 250;
         active = await queueIo(budget, (signal) =>
@@ -615,6 +632,8 @@ export class Dispatcher {
           ],
         };
       }
+    }
+    if (active) {
       const unresolvedByPayload = new Map(
         [...unresolved].map(([identity, preview]) => [
           variantPayloadKey(preview),

@@ -1,7 +1,7 @@
 // The config a Resizer is built from: its image settings, which merge over the package defaults
 // key by key, and its sections, each read through the driver registered under its `driver` name.
 import type { DriverRegistry } from '../contracts/drivers.ts';
-import type { DeepPartial, ResizeConfig, ResizerSections } from '../types.d.ts';
+import type { ResizeConfigInput, ResizerSections } from '../types.d.ts';
 
 /**
  * A Resizer's config: any image setting (missing ones take the package defaults; arrays and
@@ -9,5 +9,5 @@ import type { DeepPartial, ResizeConfig, ResizerSections } from '../types.d.ts';
  * drivers: each adds its `storage`, `database` and `queues` sections to the built-in ones.
  */
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
-export type ResizerConfig<D extends DriverRegistry = {}> =
-  DeepPartial<ResizeConfig> & ResizerSections<D>;
+export type ResizerConfig<D extends DriverRegistry = {}> = ResizeConfigInput &
+  ResizerSections<D>;

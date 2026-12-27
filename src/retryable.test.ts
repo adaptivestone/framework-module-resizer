@@ -12,6 +12,7 @@ import sharp from 'sharp';
 import { Catalog } from './catalog.ts';
 import defaultResizeConfig from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
+import type { LoadedMedia } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { createDecoderSet, DecoderSet } from './decoderSet.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
@@ -177,7 +178,7 @@ const renderInline = async (
 };
 // deleteMedia() of media m, whose document the load finds or not, on a storage with or without
 // delete().
-const deleteMedia = (stored: MediaLike | null, withDelete = true) =>
+const deleteMedia = (stored: LoadedMedia | null, withDelete = true) =>
   new Resizer({
     name: `r${++names}`,
     register: false,
@@ -584,7 +585,11 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   ],
   // deleteMedia(), outside the task path. true: a call after the document is deleted succeeds;
   // false: the same storage never gains delete().
-  ['RESIZE_MEDIA_STILL_EXISTS', true, () => deleteMedia({ id: 'm' })],
+  [
+    'RESIZE_MEDIA_STILL_EXISTS',
+    true,
+    () => deleteMedia({ id: 'm', previews: [] }),
+  ],
   ['RESIZE_STORAGE_DELETE_MISSING', false, () => deleteMedia(null, false)],
 ];
 for (const [code, retryable, trigger] of rows) {
@@ -647,6 +652,7 @@ const elsewhere: [code: string, retryable: boolean, file: string][] = [
   ['RESIZE_SVG_PUBLIC_PREVIEW', true, 'render.test.ts'], // a custom engine's output: a deploy can fix it
   ['RESIZE_ENGINE_INVALID', true, 'render.test.ts'],
   ['RESIZE_PREVIEW_STORAGE_REF_INVALID', true, 'processor.test.ts'],
+  ['RESIZE_MEDIA_CLEANUP_INVALID', false, 'deleteMedia.test.ts'],
   ['RESIZE_MEDIA_COMMIT_RESULT_INVALID', false, 'processor.test.ts'],
   // The one exception to "a deploy included" (design C1): a deploy that fixes the store would help,
   // but every retry until then costs a render, an upload and an orphaned file.
@@ -681,7 +687,6 @@ const NOT_READ = [
   'RESIZE_CONFIG_UPLOAD_FORMATS_INVALID',
   'RESIZE_CONFIG_UPLOAD_INVALID',
   'RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID',
-  'RESIZE_DELIVERY_UNSUPPORTED',
   'RESIZE_DRIVER_CONFLICT',
   'RESIZE_DRIVER_INVALID',
   'RESIZE_DUPLICATE_RESIZER',
@@ -711,7 +716,6 @@ const NOT_READ = [
   'RESIZE_QUEUE_NOT_SERVED',
   'RESIZE_QUEUE_ROUTES_INVALID',
   'RESIZE_QUEUE_SHARED_RESIZER_UNLISTED',
-  'RESIZE_SQS_EVENT_INVALID',
   'RESIZE_SQS_QUEUE_UNKNOWN',
   'RESIZE_SQS_QUEUE_URL_REQUIRED',
   'RESIZE_STORAGE_REQUIRED',

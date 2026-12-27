@@ -20,7 +20,7 @@ import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
 
 const profiles = {
-  thumb: { geometry: { mode: 'inside' as const, width: 8 }, formats: ['webp'] },
+  thumb: { mode: 'inside' as const, width: 8, formats: ['webp'] },
 };
 
 const DISABLED =

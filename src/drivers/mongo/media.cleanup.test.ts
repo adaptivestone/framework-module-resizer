@@ -7,7 +7,7 @@ test('cleanup selection needs no rotation write when the complete due batch fits
   const due = { id: 'due', resizer: 'r', ref: { key: 'old' }, notBefore: now };
   const media = new MongoMediaStore({
     model: {
-      findById: async () => ({ resizeCleanup: [due] }),
+      findById: async () => ({ previews: [], resizeCleanup: [due] }),
       findOneAndUpdate: async () => {
         assert.fail('a complete batch needs no rotation write');
       },

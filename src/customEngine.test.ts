@@ -25,11 +25,14 @@ const source = (rgba = [200, 30, 90, 128]) => {
 };
 const profiles = {
   card: {
-    geometry: { mode: 'inside' as const, width: 32 },
+    mode: 'inside' as const,
+    width: 32,
     formats: ['jpeg', 'webp'],
   },
   avatar: {
-    geometry: { mode: 'cover' as const, width: 16, height: 16 },
+    mode: 'cover' as const,
+    width: 16,
+    height: 16,
     formats: ['webp'],
   },
 };
@@ -43,7 +46,8 @@ test('a custom engine writes the actual geometry declared by each profile', asyn
     decoders: [new FakePngDecoder()],
   });
   const rows = createdRows(
-    await world.images.ensure('m', ['card', 'avatar'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card', 'avatar'], { mode: 'inline' }))
+      .results,
   );
   assert.equal(rows.length, 3);
   for (const row of rows) {
@@ -109,7 +113,7 @@ test('a custom premultiplied resize result reaches the encoder as straight alpha
     decoders: [new FakePngDecoder()],
   });
   const rows = createdRows(
-    await world.images.ensure('m', ['avatar'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['avatar'], { mode: 'inline' })).results,
   );
   const bytes = world.files.get(refKey(rows[0].storageRef));
   assert.ok(bytes);
@@ -130,7 +134,9 @@ test('queued delivery uses the injected engine rather than Sharp resize or encod
     queue,
   });
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['avatar'], { mode: 'queue' })),
+    statuses(
+      (await world.images.ensure('m', ['avatar'], { mode: 'queue' })).results,
+    ),
     ['accepted'],
   );
   const task = await queue.claim('default', 60000);

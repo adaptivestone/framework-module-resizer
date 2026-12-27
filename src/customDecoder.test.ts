@@ -18,11 +18,15 @@ const red: [number, number, number] = [200, 30, 30];
 const pdf = fakePdf(300, 200, red);
 const profiles = {
   card: {
-    geometry: { mode: 'inside' as const, width: 150, height: 100 },
+    mode: 'inside' as const,
+    width: 150,
+    height: 100,
     formats: ['jpeg', 'webp'],
   },
   square: {
-    geometry: { mode: 'cover' as const, width: 60, height: 60 },
+    mode: 'cover' as const,
+    width: 60,
+    height: 60,
     formats: ['webp'],
   },
 };
@@ -47,7 +51,8 @@ test('a private PDF original renders every profile through the host decoder', as
     pdf,
   );
   const rows = createdRows(
-    await world.images.ensure('m', ['card', 'square'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card', 'square'], { mode: 'inline' }))
+      .results,
   );
   assert.equal(rows.length, 3);
   assert.equal(decoder.renders.length, 1);
@@ -77,7 +82,9 @@ test('queued delivery uses the same host decoder and authoritative profile geome
     queue,
   });
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['square'], { mode: 'queue' })),
+    statuses(
+      (await world.images.ensure('m', ['square'], { mode: 'queue' })).results,
+    ),
     ['accepted'],
   );
   const task = await queue.claim('default', 60000);
@@ -136,9 +143,11 @@ test('a worker without the source decoder reports a retryable missing decoder re
   const other = await profileWorld({ profiles });
   other.doc.original = world.doc.original;
   other.storage.download = async () => pdf;
-  const [result] = await other.images.ensure('m', ['square'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await other.images.ensure('m', ['square'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_DECODER_MISSING',
@@ -184,9 +193,11 @@ test('an invalid decoder raster is diagnosed before its bytes reach the engine',
     decoders: [decoder],
     config,
   });
-  const [result] = await world.images.ensure('m', ['square'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['square'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_DECODER_INVALID',

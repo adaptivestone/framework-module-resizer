@@ -4,7 +4,7 @@ import type { QueueTimingOptions, ResizeLogger } from '../../types.d.ts';
 import { MongoLockStore } from './locks.ts';
 import { type MongoMediaModel, MongoMediaStore } from './media.ts';
 import { createResizeModels } from './models.ts';
-import { MongoTaskQueue } from './taskQueue.ts';
+import { MongoTaskQueue, type MongoTaskQueueOptions } from './taskQueue.ts';
 
 export interface MongoPartsOptions {
   mediaModel: MongoMediaModel; // the host media model (its schema spreads resizeMediaSchemaFragment)
@@ -29,20 +29,28 @@ export function mongoParts(
   connection: any,
   opts: MongoPartsOptions,
 ): MongoParts {
-  const { ResizeTask, ResizeLock } = createResizeModels(connection, {
-    ...(opts.mediaModel.modelName
-      ? { mediaModelName: opts.mediaModel.modelName }
-      : {}),
-  });
+  const { media, locks, taskQueue } = mongoStores(connection, opts.mediaModel);
   return {
-    media: new MongoMediaStore({
-      model: opts.mediaModel,
-    }),
+    media,
+    locks,
+    tasks: taskQueue({ timing: opts.timing, logger: opts.logger }),
+  };
+}
+
+// Both constructors use the same registered models. The factory can defer the queue and
+// pass routing options, while mongoParts returns a concrete queue immediately.
+export function mongoStores(
+  connection: Parameters<typeof createResizeModels>[0],
+  mediaModel: MongoMediaModel,
+) {
+  const { ResizeTask, ResizeLock } = createResizeModels(
+    connection,
+    mediaModel.modelName ? { mediaModelName: mediaModel.modelName } : {},
+  );
+  return {
+    media: new MongoMediaStore({ model: mediaModel }),
     locks: new MongoLockStore({ model: ResizeLock }),
-    tasks: new MongoTaskQueue({
-      model: ResizeTask,
-      ...(opts.timing ? { timing: opts.timing } : {}),
-      ...(opts.logger ? { logger: opts.logger } : {}),
-    }),
+    taskQueue: (options: Omit<MongoTaskQueueOptions, 'model'>) =>
+      new MongoTaskQueue({ ...options, model: ResizeTask }),
   };
 }

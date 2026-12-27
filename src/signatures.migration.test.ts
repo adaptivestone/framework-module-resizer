@@ -96,7 +96,7 @@ test('profile stamps and recipes include the new geometry policy', () => {
     upscale: false,
   };
   const profiles = new Catalog(
-    { avatar: { geometry, formats: ['jpeg'] } },
+    { avatar: { ...geometry, formats: ['jpeg'] } },
     config,
     pipelines,
     engine,

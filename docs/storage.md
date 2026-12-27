@@ -1,4 +1,4 @@
-# Revisioned media writes and cleanup in 0.6
+# Revisioned media writes and cleanup
 
 Every upload and adoption returns an opaque `original.sourceRevision`. Persist it unchanged. A
 replacement gets a new revision even when the storage address and dimensions stay the same. Prefer
@@ -10,6 +10,11 @@ The media schema now includes `original.sourceRevision`, `previews[].sourceRevis
 Spread the current `resizeMediaSchemaFragment` and keep `minimize: false`. Include
 `resizeMediaPaths` in projections. `MongoMediaStore.verify()` rejects a schema
 that strips the revision fields before a profile command can write.
+
+`loadMedia` returns `LoadedMedia | null`. Keep `previews: []` on a new record and preserve
+`resizeGenerations` when loading. An explicit `{}` means the stored generation is zero.
+If counters are absent, `readAndQueue` reloads once before dispatch and checks the source
+revision. A partial snapshot must never double as the driver's authoritative record.
 
 `MediaStore.commit({ mediaId, expected, rows, backfillDims?, cleanup? })` replaces the old two-phase
 append/replace persistence for all stores. One atomic document update checks

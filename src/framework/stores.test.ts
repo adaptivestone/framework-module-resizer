@@ -46,7 +46,7 @@ const preview = (key: string): Preview => ({
 });
 
 test('FrameworkMediaStore resolves the configured model at each load', async () => {
-  const doc = { id: 'm' };
+  const doc = { id: 'm', previews: [] };
   const asked: string[] = [];
   setAppInstance({
     getConfig: () => makeResizeConfig({ mediaModelName: 'Photo' }),

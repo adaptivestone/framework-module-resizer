@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import type { MediaLike, MediaStore } from './drivers.ts';
 import {
   createResizer,
   formatPictureUrls,
-  type MediaLike,
-  type MediaStore,
   type ProfileCatalog,
 } from './index.ts';
 import { processorOf } from './resizer.ts';
@@ -23,18 +22,22 @@ const body = await sharp({
   .toBuffer();
 const profiles = {
   avatar: {
-    geometry: { mode: 'cover', width: 300, height: 300 },
+    mode: 'cover',
+    width: 300,
+    height: 300,
     formats: ['webp', 'jpeg'],
     pipeline: 'avatar',
   },
   article: {
-    geometry: { mode: 'inside', width: 50, height: 50 },
+    mode: 'inside',
+    width: 50,
+    height: 50,
     formats: ['webp'],
     stale: 'same-source-and-pipeline',
   },
 } as const satisfies ProfileCatalog;
 
-async function world(queue?: MemoryTaskQueue) {
+async function world(queue?: MemoryTaskQueue, log = logger) {
   const docs = new Map<string, MediaLike>();
   const files = memoryStorage({ withDelete: true });
   const media = docMedia(docs);
@@ -43,7 +46,7 @@ async function world(queue?: MemoryTaskQueue) {
       { encode: { formats: { webp: { quality }, jpeg: { quality } } } },
       {
         profiles,
-        logger,
+        logger: log,
         storage: files.storage,
         media,
         tasks: queue,
@@ -60,6 +63,121 @@ async function world(queue?: MemoryTaskQueue) {
   return { images, file, media, build, ...files };
 }
 
+test('the minimal card flow keeps originals private and only serves stored previews', async () => {
+  const records = new Map<string, MediaLike>();
+  const { storage } = memoryStorage();
+  const visibility: string[] = [];
+  const upload = storage.upload;
+  storage.upload = (input) => {
+    visibility.push(input.visibility);
+    return upload(input);
+  };
+  const images = await createResizer(
+    {},
+    {
+      logger,
+      storage,
+      media: docMedia(records),
+      profiles: { card: { mode: 'cover', width: 40, height: 30 } },
+    },
+  );
+  const file: MediaLike = {
+    id: '1',
+    original: await images.uploadOriginal({ body }),
+    previews: [],
+  };
+  records.set('1', file);
+  assert.equal(images.url(file, 'card'), undefined);
+  const report = await images.ensure('1', 'card');
+  assert.equal(report.ok, true);
+  assert.equal(report.ready, true);
+  assert.deepEqual(report.issues, []);
+  assert.equal(report.results.length, 1);
+  assert.equal(report.results[0].format, 'webp');
+  assert.equal(report.results[0].status, 'created');
+  assert.deepEqual(visibility, ['private', 'public']);
+  assert.match(images.url(file, 'card') ?? '', /\.webp$/);
+  const repeated = await images.ensure('1', ['card', 'card']);
+  assert.deepEqual(
+    repeated.results.map((row) => row.status),
+    ['alreadyReady'],
+  );
+  assert.equal(repeated.ready, true);
+  assert.equal(visibility.length, 2);
+});
+
+test('default queue submission is distinct from readiness and a URL lookup never queues', async () => {
+  const queue = new MemoryTaskQueue();
+  const { images, file } = await world(queue);
+  assert.equal(images.url(file, 'avatar'), undefined);
+  assert.equal(await queue.claim('default', 60_000), null);
+  const queued = await images.ensure('a', 'avatar');
+  assert.equal(queued.ok, true);
+  assert.equal(queued.ready, false);
+  assert.deepEqual(queued.issues, []);
+  assert.deepEqual(
+    queued.results.map((row) => row.status),
+    ['accepted', 'accepted'],
+  );
+  assert.equal(images.url(file, 'avatar'), undefined);
+  const task = await queue.claim('default', 60_000);
+  assert.ok(task);
+  await processorOf(images).processTask(task);
+  const { view, ok, ready } = await images.readAndQueue(file, 'avatar');
+  assert.equal(ok && ready, true);
+  assert.equal(view[0].status, 'ready');
+  assert.equal(images.url(file, 'avatar'), view[0].url);
+  assert.equal(view[0].format, 'webp');
+});
+
+test('an unconfirmed queue never silently falls back to inline processing', async () => {
+  const queue = new MemoryTaskQueue();
+  queue.add = async () => ({ status: 'unconfirmed' });
+  const { images, file } = await world(queue);
+  const { ok, ready, issues } = await images.ensure('a', 'article');
+  assert.equal(ok, false);
+  assert.equal(ready, false);
+  assert.equal(issues[0].status, 'unconfirmed');
+  assert.equal(images.url(file, 'article'), undefined);
+  assert.deepEqual(file.previews, []);
+});
+
+test('url prefers any ready format over a stale favorite and never returns an obsolete source', async () => {
+  const { media, storage, file } = await world();
+  const build = (quality: number) =>
+    createResizer(
+      { encode: { formats: { webp: { quality }, jpeg: { quality: 80 } } } },
+      {
+        logger,
+        media,
+        storage,
+        profiles: {
+          card: {
+            mode: 'inside',
+            width: 40,
+            formats: ['webp', 'jpeg'],
+            stale: 'same-source-and-pipeline',
+          },
+        },
+      },
+    );
+  const initial = await build(80);
+  await initial.ensure('a', 'card');
+  const current = await build(70);
+  const [webp, jpeg] = current.read(file, 'card');
+  assert.equal(webp.status, 'stale');
+  assert.equal(jpeg.status, 'ready');
+  assert.equal(current.url(file, 'card'), jpeg.url);
+  const webpOnly = {
+    ...file,
+    previews: file.previews?.filter((row) => row.format === 'webp'),
+  };
+  assert.equal(current.url(webpOnly, 'card'), webp.url);
+  assert.ok(file.original);
+  file.original.sourceRevision = 'replaced';
+  assert.equal(current.url(file, 'card'), undefined);
+});
+
 test('typed read needs no store, queue or renderer and reports every requested format', async () => {
   const { images, file, media, storage } = await world();
   const names = ['avatar', 'article', 'avatar'] as const;
@@ -72,11 +190,11 @@ test('typed read needs no store, queue or renderer and reports every requested f
     'missing',
   ]);
   assert.deepEqual(
-    statuses(await images.ensure('a', names, { mode: 'inline' })),
+    statuses((await images.ensure('a', names, { mode: 'inline' })).results),
     ['created', 'created', 'created'],
   );
   assert.deepEqual(
-    statuses(await images.ensure('a', names, { mode: 'queue' })),
+    statuses((await images.ensure('a', names, { mode: 'queue' })).results),
     ['alreadyReady', 'alreadyReady', 'alreadyReady'],
   );
   assert.equal(snapshot.previews.length, 0);
@@ -86,10 +204,10 @@ test('typed read needs no store, queue or renderer and reports every requested f
   const view = images.read(file, names);
   assert.deepEqual(statuses(view), ['ready', 'ready', 'ready']);
   const picture = formatPictureUrls(view);
-  assert.equal(picture.sizes.avatar.jpeg.width, 80);
-  assert.equal(picture.sizes.avatar.webp.height, 80);
-  assert.equal(picture.sizes.article.webp.width, 50);
-  assert.equal(picture.sizes.article.webp.height, 40);
+  assert.equal(picture.sizes.avatar?.jpeg?.width, 80);
+  assert.equal(picture.sizes.avatar?.webp?.height, 80);
+  assert.equal(picture.sizes.article?.webp?.width, 50);
+  assert.equal(picture.sizes.article?.webp?.height, 40);
   storage.publicUrl = () => {
     throw Error('broken URL configuration');
   };
@@ -128,10 +246,95 @@ test('only an explicitly compatible quality change may serve stale rows', async 
   assert.equal(images.read(file, ['article'])[0].status, 'missing');
 });
 
+test('a projection missing counters after invalidation queues the live generation once', async () => {
+  const queue = new MemoryTaskQueue();
+  const { images, file, media } = await world(queue);
+  await images.invalidate({ mediaId: 'a' });
+  const { resizeGenerations, ...partial } = file;
+  assert.ok(resizeGenerations);
+  let loads = 0;
+  const load = media.loadMedia;
+  media.loadMedia = (id) => {
+    loads++;
+    return load(id);
+  };
+  assert.equal(images.url(partial, 'article'), undefined);
+  assert.equal(loads, 0);
+  const pending = await images.readAndQueue(partial, 'article');
+  assert.equal(pending.view[0].status, 'missing');
+  assert.equal(pending.results[0].status, 'accepted');
+  assert.equal(loads, 1);
+  const task = await queue.claim('default', 60_000);
+  assert.ok(task);
+  assert.equal(task.previews[0].generation, '1:0');
+  assert.equal((await processorOf(images).processTask(task)).rendered, 1);
+  await queue.complete(task);
+  const after = await images.readAndQueue(partial, 'article');
+  assert.equal(after.results[0].status, 'alreadyReady');
+  assert.equal(queue.added.length, 1);
+  loads = 0;
+  assert.equal(
+    (await images.readAndQueue(file, 'article')).view[0].status,
+    'ready',
+  );
+  assert.equal(
+    (await images.readAndQueue(file, 'avatar')).results[0].status,
+    'accepted',
+  );
+  assert.equal(loads, 0);
+});
+
+test('generation recovery never schedules a different original or loses the host view', async () => {
+  const queue = new MemoryTaskQueue();
+  const { images, file, media } = await world(queue);
+  const old = { ...file };
+  file.original = await images.uploadOriginal({ body });
+  const stale = await images.readAndQueue(old, 'article');
+  assert.equal(stale.results[0].status, 'superseded');
+  media.loadMedia = async () => {
+    throw new Error('unavailable');
+  };
+  const failed = await images.readAndQueue(file, 'article');
+  assert.equal(failed.view[0].status, 'missing');
+  assert.equal(failed.issues[0].reason, 'driver');
+  assert.equal(queue.added.length, 0);
+});
+
+test('driver diagnostics keep errors out of reports and limit repeated URL warnings', async () => {
+  const errors: unknown[] = [];
+  const warnings: unknown[] = [];
+  const { images, file, media, storage } = await world(undefined, {
+    info() {},
+    warn(...args: unknown[]) {
+      warnings.push(args[1]);
+    },
+    error(...args: unknown[]) {
+      errors.push(args[1]);
+    },
+  });
+  await images.ensure('a', 'avatar');
+  const urlError = new Error('storage detail');
+  const loadError = new Error('store detail');
+  storage.publicUrl = () => {
+    throw urlError;
+  };
+  media.loadMedia = async () => {
+    throw loadError;
+  };
+  assert.equal(images.url(file, 'avatar'), undefined);
+  const report = await images.ensure('a', 'avatar');
+  assert.equal(report.issues[0].reason, 'driver');
+  assert.ok(!JSON.stringify(report).includes(loadError.message));
+  assert.deepEqual(warnings, [urlError]);
+  assert.deepEqual(errors, [loadError]);
+});
+
 test('lazy demand is canonical on the worker and superseded requests cannot render', async () => {
   const queue = new MemoryTaskQueue();
   const { images, file, build } = await world(queue);
-  const { view, demand } = await images.readAndQueue(file, ['article']);
+  const { view, results: demand } = await images.readAndQueue(file, [
+    'article',
+  ]);
   assert.equal(view[0].status, 'missing');
   assert.equal(demand[0].status, 'accepted');
   const task = await queue.claim('default', 60000);
@@ -164,10 +367,12 @@ test('lazy demand is canonical on the worker and superseded requests cannot rend
 test('missing records and absent queues are explicit outcomes', async () => {
   const { images } = await world();
   assert.equal(
-    (await images.ensure('gone', ['article'], { mode: 'inline' }))[0].status,
+    (await images.ensure('gone', ['article'], { mode: 'inline' })).results[0]
+      .status,
     'superseded',
   );
-  const [result] = await images.ensure('a', ['article'], { mode: 'queue' });
+  const [result] = (await images.ensure('a', ['article'], { mode: 'queue' }))
+    .results;
   assert.equal(result.status, 'unconfirmed');
   assert.equal(result.retryable, false);
 });
@@ -176,7 +381,7 @@ test('profile geometry, pipeline and encoder are validated at construction', asy
   const storage = memoryStorage().storage;
   const media = docMedia(new Map());
   for (const spec of [
-    { ...profiles.article, geometry: { mode: 'inside', width: 0 } as const },
+    { ...profiles.article, width: 0 },
     { ...profiles.article, pipeline: 'unknown' },
     { ...profiles.article, formats: ['unknown'] },
   ]) {
@@ -205,7 +410,7 @@ test('profile geometry, pipeline and encoder are validated at construction', asy
 
 test('a catalog snapshots both geometry and encoder settings', async () => {
   const geometry = { mode: 'inside', width: 15 } as const;
-  const spec = { geometry: { ...geometry, width: 15 }, formats: ['webp'] };
+  const spec = { ...geometry, width: 15, formats: ['webp'] };
   const webp = { quality: 70 };
   const file: MediaLike = { id: 'file', previews: [] };
   const media = docMedia(new Map([['file', file]]));
@@ -224,11 +429,12 @@ test('a catalog snapshots both geometry and encoder settings', async () => {
     },
   );
   webp.quality = 1;
-  spec.geometry.width = 5;
+  spec.width = 5;
   assert.equal(images.config.encode.formats.webp.quality, 70);
   assert.ok(Object.isFrozen(images.config.encode.formats.webp));
   file.original = await images.uploadOriginal({ body, visibility: 'private' });
-  const [result] = await images.ensure('file', ['small'], { mode: 'inline' });
+  const [result] = (await images.ensure('file', ['small'], { mode: 'inline' }))
+    .results;
   assert.equal(result.status, 'created');
   assert.equal(result.preview.actualWidth, 15);
 });
@@ -239,7 +445,9 @@ test('a timed out queue mutation stays unconfirmed', async () => {
   const { images, file } = await world(queue);
   const { queueIo } = await import('./queueIo.ts');
   queue.add = () => new Promise(() => {});
-  const { view, demand } = await images.readAndQueue(file, ['article']);
+  const { view, results: demand } = await images.readAndQueue(file, [
+    'article',
+  ]);
   assert.equal(view[0].status, 'missing');
   assert.equal(demand[0].status, 'unconfirmed');
   assert.equal(demand[0].retryable, true);
@@ -257,7 +465,7 @@ test('a timed out queue mutation stays unconfirmed', async () => {
 
 test('inline results distinguish a permanent failure from the sibling format that was stored', async () => {
   const { media, storage } = await world();
-  const { ResizeSetupError } = await import('./index.ts');
+  const { ResizeSetupError } = await import('./errors.ts');
   const images = await createResizer(
     {},
     {
@@ -283,7 +491,15 @@ test('inline results distinguish a permanent failure from the sibling format tha
       },
     },
   );
-  const result = await images.ensure('a', ['avatar'], { mode: 'inline' });
+  const {
+    results: result,
+    issues,
+    ok,
+    ready,
+  } = await images.ensure('a', 'avatar');
+  assert.equal(ok, false);
+  assert.equal(ready, false);
+  assert.deepEqual(issues, [result[1]]);
   assert.equal(result[0].status, 'created');
   assert.deepEqual(result[1], {
     profile: 'avatar',
@@ -317,9 +533,11 @@ test('invalidation by id supersedes an inline render and also retires earlier qu
       },
     },
   );
-  const request = await images.ensure('a', ['avatar'], { mode: 'queue' });
+  const request = (await images.ensure('a', ['avatar'], { mode: 'queue' }))
+    .results;
   assert.equal(request[0].status, 'accepted');
-  const result = await guarded.ensure('a', ['avatar'], { mode: 'inline' });
+  const result = (await guarded.ensure('a', ['avatar'], { mode: 'inline' }))
+    .results;
   assert.deepEqual(
     result.map((row) => row.status),
     ['superseded', 'superseded'],
@@ -383,11 +601,15 @@ test('portrait and panoramic photos fill a 4:3 listing card, and the gallery ret
         logger,
         profiles: {
           card: {
-            geometry: { mode: 'cover', width: 360, height: 270 },
+            mode: 'cover',
+            width: 360,
+            height: 270,
             formats: ['webp'],
           },
           gallery: {
-            geometry: { mode: 'inside', width: 360, height: 270 },
+            mode: 'inside',
+            width: 360,
+            height: 270,
             formats: ['webp'],
           },
         },
@@ -401,9 +623,11 @@ test('portrait and panoramic photos fill a 4:3 listing card, and the gallery ret
       visibility: 'private',
     });
     docs.set('listing', { id: 'listing', original, previews: [] });
-    const results = await images.ensure('listing', ['card', 'gallery'], {
-      mode: 'inline',
-    });
+    const results = (
+      await images.ensure('listing', ['card', 'gallery'], {
+        mode: 'inline',
+      })
+    ).results;
     for (const row of results) {
       assert.equal(row.status, 'created');
       const bytes = await files.storage.download(row.preview.storageRef);
@@ -446,9 +670,10 @@ test('an incomplete snapshot or malformed revision never schedules speculative w
     { ...file, previews: {} },
     { ...file, original: { ...file.original, sourceRevision: 123 } },
   ]) {
-    const { view, demand } = await images.readAndQueue(media as MediaLike, [
-      'article',
-    ]);
+    const { view, results: demand } = await images.readAndQueue(
+      media as MediaLike,
+      ['article'],
+    );
     assert.deepEqual(view, [
       {
         profile: 'article',
@@ -470,6 +695,7 @@ test('invalid geometry, removed keys and the old factory shape fail at setup', a
     profiles: { article: profiles.article },
   };
   for (const geometry of [
+    { geometry: { mode: 'cover', width: 20, height: 10 } },
     { mode: 'width', width: 50 },
     { mode: 'height', height: 25 },
     { mode: 'inside' },
@@ -486,7 +712,7 @@ test('invalid geometry, removed keys and the old factory shape fail at setup', a
         {
           ...options,
           profiles: {
-            test: { geometry: geometry as never, formats: ['webp'] },
+            test: { ...geometry, formats: ['webp'] } as never,
           },
         },
       ),

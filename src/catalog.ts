@@ -24,11 +24,20 @@ import type {
 } from './types.d.ts';
 
 export interface CompiledProfile {
-  name: string;
   pipeline: string;
   allowStale: boolean;
   variants: readonly CompiledVariant[];
 }
+
+const PROFILE_FIELDS = new Set([
+  'mode',
+  'width',
+  'height',
+  'upscale',
+  'formats',
+  'pipeline',
+  'stale',
+]);
 
 function invalid(name: string, reason: string): never {
   throw new ResizeConfigError(`resize profile '${name}': ${reason}`, {
@@ -105,7 +114,22 @@ export class Catalog {
       if (!/^[A-Za-z0-9_-]+$/.test(name)) {
         invalid(name, 'use letters, digits, underscores or hyphens');
       }
-      if (!spec || !Array.isArray(spec.formats) || !spec.formats.length) {
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+        invalid(name, 'expected a profile object');
+      }
+      if ('geometry' in spec) {
+        invalid(
+          name,
+          'put mode, width, height and upscale directly on the profile',
+        );
+      }
+      for (const field of Object.keys(spec)) {
+        if (!PROFILE_FIELDS.has(field)) {
+          invalid(name, `unknown field '${field}'`);
+        }
+      }
+      const { formats = ['webp'] } = spec;
+      if (!Array.isArray(formats) || !formats.length) {
         invalid(name, 'expected a non-empty list of formats');
       }
       const pipeline = spec.pipeline ?? 'default';
@@ -121,10 +145,10 @@ export class Catalog {
       }
       const steps = pipelines.get(pipeline);
       const geometry = Object.freeze(
-        geometryOf(name, spec.geometry, config.limits.resultDimension),
+        geometryOf(name, spec, config.limits.resultDimension),
       );
       const variants: CompiledVariant[] = [];
-      for (const format of new Set(spec.formats)) {
+      for (const format of new Set(formats)) {
         if (
           typeof format !== 'string' ||
           !format.trim() ||
@@ -178,7 +202,6 @@ export class Catalog {
         );
       }
       this.#profiles.set(name, {
-        name,
         pipeline,
         allowStale:
           spec.stale === 'same-source-and-pipeline' &&
@@ -188,9 +211,10 @@ export class Catalog {
     }
   }
 
-  select(names: readonly string[]): CompiledProfile[] {
+  select(selection: string | readonly string[]): CompiledProfile[] {
+    const names = typeof selection === 'string' ? [selection] : selection;
     if (!Array.isArray(names)) {
-      invalid('catalog', 'expected a list of profile names');
+      invalid('catalog', 'expected a profile name or a list of names');
     }
     return [...new Set(names)].map((name) => {
       const profile = this.#profiles.get(name);

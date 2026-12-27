@@ -19,9 +19,9 @@ import sharp, {
 } from 'sharp';
 import { Catalog } from '../src/catalog.ts';
 import defaultResizeConfig from '../src/config/resize.ts';
+import type { ResizeStorage } from '../src/drivers.ts';
 import { SharpEngine } from '../src/engines/sharp.ts';
-import { runBounded } from '../src/helpers/concurrency.ts';
-import { Resizer, type ResizeStorage } from '../src/index.ts';
+import { Resizer } from '../src/index.ts';
 import { PipelineRegistry } from '../src/pipelines.ts';
 import { planRules, planVariants, type SizePlan } from '../src/plan.ts';
 import { docMedia } from '../src/testHelpers/fakes.ts';
@@ -32,6 +32,7 @@ import type {
   ProfileCatalog,
   ResizeConfig,
 } from '../src/types.d.ts';
+import { runBounded } from './concurrency.ts';
 
 const SOURCE_WIDTH = 6000;
 const SOURCE_HEIGHT = 4000;
@@ -47,7 +48,7 @@ function definitions(
   return Object.fromEntries(
     SIZES.map((geometry, index) => [
       [pipeline, formats.length, index].join('-'),
-      { geometry, formats, pipeline },
+      { ...geometry, formats, pipeline },
     ]),
   );
 }
@@ -287,7 +288,7 @@ async function newPath(
     original: { storageRef: 'src', format: 'jpeg', sourceRevision: 'bench' },
     previews: [],
   });
-  const result = await resizer.ensure(
+  const { results: result } = await resizer.ensure(
     'bench',
     Object.keys(definitions(formats, pipeline)),
     { mode: 'inline' },

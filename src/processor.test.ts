@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import sharp from 'sharp';
+import type { LoadedMedia } from './contracts/media.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
 import { ResizeMediaError } from './errors.ts';
@@ -17,7 +18,7 @@ import {
   profileWorld,
   statuses,
 } from './testHelpers/profileWorld.ts';
-import type { MediaLike, ProfileCatalog } from './types.d.ts';
+import type { ProfileCatalog } from './types.d.ts';
 
 const body = await sharp({
   create: { width: 100, height: 80, channels: 3, background: '#ff0000' },
@@ -26,11 +27,15 @@ const body = await sharp({
   .toBuffer();
 const profiles = {
   thumb: {
-    geometry: { mode: 'cover', width: 30, height: 30 },
+    mode: 'cover',
+    width: 30,
+    height: 30,
     formats: ['jpeg', 'webp'],
   },
   article: {
-    geometry: { mode: 'inside', width: 50, height: 40 },
+    mode: 'inside',
+    width: 50,
+    height: 40,
     formats: ['webp'],
   },
 } as const satisfies ProfileCatalog;
@@ -52,9 +57,11 @@ test('inline ensure commits every named recipe and a repeat does no byte work', 
     downloads++;
     return download(...args);
   };
-  const result = await world.images.ensure('m', ['thumb', 'article'], {
-    mode: 'inline',
-  });
+  const result = (
+    await world.images.ensure('m', ['thumb', 'article'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.deepEqual(statuses(result), ['created', 'created', 'created']);
   assert.equal(downloads, 1);
   for (const row of createdRows(result)) {
@@ -78,7 +85,9 @@ test('inline ensure commits every named recipe and a repeat does no byte work', 
     }
   }
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['thumb'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['thumb'], { mode: 'inline' })).results,
+    ),
     ['alreadyReady', 'alreadyReady'],
   );
   assert.equal(downloads, 1);
@@ -95,7 +104,10 @@ for (const kind of ['uint8', 'arrayBuffer', 'crossRealm'] as const) {
           : vm.runInNewContext('Uint8Array.from(input)', { input: [...body] });
     world.storage.download = async () => bytes as Buffer;
     assert.deepEqual(
-      statuses(await world.images.ensure('m', ['preview'], { mode: 'inline' })),
+      statuses(
+        (await world.images.ensure('m', ['preview'], { mode: 'inline' }))
+          .results,
+      ),
       ['created'],
     );
   });
@@ -104,9 +116,11 @@ for (const kind of ['uint8', 'arrayBuffer', 'crossRealm'] as const) {
 test('a driver returning no bytes reports its contract failure and uploads no previews', async () => {
   const world = await profileWorld({ body });
   world.storage.download = async () => undefined as never;
-  const result = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const result = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(result[0].status, 'failed');
   assert.equal(
     result[0].status === 'failed' && result[0].reason,
@@ -119,9 +133,11 @@ test('a driver returning no bytes reports its contract failure and uploads no pr
 test('an invalid preview locator fails its variant without committing it', async () => {
   const world = await profileWorld({ body });
   world.storage.upload = async () => null as never;
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_PREVIEW_STORAGE_REF_INVALID',
@@ -139,9 +155,11 @@ test('a malformed committed response is a final store-contract error', async () 
       commit: async () => ({ status: 'committed', stored: [], removed: [] }),
     }),
   });
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_MEDIA_COMMIT_RESULT_INVALID',
@@ -178,7 +196,7 @@ for (const field of ['origin', 'identity'] as const) {
           return doc && committed
             ? {
                 ...doc,
-                previews: doc.previews?.map((row) => ({
+                previews: doc.previews.map((row) => ({
                   ...row,
                   [field]: undefined,
                 })),
@@ -209,8 +227,8 @@ test('missing original dimensions are atomically backfilled without mutating a f
           ? (Object.freeze({
               ...doc,
               original: Object.freeze({ ...doc.original }),
-              previews: Object.freeze([...(doc.previews ?? [])]),
-            }) as unknown as MediaLike)
+              previews: Object.freeze([...doc.previews]),
+            }) as unknown as LoadedMedia)
           : null;
       },
     }),
@@ -219,7 +237,9 @@ test('missing original dimensions are atomically backfilled without mutating a f
   delete world.doc.original.width;
   delete world.doc.original.height;
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['preview'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['preview'], { mode: 'inline' })).results,
+    ),
     ['created'],
   );
   assert.deepEqual(
@@ -231,15 +251,19 @@ test('missing original dimensions are atomically backfilled without mutating a f
 test('measuring a missing dimension can prove all or part of an inline request ready', async () => {
   const { images, doc } = await profileWorld({ body, profiles });
   const inline = { mode: 'inline' } as const;
-  const [article] = createdRows(await images.ensure('m', ['article'], inline));
+  const [article] = createdRows(
+    (await images.ensure('m', ['article'], inline)).results,
+  );
   assert.ok(doc.original);
   for (const mixed of [false, true]) {
     delete doc.original.width;
-    const result = await images.ensure(
-      'm',
-      mixed ? ['article', 'thumb'] : ['article'],
-      inline,
-    );
+    const result = (
+      await images.ensure(
+        'm',
+        mixed ? ['article', 'thumb'] : ['article'],
+        inline,
+      )
+    ).results;
     assert.deepEqual(
       statuses(result),
       mixed ? ['alreadyReady', 'created', 'created'] : ['alreadyReady'],
@@ -258,7 +282,7 @@ test('display orientation drives profile geometry and previews omit EXIF', async
   const world = await profileWorld({
     body: oriented,
     profiles: {
-      portrait: { geometry: { mode: 'inside', width: 40 }, formats: ['jpeg'] },
+      portrait: { mode: 'inside', width: 40, formats: ['jpeg'] },
     },
   });
   assert.deepEqual(
@@ -266,7 +290,7 @@ test('display orientation drives profile geometry and previews omit EXIF', async
     [80, 100],
   );
   const [row] = createdRows(
-    await world.images.ensure('m', ['portrait'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['portrait'], { mode: 'inline' })).results,
   );
   const metadata = await imageOf(world, row);
   assert.deepEqual([metadata.width, metadata.height], [40, 50]);
@@ -294,7 +318,8 @@ test('one refused variant does not discard another format that succeeds', async 
       },
     },
   });
-  const result = await world.images.ensure('m', ['thumb'], { mode: 'inline' });
+  const result = (await world.images.ensure('m', ['thumb'], { mode: 'inline' }))
+    .results;
   assert.deepEqual(statuses(result), ['failed', 'created']);
   assert.equal(result[0].status === 'failed' && result[0].retryable, false);
   assert.equal(world.doc.previews?.length, 1);
@@ -306,9 +331,11 @@ test('pipeline results are validated and a Sharp instance is a setup failure', a
     body,
     pipelines: { default: { steps: [() => sharp(body) as never] } },
   });
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(result.status, 'failed');
   assert.equal(
     result.status === 'failed' && result.reason,
@@ -335,9 +362,11 @@ test('a cut source has a final media failure before any variant or preview uploa
   // Without a known byte count mismatch, the decoder can give its final verdict on damage.
   assert.ok(world.doc.original);
   delete world.doc.original.size;
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(result.status, 'failed');
   assert.equal(
     result.status === 'failed' && result.reason,
@@ -367,9 +396,11 @@ test('a source over its byte budget is rejected before a decoder sees it', async
   });
   inspected = 0;
   world.storage.download = async () => Buffer.alloc(body.length + 2);
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_SOURCE_TOO_LARGE',
@@ -560,14 +591,17 @@ test('frame budgets are independent for named outputs', async () => {
       [10, 25, 30].map((width) => [
         `w${width}`,
         {
-          geometry: { mode: 'inside', width, upscale: true },
+          mode: 'inside',
+          width,
+          upscale: true,
           formats: ['webp'],
         },
       ]),
     ),
   });
   const rows = createdRows(
-    await world.images.ensure('m', ['w10', 'w25', 'w30'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['w10', 'w25', 'w30'], { mode: 'inline' }))
+      .results,
   );
   const counts = await Promise.all(
     rows.map(async (row) => {
@@ -588,7 +622,9 @@ test('SVG profiles render at the required density and beforeSteps receive source
     body: svg,
     profiles: {
       banner: {
-        geometry: { mode: 'inside', width: 100, upscale: true },
+        mode: 'inside',
+        width: 100,
+        upscale: true,
         formats: ['webp'],
       },
     },
@@ -604,7 +640,7 @@ test('SVG profiles render at the required density and beforeSteps receive source
     },
   });
   const [row] = createdRows(
-    await world.images.ensure('m', ['banner'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['banner'], { mode: 'inline' })).results,
   );
   assert.deepEqual(seen, [[100, 50, 5]]);
   assert.deepEqual([row.actualWidth, row.actualHeight], [100, 50]);
@@ -622,13 +658,15 @@ test('thin fractional SVGs retain their aspect ratio within the result-side cap'
     body: svg,
     profiles: {
       strip: {
-        geometry: { mode: 'inside', height: 10, upscale: true },
+        mode: 'inside',
+        height: 10,
+        upscale: true,
         formats: ['webp'],
       },
     },
   });
   const [row] = createdRows(
-    await world.images.ensure('m', ['strip'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['strip'], { mode: 'inline' })).results,
   );
   assert.deepEqual([row.actualWidth, row.actualHeight], [5000, 3]);
 });
@@ -646,9 +684,11 @@ test('a beforeStep growing the processed source beyond the pixel budget fails be
       },
     },
   });
-  const [result] = await world.images.ensure('m', ['preview'], {
-    mode: 'inline',
-  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], {
+      mode: 'inline',
+    })
+  ).results;
   assert.equal(
     result.status === 'failed' && result.reason,
     'RESIZE_SOURCE_TOO_LARGE',

@@ -46,7 +46,7 @@ export function backoffMs(
 }
 
 /** The task as observers and handlers see it: with its delivery count, without the lease token. */
-export function toLeasedTask(task: ClaimedTask): LeasedTask {
+function toLeasedTask(task: ClaimedTask): LeasedTask {
   return {
     taskId: task.taskId,
     resizer: task.resizer,

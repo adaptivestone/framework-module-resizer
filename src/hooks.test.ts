@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import type { LeasedTask } from './drivers.ts';
 import { HookBus } from './hooks.ts';
-import type { LeasedTask, Preview } from './index.ts';
+import type { Preview } from './index.ts';
 import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
 
 const task: LeasedTask = {

@@ -3,6 +3,7 @@
 // document gone. Fakes for storage and media; no sharp work, no task queue.
 import assert from 'node:assert/strict';
 import { afterEach, mock, test } from 'node:test';
+import type { LoadedMedia } from './contracts/media.ts';
 import { ResizeMediaError, ResizeSetupError } from './errors.ts';
 import { Resizer, resetResizerForTests } from './resizer.ts';
 import { fakeMedia, memoryStorage } from './testHelpers/fakes.ts';
@@ -27,7 +28,7 @@ function row(
 
 // The copy the host loaded before it deleted the document: p1 and p2 of this Resizer (default/default
 // and default/avatar), q1 of another Resizer, and p1 again under another size key.
-const copy = (): MediaLike => ({
+const copy = (): LoadedMedia => ({
   id: 'm1',
   original: { storageRef: { key: 'o' }, format: 'png' },
   previews: [
@@ -44,7 +45,7 @@ const copy = (): MediaLike => ({
  */
 function world(
   opts: {
-    load?: (mediaId: string) => Promise<MediaLike | null>;
+    load?: (mediaId: string) => Promise<LoadedMedia | null>;
     withDelete?: boolean;
     name?: string;
     cleanup?: boolean;
@@ -360,4 +361,23 @@ test('cleanup: false does not stop deleteMedia(), an explicit call', async () =>
     failed: [],
   });
   assert.deepEqual(deleted, ['p1', 'p2']);
+});
+
+test('malformed cleanup snapshots fail before any file is deleted', async () => {
+  const { r, deleted } = world();
+  for (const resizeCleanup of [
+    {},
+    [null],
+    [{ ref: 'x' }],
+    [{ resizer: 'default' }],
+  ]) {
+    await assert.rejects(
+      r.deleteMedia({
+        media: { ...copy(), resizeCleanup },
+        originals: 'delete',
+      }),
+      { code: 'RESIZE_MEDIA_CLEANUP_INVALID', mediaId: 'm1', retryable: false },
+    );
+  }
+  assert.deepEqual(deleted, []);
 });

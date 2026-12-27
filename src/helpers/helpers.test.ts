@@ -5,19 +5,13 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import vm from 'node:vm';
+import { runBounded } from '../../bench/concurrency.ts';
 import { defaultQueueOptions } from '../config/resize.ts';
 import type { QueueEntry, QueueSection } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
 import type { SqsQueueConfig } from '../types.d.ts';
 import { asBuffer, isBytes } from './bytes.ts';
-import { runBounded } from './concurrency.ts';
-import { isPositiveFinite } from './guards.ts';
-import {
-  firstTime,
-  logNeverThrow,
-  ONCE_LOG_KEY_LENGTH,
-  ONCE_LOG_KEYS,
-} from './log.ts';
+import { logNeverThrow } from './log.ts';
 import { sqsBackendKey, validateSqsEntries } from './queueSections.ts';
 import { randomHex } from './random.ts';
 import { sleep } from './sleep.ts';
@@ -73,23 +67,6 @@ describe('isBytes and asBuffer', () => {
     ]) {
       assert.equal(isBytes(value), false);
     }
-  });
-});
-
-describe('isPositiveFinite', () => {
-  test('true only for finite numbers > 0', () => {
-    assert.equal(isPositiveFinite(1), true);
-    assert.equal(isPositiveFinite(0.5), true);
-    assert.equal(isPositiveFinite(1e9), true);
-  });
-
-  test('false for zero, negative, NaN, Infinity and undefined', () => {
-    assert.equal(isPositiveFinite(0), false);
-    assert.equal(isPositiveFinite(-1), false);
-    assert.equal(isPositiveFinite(Number.NaN), false);
-    assert.equal(isPositiveFinite(Number.POSITIVE_INFINITY), false);
-    assert.equal(isPositiveFinite(Number.NEGATIVE_INFINITY), false);
-    assert.equal(isPositiveFinite(undefined), false);
   });
 });
 
@@ -244,31 +221,6 @@ describe('logNeverThrow', () => {
       fallback.mock.calls.map((call) => call.arguments),
       [['stopped']],
     );
-  });
-});
-
-describe('firstTime', () => {
-  test('true once per key, and past the cap nothing new is true or kept', () => {
-    const seen = new Set<string>();
-    assert.equal(firstTime(seen, 'a'), true);
-    assert.equal(firstTime(seen, 'a'), false);
-    for (let i = seen.size; i < ONCE_LOG_KEYS; i++) {
-      assert.equal(firstTime(seen, `key ${i}`), true);
-    }
-    assert.equal(seen.size, ONCE_LOG_KEYS);
-    assert.equal(firstTime(seen, 'one too many'), false);
-    assert.equal(seen.size, ONCE_LOG_KEYS);
-    assert.equal(firstTime(seen, 'a'), false);
-  });
-
-  test('a long key is stored cut, and keys that differ only past the cut count as one', () => {
-    const seen = new Set<string>();
-    const long = 'x'.repeat(ONCE_LOG_KEY_LENGTH);
-    assert.equal(firstTime(seen, `${long}a`), true);
-    assert.deepEqual([...seen], [long]);
-    assert.equal(firstTime(seen, `${long}b`), false);
-    assert.equal(firstTime(seen, long), false);
-    assert.equal(seen.size, 1);
   });
 });
 

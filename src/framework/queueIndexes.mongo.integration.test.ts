@@ -264,6 +264,7 @@ test('prepared indexes enforce the gate: concurrent adds create one active row',
       Array.from({ length: 19 }, () => ({
         status: 'in-flight',
         taskId: added[0],
+        previews: request.previews,
       })),
     );
     assert.equal(
@@ -297,14 +298,15 @@ test('profile ensure refuses an ambiguous receipt from a corrupted active Mongo 
     };
     const resizer = new FrameworkResizer({
       profiles: {
-        thumb: { geometry: { mode: 'inside', width: 30 }, formats: ['webp'] },
+        thumb: { mode: 'inside', width: 30, formats: ['webp'] },
       },
       media: docMedia(new Map([[mediaId, file]])),
       storage,
       tasks: fixture.tasks,
     });
     assert.equal(
-      (await resizer.ensure(mediaId, ['thumb'], { mode: 'queue' }))[0].status,
+      (await resizer.ensure(mediaId, ['thumb'], { mode: 'queue' })).results[0]
+        .status,
       'accepted',
     );
     const active = await fixture.taskModel
@@ -318,9 +320,11 @@ test('profile ensure refuses an ambiguous receipt from a corrupted active Mongo 
       { _id: active._id },
       { $push: { previews: { ...payload, profile: 'another-profile' } } },
     );
-    const [result] = await resizer.ensure(mediaId, ['thumb'], {
-      mode: 'queue',
-    });
+    const [result] = (
+      await resizer.ensure(mediaId, ['thumb'], {
+        mode: 'queue',
+      })
+    ).results;
     assert.equal(result.status, 'unconfirmed');
     if (result.status === 'unconfirmed') {
       assert.equal(result.reason, 'RESIZE_ENQUEUE_VARIANT_CONFLICT');

@@ -19,7 +19,9 @@ import { docMedia, memoryStorage, silentLogger } from './fakes.ts';
 
 export const previewProfiles = {
   preview: {
-    geometry: { mode: 'inside', width: 32, height: 32 },
+    mode: 'inside',
+    width: 32,
+    height: 32,
     formats: ['webp'],
   },
 } as const satisfies ProfileCatalog;

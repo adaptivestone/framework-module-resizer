@@ -29,9 +29,11 @@ async function render(geometry: ProfileGeometry, names: string[]) {
     body: svg,
     engine,
     profiles: {
-      A: { geometry, formats: ['webp'] },
+      A: { ...geometry, formats: ['webp'] },
       B: {
-        geometry: { mode: 'inside', width: 400, upscale: true },
+        mode: 'inside',
+        width: 400,
+        upscale: true,
         formats: ['webp'],
       },
     },
@@ -54,7 +56,7 @@ async function render(geometry: ProfileGeometry, names: string[]) {
     },
   });
   const rows = createdRows(
-    await world.images.ensure('m', names, { mode: 'inline' }),
+    (await world.images.ensure('m', names, { mode: 'inline' })).results,
   );
   assert.equal(rows.length, names.length);
   for (const row of rows) {

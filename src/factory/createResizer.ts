@@ -25,11 +25,10 @@ import { isRouter } from '../routing.ts';
 import type {
   CoordinationOptions,
   ProfileCatalog,
-  ResizeConfig,
+  ResizeConfigInput,
   ResizeLogger,
 } from '../types.d.ts';
 import { builtinDrivers, probeDriver } from './builtins.ts';
-import { mergeImageConfig } from './image.ts';
 import { chooseLane, type Lane } from './lane.ts';
 import { planQueueSet, type ShareFn } from './queueSet.ts';
 import {
@@ -68,7 +67,7 @@ export interface CreateResizerOptions<
 }
 
 /** The sections that belong to one Resizer. */
-export interface OwnSections {
+interface OwnSections {
   image: unknown; // the image settings, before the merge over the package defaults
   storage?: unknown;
   queue?: unknown;
@@ -356,8 +355,8 @@ export function configuredOptions(
   ): Promise<LockStore | undefined> =>
     takesGateLocks(queue) ? (await databaseParts())?.locks : undefined;
 
-  const imageOf = (own: OwnSections): ResizeConfig =>
-    mergeImageConfig(own.image) as ResizeConfig;
+  const imageOf = (own: OwnSections): ResizeConfigInput =>
+    own.image as ResizeConfigInput;
   return {
     ...rest,
     // A config read at construction has its storage driver checked then too, even when the

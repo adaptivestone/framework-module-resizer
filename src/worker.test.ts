@@ -11,6 +11,7 @@ import {
   ResizeStorageError,
 } from './errors.ts';
 import {
+  getResizer,
   Resizer,
   type ResizerOptions,
   resetResizerForTests,
@@ -27,7 +28,7 @@ import {
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import { workUntil } from './testHelpers/work.ts';
 import type { MediaLike, ProfileCatalog } from './types.d.ts';
-import { processTask, runWorker } from './worker.ts';
+import { runWorker } from './worker.ts';
 
 const logger = { info() {}, warn() {}, error() {} };
 const source = await sharp({
@@ -36,9 +37,11 @@ const source = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
+  thumb: { mode: 'inside', width: 10, formats: ['webp'] },
   large: {
-    geometry: { mode: 'inside', width: 30, height: 30 },
+    mode: 'inside',
+    width: 30,
+    height: 30,
     formats: ['webp'],
   },
 } as const satisfies ProfileCatalog;
@@ -104,7 +107,8 @@ test('a queued compiled profile becomes a ready read and is not generated twice'
     ['missing'],
   );
   assert.equal(
-    (await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' }))[0].status,
+    (await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' })).results[0]
+      .status,
     'accepted',
   );
   const [payload] = tasks.rows[0].task.previews;
@@ -116,7 +120,8 @@ test('a queued compiled profile becomes a ready read and is not generated twice'
   await rendered(s.resizer, tasks);
   assert.equal(s.resizer.read(s.media, ['thumb'])[0].status, 'ready');
   assert.equal(
-    (await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' }))[0].status,
+    (await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' })).results[0]
+      .status,
     'alreadyReady',
   );
   assert.equal(s.uploads(), 1);
@@ -197,7 +202,8 @@ test('additional demand arriving during rendering survives completion and gets i
   try {
     await started.promise;
     assert.equal(
-      (await s.resizer.ensure('m1', ['large'], { mode: 'queue' }))[0].status,
+      (await s.resizer.ensure('m1', ['large'], { mode: 'queue' })).results[0]
+        .status,
       'accepted',
     );
     resume.resolve();
@@ -303,8 +309,8 @@ test('a final variant failure preserves a successful sibling profile', async () 
     tasks,
     engine,
     profiles: {
-      web: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
-      jpeg: { geometry: { mode: 'inside', width: 10 }, formats: ['jpeg'] },
+      web: { mode: 'inside', width: 10, formats: ['webp'] },
+      jpeg: { mode: 'inside', width: 10, formats: ['jpeg'] },
     },
     config: makeImageConfig(),
   });
@@ -481,7 +487,7 @@ test('work on an unconsumed queue stays pending while lazy reads use the default
   await s.resizer.ensure('m1', ['large'], { mode: 'queue', queue: 'bulk' });
   const lazy = await s.resizer.readAndQueue(s.media, ['thumb']);
   assert.equal(lazy.view[0].status, 'missing');
-  assert.equal(lazy.demand[0].status, 'accepted');
+  assert.equal(lazy.results[0].status, 'accepted');
   await workUntil(
     { logger, resizers: [s.resizer] },
     () => tasks.rows[1].status === 'completed',
@@ -568,17 +574,9 @@ test('a throwing observer or host logger cannot undo a committed profile', async
   assert.equal(tasks.rows[0].attempts, 1);
 });
 
-test('processTask rejects an unknown registered Resizer rather than using another storage', async () => {
-  await assert.rejects(
-    processTask({
-      resizer: 'missing',
-      queue: 'default',
-      taskId: 't',
-      mediaId: 'm1',
-      pipeline: 'default',
-      previews: [],
-      attempts: 1,
-    }),
+test('the registry rejects an unknown Resizer rather than using another storage', () => {
+  assert.throws(
+    () => getResizer('missing'),
     (error: unknown) =>
       error instanceof ResizeSetupError && error.code === 'RESIZE_NO_RESIZER',
   );

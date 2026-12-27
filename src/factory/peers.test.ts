@@ -33,7 +33,7 @@ async function inChild(
     const fakes = await import(${href('../testHelpers/fakes.ts')});
     const { workUntil } = await import(${href('../testHelpers/work.ts')});
     const silent = fakes.silentLogger;
-    const profiles = { thumb: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] } };
+    const profiles = { thumb: { mode: 'inside', width: 16, formats: ['webp'] } };
     const png = await sharp({ create: { width: 64, height: 48, channels: 3, background: '#3366cc' } }).png().toBuffer();
     const errorOf = async (promise) => { try { await promise; return null; } catch (error) { return { code: error.code, message: error.message }; } };
     ${body}
@@ -150,7 +150,7 @@ test('database profiles read and render beside an unavailable optional SQS queue
     const media = { id: 'm1', original, previews: [] };
     fake.docs.set('m1', media);
     const lazy = await images.readAndQueue(media, ['thumb']);
-    const onBulk = await images.ensure('m1', ['thumb'], { mode: 'queue', queue: 'bulk' });
+    const onBulk = (await images.ensure('m1', ['thumb'], { mode: 'queue', queue: 'bulk' })).results;
     await workUntil({ resizers: [images], logger: silent }, () => media.previews.length === 1);
     const read = images.read(media, ['thumb']);
     const bulkWorker = await errorOf(workUntil({ queue: 'bulk', resizers: [images], logger: silent }, () => false));
@@ -161,10 +161,10 @@ test('database profiles read and render beside an unavailable optional SQS queue
   assert.equal(seen.locks, true);
   const lazy = seen.lazy as {
     view: { status: string }[];
-    demand: { status: string }[];
+    results: { status: string }[];
   };
   assert.equal(lazy.view[0].status, 'missing');
-  assert.equal(lazy.demand[0].status, 'accepted');
+  assert.equal(lazy.results[0].status, 'accepted');
   const [bulk] = seen.onBulk as {
     status: string;
     reason: string;
@@ -197,7 +197,7 @@ test('selecting a database lane permits profiles beside a missing SQS default la
     const media = { id: 'm1', original, previews: [] };
     fake.docs.set('m1', media);
     const onDefault = await images.readAndQueue(media, ['thumb'], 'default');
-    const onBulk = await images.ensure('m1', ['thumb'], { mode: 'queue' });
+    const onBulk = (await images.ensure('m1', ['thumb'], { mode: 'queue' })).results;
     await workUntil({ queue: 'bulk', resizers: [images], logger: silent }, () => media.previews.length === 1);
     const missingWorker = await errorOf(workUntil({ queue: 'default', resizers: [images], logger: silent }, () => false));
     console.log(JSON.stringify({ selected: images.queueName, locks: images.locks === undefined, onDefault, onBulk, read: images.read(media, ['thumb']), verify: await errorOf(images.verify()), missingWorker, driverFiles }));
@@ -207,9 +207,9 @@ test('selecting a database lane permits profiles beside a missing SQS default la
   assert.equal(seen.locks, true);
   const [unconfirmed] = (
     seen.onDefault as {
-      demand: { status: string; reason: string; retryable: boolean }[];
+      results: { status: string; reason: string; retryable: boolean }[];
     }
-  ).demand;
+  ).results;
   assert.equal(unconfirmed.status, 'unconfirmed');
   assert.equal(unconfirmed.reason, 'RESIZE_QUEUE_NOT_SERVED');
   assert.equal(unconfirmed.retryable, false);
@@ -236,7 +236,7 @@ test('local profile storage and a host database load no AWS module', async () =>
       const original = await images.uploadOriginal({ body: png, visibility: 'private' });
       const media = { id: 'm1', original, previews: [] };
       fake.docs.set('m1', media);
-      const demand = await images.ensure('m1', ['thumb'], { mode: 'queue' });
+      const demand = (await images.ensure('m1', ['thumb'], { mode: 'queue' })).results;
       await workUntil({ resizers: [images], logger: silent }, () => media.previews.length === 1);
       console.log(JSON.stringify({ demand, read: images.read(media, ['thumb']), aws: resolved.filter((s) => s.startsWith('@aws-sdk/')), driverFiles }));
     } finally { await rm(root, { recursive: true, force: true }); }
