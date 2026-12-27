@@ -42,7 +42,7 @@ function acceptedIds(): string[] {
   );
 }
 
-test('formats is exactly what toFormat accepts and this build writes', async () => {
+test('formats lists the preview images this Sharp build can write', async () => {
   const image = solid(16, 16, 100, 100, 100);
   const accepted = acceptedIds();
   assert.ok(
@@ -50,6 +50,10 @@ test('formats is exactly what toFormat accepts and this build writes', async () 
     'sanity check: the list holds the aliases',
   );
   for (const id of accepted) {
+    if (['raw', 'dz', 'tile'].includes(id)) {
+      assert.equal(engine.formats.includes(id), false, id);
+      continue;
+    }
     // heif and heic have no default compression; everything else writes with no options.
     const options =
       id === 'heif' || id === 'heic' ? { compression: 'av1' as const } : {};
@@ -71,8 +75,26 @@ test('formats is exactly what toFormat accepts and this build writes', async () 
 });
 
 test('formats names the aliases a host may have configured', () => {
-  for (const id of ['jpg', 'jpe', 'tif', 'heic', 'tile']) {
+  for (const id of ['jpg', 'jpe', 'tif', 'heic']) {
     assert.ok(engine.formats.includes(id), id);
+  }
+});
+
+test('Sharp refuses raw data and archives during startup and direct encoding', async () => {
+  for (const format of ['webp', 'raw', 'dz', 'tile']) {
+    const options = format === 'webp' ? { force: false } : {};
+    const { encode, limits } = makeImageConfig({
+      encode: { formats: { [format]: options } },
+    });
+    const invalid = { code: 'RESIZE_CONFIG_INVALID' };
+    await assert.rejects(
+      engine.verify({ formats: [format], encode, limits }),
+      invalid,
+    );
+    await assert.rejects(
+      engine.encode(solid(4, 4, 1, 2, 3), { format, options }, opts),
+      invalid,
+    );
   }
 });
 

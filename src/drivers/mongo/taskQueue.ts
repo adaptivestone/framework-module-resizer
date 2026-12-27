@@ -117,7 +117,7 @@ function schemaError(model: TaskModel): ResizeSetupError | undefined {
       : undefined;
   if (typeof row?.path === 'function' && row.options?.strict !== false) {
     for (const key of Object.keys(resizeTaskFields('File').previews[0])) {
-      if (!row.path(key)) {
+      if (key !== '_id' && !row.path(key)) {
         missing.push(`previews.${key}`);
       }
     }
@@ -138,8 +138,8 @@ function schemaError(model: TaskModel): ResizeSetupError | undefined {
 // Who holds a lease: the host name tells pods apart (every container's main process is pid 1).
 const LEASE_HOLDER = `${hostname().slice(0, 64)}:${process.pid}`;
 
-// add() reads and inserts at most twice. The second round runs only when the first insert ran into
-// an active row: another add won the gate between the read and the insert.
+// A gate can change hands once between a read and an insert. Merge conflicts on the same gate
+// have a separate budget bounded by the number of requested variants.
 const ADD_ROUNDS = 2;
 
 // The fields of a ResizeTask document this queue reads.
@@ -291,7 +291,12 @@ export class MongoTaskQueue extends TaskQueue {
           causeCode: 'RESIZE_MONGO_MODEL_MISSING',
         };
       }
-      for (let round = 0; round < ADD_ROUNDS; round++) {
+      const requested = canonicalizeVariants(task.previews);
+      let attempts = 0;
+      const maxAttempts = ADD_ROUNDS + requested.length;
+      let insertAttempts = 0;
+      while (attempts < maxAttempts && insertAttempts < ADD_ROUNDS) {
+        attempts++;
         opts?.signal?.throwIfAborted();
         // The primary: a lagging secondary could report a finished task as in flight, and nothing
         // would be queued.
@@ -309,7 +314,7 @@ export class MongoTaskQueue extends TaskQueue {
             if (active.status === 'pending' || active.status === 'processing') {
               const previews = canonicalizeVariants(active.previews ?? []);
               const held = new Set(previews.map((v) => JSON.stringify(v)));
-              const additional = canonicalizeVariants(task.previews).filter(
+              const additional = requested.filter(
                 (v) => !held.has(JSON.stringify(v)),
               );
               if (additional.length > 0) {
@@ -318,6 +323,12 @@ export class MongoTaskQueue extends TaskQueue {
                     _id: active._id,
                     active: true,
                     status: { $in: ['pending', 'processing'] },
+                    // Check each complete variant atomically. Old rows may have subdocument
+                    // _ids, and another add may have retained only part of this request since
+                    // our read. Re-read instead of adding that overlap or bumping the version.
+                    $and: additional.map((variant) => ({
+                      previews: { $not: { $elemMatch: variant } },
+                    })),
                   },
                   {
                     $addToSet: { previews: { $each: additional } },
@@ -328,7 +339,8 @@ export class MongoTaskQueue extends TaskQueue {
                     ...(opts?.signal ? { signal: opts.signal } : {}),
                   },
                 );
-                // Completion won the race: retry against its successor, never discard the demand.
+                // Another merge or completion won the race. Retry against the current row.
+                // On the same gate each conflict accounts for at least one requested variant.
                 if (!merged) {
                   continue;
                 }
@@ -352,14 +364,19 @@ export class MongoTaskQueue extends TaskQueue {
             opts?.signal ? { signal: opts.signal } : {},
           );
         }
-        const taskId = await insertActive(model, task, opts);
+        insertAttempts++;
+        const taskId = await insertActive(
+          model,
+          { ...task, previews: requested },
+          opts,
+        );
         if (taskId !== null) {
           this.#checkGateOnce(model);
           return { status: 'added', taskId };
         }
         // Another add won the gate between the read and the insert: the next round reads it.
       }
-      // The gate changed hands in both rounds. Do not claim coverage that was never confirmed.
+      // Repeated races exhausted the budget. Do not claim coverage that was never confirmed.
       return { status: 'unconfirmed' };
     } catch (err) {
       if (

@@ -27,6 +27,7 @@ import {
   TaskQueue,
 } from '../contracts/taskQueue.ts';
 import { ResizeSetupError } from '../errors.ts';
+import { logNeverThrow } from '../helpers/log.ts';
 import type {
   MissingPreview,
   QueueTimingOptions,
@@ -291,7 +292,8 @@ export class SqsTaskQueue extends TaskQueue {
         opts?.signal ? { abortSignal: opts.signal } : {},
       );
     } else {
-      this.#logger.error(
+      logNeverThrow(
+        this.#logger,
         `resize sqs: task ${task.taskId} is dead and no deadLetterQueueUrl is set — deleting it (${error})`,
       );
     }
@@ -363,8 +365,11 @@ export class SqsTaskQueue extends TaskQueue {
       // Clients before @aws-sdk/client-sqs 3.572 drop MessageSystemAttributeNames: every delivery
       // then reads as attempt 1, so a failing task would be retried forever.
       this.#warnedNoReceiveCount = true;
-      this.#logger.warn(
+      logNeverThrow(
+        this.#logger,
         'resize sqs: a message came without ApproximateReceiveCount — attempts cannot be counted, so failing tasks are never dead-lettered; a worker needs @aws-sdk/client-sqs >= 3.572',
+        undefined,
+        'warn',
       );
     }
     const receipt = message.ReceiptHandle as string;
@@ -393,7 +398,10 @@ export class SqsTaskQueue extends TaskQueue {
     reason: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.#logger.error(`resize sqs: ${reason} in message ${message.MessageId}`);
+    logNeverThrow(
+      this.#logger,
+      `resize sqs: ${reason} in message ${message.MessageId}`,
+    );
     if (!this.#opts.deadLetterQueueUrl || !message.ReceiptHandle) {
       return;
     }

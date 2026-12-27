@@ -20,7 +20,14 @@ Enlargement is opt-in. With the default `upscale: false`, a 100×80 source in a
 images and off for all `inside` images. See the [0.7 migration](../UPGRADING.md#from-061-to-070)
 before changing a one-sided profile.
 
-For SVG, a shared decode may rasterize at a higher density for a larger profile.
+With SVG `beforeSteps`, the decoder chooses one density for the pipeline's entire
+configured catalog, subject to renderer and pixel limits. Requesting a subset or
+finding some previews cached leaves the step's input unchanged. Only missing requested
+outputs are encoded. A large upscaled profile can increase the work for smaller ones.
+Give it a separate pipeline if needed. Bump the pipeline version when changing its
+largest scale if existing previews should reflect that change.
+
+Use `meta.scale` for source coordinates and `steps` for effects in output pixels.
 After a size-changing `beforeStep`, the renderer plans the output in natural source units.
 For example, cropping a 100×100 SVG to its left half gives a natural size of 50×100
 even when the shared raster was 400×400. Enlargement remains opt-in.

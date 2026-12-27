@@ -135,7 +135,12 @@ describe('S3Storage', () => {
 
   test('routes original and derived preview to their own buckets while retaining grouping', async () => {
     const { client, sent } = fakeClient();
-    const opts = { bucketPublic: 'pub', bucketPrivate: 'priv', client };
+    const opts = {
+      bucketPublic: 'pub',
+      bucketPrivate: 'priv',
+      region: 'us-east-1',
+      client,
+    };
     const parent = await new S3Storage(opts).upload({
       ...args('originals/a.jpg', 'private'),
       namespace: 'users/u1',
@@ -198,6 +203,38 @@ describe('S3Storage', () => {
     );
   });
 
+  test('public URLs use the configured region, then AWS_REGION captured at construction', () => {
+    const previous = process.env.AWS_REGION;
+    try {
+      process.env.AWS_REGION = 'eu-west-1';
+      const ref = { bucket: 'pub', key: 'p.webp' };
+      const fromEnv = new S3Storage({ bucketPublic: 'pub' });
+      const explicit = new S3Storage({
+        bucketPublic: 'pub',
+        region: 'ap-south-1',
+      });
+      delete process.env.AWS_REGION;
+      assert.equal(
+        fromEnv.publicUrl(ref),
+        'https://pub.s3.eu-west-1.amazonaws.com/p.webp',
+      );
+      assert.equal(
+        explicit.publicUrl(ref),
+        'https://pub.s3.ap-south-1.amazonaws.com/p.webp',
+      );
+      assert.equal(
+        new S3Storage({ bucketPublic: 'pub' }).publicUrl(ref),
+        'https://pub.s3.us-east-1.amazonaws.com/p.webp',
+      );
+    } finally {
+      if (previous === undefined) {
+        delete process.env.AWS_REGION;
+      } else {
+        process.env.AWS_REGION = previous;
+      }
+    }
+  });
+
   for (const region of ['eu-west-1', undefined]) {
     test(`AWS path-style URL uses ${region ?? 'us-east-1 by default'} without an endpoint`, () => {
       const { client, sent } = fakeClient();
@@ -209,7 +246,7 @@ describe('S3Storage', () => {
       });
       assert.equal(
         s.publicUrl({ bucket: 'pub', key: 'previews/a.jpg' }),
-        `https://s3.${region ?? 'us-east-1'}.amazonaws.com/pub/previews/a.jpg`,
+        `https://s3.${region ?? (process.env.AWS_REGION || 'us-east-1')}.amazonaws.com/pub/previews/a.jpg`,
       );
       assert.equal(sent.length, 0);
     });

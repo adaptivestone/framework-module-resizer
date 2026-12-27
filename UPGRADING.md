@@ -3,6 +3,24 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.8.0 to 0.8.1
+
+Keep the existing profiles, queue and indexes. The built-in models need no data migration.
+Update workers and producers together and call `verify()` at startup.
+
+- For a custom MongoDB model, check `original.storageRef` and the types of `previews`
+  and `resizeCleanup` against [the storage contract](./docs/storage.md). Queue merges
+  accept existing preview subdocuments with `_id`. New built-in task rows omit it.
+- With Sharp, remove `force: false` and choose image formats instead of `raw`, `dz`
+  or `tile`. If an old profile stored invalid files, correct the settings and
+  [invalidate](./README.md#operations) any affected previews that would otherwise be reused.
+- SVG `beforeSteps` now use the largest scale required by the pipeline's configured
+  profiles, even for a small request. Existing previews remain cached. To refresh
+  affected previews, invalidate them or bump the pipeline's `version`. See
+  [rendering profiles](./docs/render.md) before changing the largest profile.
+- If S3 region selection relies on an injected client or an SDK profile alone, set
+  `region` or `publicBaseUrl` explicitly for synchronous bucket URLs.
+
 ## From 0.7.0 to 0.8.0
 
 **Before upgrading** check for an experimental Lambda handler or a copied task model.

@@ -26,6 +26,8 @@ export function resizeTaskFields(mediaModelName: string) {
     // The requested variants (MissingPreview shape); the worker computes the stored Preview rows.
     previews: [
       {
+        // A queued variant is identified by its six fields, not a generated subdocument id.
+        _id: false,
         profile: { type: String, required: true },
         sizeKey: { type: String, required: true },
         format: { type: String, required: true },

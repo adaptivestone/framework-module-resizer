@@ -1,3 +1,25 @@
+# 0.8.1
+
+The public API is unchanged. See [upgrading from 0.8.0](./UPGRADING.md#from-080-to-081)
+for custom schemas, encoder settings and existing SVG previews.
+
+**Fixes**
+
+- Merge overlapping MongoDB requests atomically. A duplicate no longer bumps
+  `demandVersion` or schedules another delivery, including on older rows with subdocument IDs.
+- Reject media schemas that drop storage references or cannot hold preview and cleanup rows.
+- Verify that Sharp produces the requested image format. Reject `force: false`, raw pixels
+  and Deep Zoom archives as preview settings.
+- Give SVG `beforeSteps` the same input scale across request batches and cache hits.
+- Account for time spent claiming work and confirm short leases before starting the handler.
+- Use `AWS_REGION` for S3 bucket URLs when no region is set in code.
+- Keep SQS acknowledgements and dead-letter handling working when a logger throws.
+- Accept a `Uint8Array` created in another JavaScript realm in `uploadOriginal`.
+
+**Documentation**
+
+- Show where to find dispatch issues and non-retryable inline failures in the public report.
+
 # 0.8.0
 
 [Upgrade from 0.7.0](./UPGRADING.md#from-070-to-080) before updating applications.

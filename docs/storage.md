@@ -8,8 +8,12 @@ the affected scope. Backfill a revision for each existing original before reques
 The media schema now includes `original.sourceRevision`, `previews[].sourceRevision`,
 `previews[].generation`, `previews[].profileStamp`, `resizeGenerations` and `resizeCleanup`.
 Spread the current `resizeMediaSchemaFragment` and keep `minimize: false`. Include
-`resizeMediaPaths` in projections. `MongoMediaStore.verify()` rejects a schema
-that strips the revision fields before a profile command can write.
+`resizeMediaPaths` in projections. `MongoMediaStore.verify()` checks revision fields,
+`original.storageRef` and the shapes of `previews` and `resizeCleanup`. For either list,
+use document arrays, arrays of `Mixed` or a `Mixed` field. Cleanup rows carry `id`,
+`resizer`, `pipeline`, `notBefore` (a date) and `ref`. Store locators in `Mixed` or
+declare fields matching the storage driver. Check a custom locator with an actual write
+and read because schema verification cannot infer the driver's keys or scalar type.
 
 `loadMedia` returns `LoadedMedia | null`. Keep `previews: []` on a new record and preserve
 `resizeGenerations` when loading. An explicit `{}` means the stored generation is zero.

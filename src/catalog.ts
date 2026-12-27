@@ -211,6 +211,17 @@ export class Catalog {
     }
   }
 
+  /** One variant per profile suffices to size the shared input to vector beforeSteps. */
+  forDecode(pipeline: string): CompiledVariant[] {
+    const variants: CompiledVariant[] = [];
+    for (const profile of this.#profiles.values()) {
+      if (profile.pipeline === pipeline) {
+        variants.push(profile.variants[0]);
+      }
+    }
+    return variants;
+  }
+
   select(selection: string | readonly string[]): CompiledProfile[] {
     const names = typeof selection === 'string' ? [selection] : selection;
     if (!Array.isArray(names)) {

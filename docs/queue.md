@@ -4,7 +4,9 @@ Mongo retains additional canonical variant payloads in the active task. Pending 
 union. A claim is a snapshot; if more demand arrives while it runs, completing that delivery makes
 the durable task pending again, with a fresh attempt budget. The add/complete conditions close the
 race where completion removes the active gate before an enqueue can merge its demand. No later
-read or additional enqueue is needed for confirmed Mongo demand. For a duplicate, Mongo
+read or additional enqueue is needed for confirmed Mongo demand. Mongo compares all six
+variant fields atomically, ignoring any older subdocument `_id`. Only genuinely new
+variants advance `demandVersion`. For a duplicate, Mongo
 returns the complete runnable task payload from the primary read. The dispatcher checks it
 for matching variants and conflicting recipes without reading the active task again.
 
@@ -43,6 +45,11 @@ This uses a fresh cancellation signal and does not extend the caller's enqueue b
 Queue and lock mutations receive optional `{ signal }`; drivers should propagate it to I/O and
 must preserve fencing when a cancellation races a write. A driver that ignores cancellation still
 cannot hold its caller indefinitely. Broker drivers must round-trip `gateKey` and `gateOwner`.
+
+The worker counts time spent in `claim` against the initial lease. If half the lease or
+less remains, it confirms ownership with a bounded `renew` before starting the handler.
+This can add one renewal after a long SQS poll. A refused, late or uncertain confirmation
+leaves the task for redelivery.
 
 Heartbeats are serialized and bounded by both the operation budget and the last confirmed lease.
 An uncertain renewal is never overlapped with another request. Once the last confirmed lease

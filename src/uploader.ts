@@ -15,7 +15,7 @@ import {
   ResizeSetupError,
   ResizeStorageError,
 } from './errors.ts';
-import { asBuffer, isBytes } from './helpers/bytes.ts';
+import { asBuffer, isByteArray, isBytes } from './helpers/bytes.ts';
 import { hasErrorClass } from './helpers/errorClass.ts';
 import { isModuleError, messageText, notRetryable } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
@@ -355,10 +355,7 @@ export class Uploader {
 
   /** The upload itself: check, measure and store the original, or throw why it was refused. */
   async #store(opts: UploadOriginalOpts): Promise<Required<Original>> {
-    if (
-      !opts ||
-      (!Buffer.isBuffer(opts.body) && !(opts.body instanceof Uint8Array))
-    ) {
+    if (!isByteArray(opts?.body)) {
       throw new ResizeOriginalError(
         'resize uploadOriginal: body must be a Buffer or Uint8Array',
         { code: 'RESIZE_ORIGINAL_BODY_INVALID' },

@@ -120,8 +120,11 @@ export class S3Storage extends ResizeStorage {
         { code: 'RESIZE_CONFIG_REMOVED_KEY' },
       );
     }
-    // erasableSyntaxOnly: no parameter properties — assign fields explicitly.
-    this.#opts = opts;
+    // publicUrl is synchronous. Capture the same region for it and the lazy SDK client.
+    this.#opts = {
+      ...opts,
+      region: opts.region ?? (process.env.AWS_REGION || undefined),
+    };
   }
 
   /**

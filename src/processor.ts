@@ -1239,11 +1239,15 @@ export class Processor {
     const rules = planRules(config, scope, pipeline, engine.animatedFormats);
     let plans = planVariants(info, pending, rules);
 
-    // ONE decode per task, at the largest box the plan needs; with beforeSteps at least the
-    // source's own size, so the steps see the whole source.
+    // Pixel-based beforeSteps need a stable input scale across request subsets and cache hits.
+    // Only the decode box uses the whole pipeline. Render just the missing variants.
+    const decodePlans =
+      info.vector && beforeSteps.length > 0
+        ? planVariants(info, catalog.forDecode(pipelineName), rules)
+        : plans;
     let raster: Raster | undefined = await decodeSource(
       source,
-      decodeBox(info, plans, { atLeastOwnSize: beforeSteps.length > 0 }),
+      decodeBox(info, decodePlans, { atLeastOwnSize: beforeSteps.length > 0 }),
       {
         limits,
         signal,
@@ -1291,19 +1295,19 @@ export class Processor {
             : height,
           pages: 1,
           animated: false,
-          // Keep the vector's density available to larger outputs: reduceToBox never enlarges,
-          // and must not first discard it by clamping the box to the natural size.
-          vector: info.vector === true,
         };
         plans = planVariants(planned, pending, rules);
       }
-      // The sizes are rendered from the plan's box, not each from the full-size raster.
-      raster = await reduceToBox(
-        raster,
-        decodeBox(planned, plans, { atLeastOwnSize: false }),
-        engine,
-        engineOptions,
-      );
+      // An intermediate resize to the requested subset would reintroduce batch-dependent
+      // sampling for vectors. Resize those directly from the shared step result.
+      if (!info.vector) {
+        raster = await reduceToBox(
+          raster,
+          decodeBox(planned, plans, { atLeastOwnSize: false }),
+          engine,
+          engineOptions,
+        );
+      }
     }
 
     // From here only `sized` holds the raster; it is cleared once the variants are done, so the
