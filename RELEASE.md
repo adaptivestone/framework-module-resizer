@@ -182,9 +182,9 @@ version in a host with the API and worker running the same profile catalog.
 - [ ] Install the version under test. For a new host run `npx --no -- resize-scaffold`,
       configure storage, media and queues, spread `resizeMediaSchemaFragment` and create the
       task indexes via a migration. Run `npm run gen` and `npx --no -- resize-scaffold --check`.
-- [ ] For an upgrade follow [UPGRADING.md](./UPGRADING.md). Stop producers, drain old tasks,
-      migrate the schema and backfill `original.sourceRevision`. The new worker must never
-      receive raw-size jobs. Check that no deployed config uses `variantSteps`.
+- [ ] Follow [UPGRADING.md](./UPGRADING.md) for the installed version. From 0.6.1, drain
+      affected one-sided tasks before changing their profiles. Compare existing two-sided
+      previews before and after deployment. Unchanged recipes should still read as ready.
 - [ ] Call `await resizer.verify()` at boot. Save a private upload, call
       `await resizer.readAndQueue(file, ['thumb'])` and check both the snapshot and the receipt.
       Run `npm run cli ResizeWorker`. Reload the document and confirm that
@@ -194,7 +194,7 @@ version in a host with the API and worker running the same profile catalog.
 - [ ] Stop a worker during a task and check recovery on the next worker. Invalidate the pipeline
       during a render and confirm that the old attempt cannot publish a row.
 - [ ] Use `await resizer.ensure(id, ['thumb'], { mode: 'inline' })` in a host scaffolded with
-      `--eager`. Check `created` and then `alreadyReady`. Repeat with `mode: 'queue'` on a
+      `--inline`. Check `created` and then `alreadyReady`. Repeat with `mode: 'queue'` on a
       queued host, checking the result for every profile and format.
 - [ ] Replace a preview, confirm the previous URL works throughout retention, run `drainCleanup`
       after the deadline and check that only retired objects disappear. Test `revoke` separately.
@@ -218,7 +218,7 @@ timeout, and only for a task that names its pipeline:
 ```js
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const preview = { geometry: { mode: 'width', width: 620 }, formats: ['jpeg'] };
+const preview = { geometry: { mode: 'inside', width: 620 }, formats: ['jpeg'] };
 const resizer = await createResizer(config, {
   profiles: {
     thumb: preview,

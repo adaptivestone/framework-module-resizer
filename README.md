@@ -1843,7 +1843,7 @@ Measured with `SIGSTOP` on one machine, not on Lambda's freeze: a delivery can r
   line naming what it serves: `resize worker started: queues 'default', 'bulk'; Resizers 'default',
   'listings'`. A worker that consumes nothing writes no start line. Disabled
   (`worker.enabled: false`), it logs a `warn`; with no task queue on any Resizer, the `error` line
-  `resize worker: no Resizer has a task queue (eager-only wiring)`. In both cases the command
+  `resize worker: no Resizer has a task queue (inline-only wiring)`. In both cases the command
   resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1.
 - **Task states (Mongo):** `pending → processing → completed`. A row's `active` is `true` from
   `add()` until the task completes: the row is the gate of its Resizer, media, pipeline and queue (see
@@ -1920,7 +1920,7 @@ Measured with `SIGSTOP` on one machine, not on Lambda's freeze: a delivery can r
   hold both its input and result, about 400 MB at the default 50 MP budget with four channels. The
   result's pixel limit is checked after the last step, so an oversized result is already allocated
   when rejected. Size worker containers with room for codec and host-step allocations. See
-  [Rendering changes in 0.6](./docs/0.6-render.md).
+  [Geometry and rendering](./docs/0.6-render.md).
 - **At-least-once delivery:** a task can run more than once. The worker skips previews that
   already exist fresh, and the media store keeps one row per preview identity, so a repeat never
   duplicates them. A task completes only when every requested
@@ -2385,7 +2385,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | tasks stay `pending` on one queue | no worker consumes that queue — start `npm run cli ResizeWorker -- --queue=<name>`. The gate is per queue: such a task blocks new tasks for its media and pipeline on that queue only, never reads on another queue |
 | models fail to load (framework ≥5.1 reports a duplicate framework copy explicitly at boot) | two `@adaptivestone/framework` copies resolve (npm link / nested install) — dedupe to exactly one |
 | previews never appear | the worker process isn't running, or `worker.enabled` is `false` in that process (it logs the `warn` `resize worker disabled — this process consumes no tasks; …`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1) |
-| `resize worker: no Resizer has a task queue (eager-only wiring)` | this process consumes nothing: the same mistake as a disabled worker, with the same result (an `error` line, and the command resolves `false`) — set `queue` and `queues`, or do not run a worker |
+| `resize worker: no Resizer has a task queue (inline-only wiring)` | this process consumes nothing: the same mistake as a disabled worker, with the same result (an `error` line, and the command resolves `false`) — set `queue` and `queues`, or do not run a worker |
 | a deleted preview is still served by the CDN | every public object `S3Storage` uploads is cached for a year by default (`immutable`; see `cacheControl` under `S3Storage` in [Drivers](#drivers)): purge the CDN path (browsers that already have it may keep it until it expires) |
 | first read of a new size is slow to fill | `readAndQueue()` queues missing previews. Call queued `ensure()` at upload to request them earlier |
 
