@@ -52,7 +52,7 @@ This can add one renewal after a long SQS poll. A refused, late or uncertain con
 leaves the task for redelivery.
 
 Heartbeats are serialized and bounded by both the operation budget and the last confirmed lease.
-An uncertain renewal is never overlapped with another request. Once the last confirmed lease
-expires, the handler is aborted and the delivery makes no completion, failure or gate mutation.
+If a renewal times out or the last confirmed lease expires, the worker aborts the handler
+and leaves the delivery for retry. It sends no completion, failure or further gate mutation.
 Mongo extensions use `$max` so a delayed earlier renewal cannot shorten a newer lease. These
 bounds use monotonic time locally; timeouts and lease loss do not cancel arbitrary host code.

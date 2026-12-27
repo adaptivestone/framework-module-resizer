@@ -572,7 +572,6 @@ export class Consumer {
       // The renewals not answered yet: one may still report the lease lost when the task ends.
       const renewals = new Set<Promise<void>>();
       let renewalPending = false;
-      let renewalUncertain = false;
       const renewLease = () => {
         if (performance.now() >= leaseDeadline) {
           loseLease();
@@ -627,13 +626,15 @@ export class Consumer {
                 ResizeError.isResizeError(err) &&
                 err.code === 'RESIZE_QUEUE_TIMEOUT'
               ) {
-                renewalUncertain = true;
+                // The I/O timeout can fire just before the lease timer. The driver may
+                // still be renewing, so no terminal action can safely follow it.
+                loseLease();
               }
               logNeverThrow(logger, 'resize worker: lease renewal failed', err);
             },
           )
           .finally(() => {
-            renewalPending = renewalUncertain;
+            renewalPending = false;
           });
         renewals.add(renewal);
         void renewal.then(() => renewals.delete(renewal));
@@ -751,6 +752,7 @@ export class Consumer {
         renewals.size > 0 &&
         !(await this.#within(Promise.all(renewals).then(nothing), gateDeadline))
       ) {
+        loseLease();
         logNeverThrow(
           logger,
           this.#cut.aborted

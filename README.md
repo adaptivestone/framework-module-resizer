@@ -366,8 +366,8 @@ never settles means inline `ensure()` never returns.
 When a task's handler ends, the worker first waits for a lease renewal still in flight, on every
 task queue (a gating one too), within the same `min(leaseMs, 30000)` ms its gate calls get: a
 renewal that then answers `false` means the lease was lost, so there is no completion, failure or
-event, and the task is left to its next delivery. A renewal that does not answer in that time is
-logged, and the task ends without it (its gate calls are then sent without waiting).
+event, and the task is left to its next delivery. A renewal that times out also leaves the task
+for redelivery. The worker logs the timeout and sends no further gate or completion request.
 `logger` receives the worker loop's own messages, failed gate lock calls included; a logger that
 throws never stops the loop. `runWorker` resolves `true` after a run, and `false` when no Resizer has
 a task queue, so the process consumes nothing (an `error` line says so). Framework hosts run

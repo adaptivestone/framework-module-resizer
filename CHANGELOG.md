@@ -12,6 +12,7 @@ for custom schemas, encoder settings and existing SVG previews.
   and Deep Zoom archives as preview settings.
 - Give SVG `beforeSteps` the same input scale across request batches and cache hits.
 - Account for time spent claiming work and confirm short leases before starting the handler.
+  Leave a delivery for retry if a renewal times out, even when rendering has finished.
 - Use `AWS_REGION` for S3 bucket URLs when no region is set in code.
 - Keep SQS acknowledgements and dead-letter handling working when a logger throws.
 - Accept a `Uint8Array` created in another JavaScript realm in `uploadOriginal`.

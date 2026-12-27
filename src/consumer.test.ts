@@ -546,6 +546,34 @@ describe('Consumer', () => {
     assert.equal(aborted, true);
   });
 
+  test('a finished handler cannot acknowledge work after an unconfirmed renewal', async () => {
+    const tasks = new MemoryTaskQueue({
+      timing: { ...fastTiming, operationTimeoutMs: 15 },
+    });
+    await tasks.add(newTask());
+    const sent = Promise.withResolvers<void>();
+    tasks.renew = () => {
+      sent.resolve();
+      return new Promise<boolean>(() => {});
+    };
+    let timedOut = false;
+    const events = await runUntil(
+      tasks,
+      () => sent.promise,
+      () => timedOut,
+      {
+        logger: {
+          ...silent,
+          error: (line) => {
+            timedOut = String(line).includes('lease renewal failed');
+          },
+        },
+      },
+    );
+    assert.deepEqual(events, []);
+    assert.equal(tasks.rows[0].status, 'processing');
+  });
+
   test('a claim error is logged and the loop keeps going', async () => {
     const tasks = new MemoryTaskQueue({ timing: fastTiming });
     await tasks.add(newTask());
