@@ -93,6 +93,7 @@ for (const [name, geometry, expected] of [
       assert.deepEqual([row.actualWidth, row.actualHeight], expected);
     }
     assert.equal(alone.row.encodeSig, together.row.encodeSig);
+    assert.deepEqual(alone.decoded, together.decoded);
     assert.deepEqual(together.decoded, [[400, 400, 4]]);
     // The larger output uses the high-density crop, without first reducing it to 50×100.
     assert.ok(
@@ -106,3 +107,49 @@ for (const [name, geometry, expected] of [
     );
   });
 }
+
+test('SVG beforeSteps produce the same pixels for a profile alone and in a batch', async () => {
+  const scales: number[] = [];
+  const world = await profileWorld({
+    body: Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="50" height="100"/></svg>',
+    ),
+    profiles: {
+      small: { mode: 'inside', width: 100, formats: ['png'] },
+      large: { mode: 'inside', width: 1000, upscale: true, formats: ['png'] },
+      poster: {
+        mode: 'inside',
+        width: 2000,
+        upscale: true,
+        pipeline: 'other',
+        formats: ['png'],
+      },
+    },
+    config: { encode: { formats: { png: {} } } },
+    pipelines: {
+      default: {
+        beforeSteps: [
+          (raster, meta) => {
+            scales.push(meta.scale);
+            return sharpToRaster(rasterToSharp(raster).blur(5));
+          },
+        ],
+      },
+      other: {},
+    },
+  });
+  async function pixels(names: string[]) {
+    const rows = createdRows((await world.images.ensure('m', names)).results);
+    assert.equal(rows.length, names.length);
+    const small = rows.find((row) => row.sizeKey === '@small');
+    assert.ok(small);
+    const bytes = world.files.get(refKey(small.storageRef));
+    assert.ok(bytes);
+    return sharp(bytes).raw().toBuffer();
+  }
+  const alone = await pixels(['small']);
+  await world.images.invalidate({ mediaId: 'm' });
+  const together = await pixels(['large', 'small']);
+  assert.deepEqual(scales, [10, 10]);
+  assert.ok(alone.equals(together));
+});

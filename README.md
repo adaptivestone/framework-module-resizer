@@ -87,6 +87,7 @@ Both expose per-format `results`. Stored results (`alreadyReady` or `created`) h
 An `accepted` result has a task ID. `issues` contains every `failed`, `superseded` or
 `unconfirmed` result with a reason and retryability. A timeout may leave a remote write in
 progress. Reload after a superseded attempt. A stored row can still lack a usable public URL.
+Invalid setup or an unknown profile can reject the call before a report exists.
 
 Include `resizeMediaPaths` in queries. A missing `resizeGenerations` can mean a legacy
 record or a partial projection. Before dispatching missing work in that case, `readAndQueue`
@@ -365,8 +366,8 @@ never settles means inline `ensure()` never returns.
 When a task's handler ends, the worker first waits for a lease renewal still in flight, on every
 task queue (a gating one too), within the same `min(leaseMs, 30000)` ms its gate calls get: a
 renewal that then answers `false` means the lease was lost, so there is no completion, failure or
-event, and the task is left to its next delivery. A renewal that does not answer in that time is
-logged, and the task ends without it (its gate calls are then sent without waiting).
+event, and the task is left to its next delivery. A renewal that times out also leaves the task
+for redelivery. The worker logs the timeout and sends no further gate or completion request.
 `logger` receives the worker loop's own messages, failed gate lock calls included; a logger that
 throws never stops the loop. `runWorker` resolves `true` after a run, and `false` when no Resizer has
 a task queue, so the process consumes nothing (an `error` line says so). Framework hosts run
@@ -394,7 +395,7 @@ are configured with `upload.formats` and encoder settings with `encode.formats`.
 | `encode.flatten` | `{ formats: ['jpeg'], background: '#ffffff' }` | Formats whose transparency is flattened |
 | `limits.inputPixels` | `268402689` | Sharp's input limit on the bytes a decoder reads (one frame of an animation); pixels the module renders itself are not limited by it |
 | `limits.sourcePixels` | `50000000` | Largest frame, rejected before decoding |
-| `limits.sourceBytes` | `268435456` (256 MiB) | Largest original a worker, inline `ensure()` or `adoptOriginal()` reads into memory, and largest body `uploadOriginal()` accepts whatever `upload.maxBytes` says. Over it: a task is dead-lettered at once with `RESIZE_SOURCE_TOO_LARGE`, inline `ensure()` and `adoptOriginal()` reject with that code, and `uploadOriginal()` rejects with `RESIZE_ORIGINAL_TOO_LARGE` and stores nothing. Not signed into previews, so raising it regenerates nothing. It holds an uncompressed 8-bit TIFF at the default `limits.sourcePixels` (143 MiB), not a 16-bit one (286 MiB), which is refused. A host that holds those or long animated GIFs, or that raises `limits.sourcePixels`, raises this too |
+| `limits.sourceBytes` | `268435456` (256 MiB) | Largest original a worker, inline `ensure()` or `adoptOriginal()` reads into memory, and largest body `uploadOriginal()` accepts whatever `upload.maxBytes` says. Above this limit a task is dead-lettered at once with `RESIZE_SOURCE_TOO_LARGE`. Inline `ensure()` reports that code in `issues` and `adoptOriginal()` rejects with it. `uploadOriginal()` rejects with `RESIZE_ORIGINAL_TOO_LARGE` and stores nothing. Not signed into previews, so raising it regenerates nothing. It holds an uncompressed 8-bit TIFF at the default `limits.sourcePixels` (143 MiB), not a 16-bit one (286 MiB), which is refused. A host that holds those or long animated GIFs, or that raises `limits.sourcePixels`, raises this too |
 | `limits.resultDimension` | `5000` | Largest side of a profile and its rendered output. Derived sides stay within this limit |
 | `limits.animationFrames` | `64` | Frame limit per animated output; each size is independently shortened to fit `min(sourcePixels, inputPixels)` at the larger of source and output frame size. Other requested sizes cannot shorten it |
 | `limits.processingTimeoutSeconds` | `30` | Timeout per decode, resize and encode operation, at most `3600`, the longest Sharp accepts. A `variantStep`'s `rasterToSharp` chain, from a raster the module handed over or made from one through `sharpToRaster` (a raster read back from a `.clone()` has none), gets it too; `beforeSteps` and other host code in a step do not (see Pipelines). An AVIF encode is not interrupted by it: at effort 9 on 2000×1200, with a limit of 1 s, it ran about a minute, as on 0.3.0, and created the file. A custom engine applies it itself (see [Engines](#engines)) |
@@ -430,7 +431,9 @@ const pipelines = {
 `source` is the decoder's `SourceInfo` for the original. For a raster source the step sees the
 upright original at its own size; a vector source (SVG) is rendered at least at its natural size
 and can be larger, so multiply coordinates stored in the source's units by `scale` (the width of
-the raster the step receives divided by `source.width`). When a step changes the size, every
+the raster the step receives divided by `source.width`). For vector `beforeSteps` the decoder
+considers all profiles configured on that pipeline, so the input scale is stable across
+request subsets and cache hits. See [SVG sizing](./docs/render.md). When a step changes the size, every
 variant is planned from its result. A `beforeStep` or `variantStep` that resolves with anything that
 is not a one-frame `Raster` (a `Buffer`, a Sharp instance, a raster whose `data` length does not
 match its `info`) fails with `ResizeSetupError` `RESIZE_PIPELINE_STEP_INVALID`, and so does
@@ -605,11 +608,9 @@ A missing `src/config/resize.ts` means no queues, the default `worker` and the d
 `coordination`. Only `queue: false` in the Resizer's own file (with no `queueName` option),
 `tasks: false` in code, or a task queue and `coordination` both passed in code keep a Resizer from
 reading `src/config/resize.ts`; every other Resizer validates that whole file on first use. A
-malformed `queues` or `worker` section there then fails in one of two ways:
-
-- A Resizer that reads a broken config file fails at initialization. `verify()` and worker
-  startup surface that error. A dispatch failure after setup leaves the current `view` available.
-  Inspect `demand` for the affected formats and reasons.
+malformed `queues` or `worker` section fails initialization. `verify()` and worker startup
+surface that error. A dispatch failure after setup leaves the current `view` available in
+`readAndQueue`. Inspect `issues` for failures and `results` for all requested formats.
 
 `src/config/resize.ts` needs `mediaModelName` only while the default Resizer reads it as its own
 file.
@@ -794,6 +795,7 @@ markup.
 | `bucketPublic` | required | Previews |
 | `bucketPrivate` | for private uploads | Originals; must differ from `bucketPublic` |
 | `publicBaseUrl` | optional | CDN/base URL |
+| `region` | optional | Explicit AWS region, otherwise `AWS_REGION` at construction |
 | `cacheControl` | optional | `Cache-Control` of public objects; `false` sends none |
 | `client` | optional | An existing `S3Client`; otherwise one is built from `region` / `endpoint` / `forcePathStyle` |
 
@@ -809,6 +811,8 @@ from a client's input: within those buckets it would publish previews of someone
 `forcePathStyle` (`<endpoint>/<bucket>/<key>`; without an endpoint,
 `https://s3.<region>.amazonaws.com/<bucket>/<key>`). China regions (`cn-…`) use
 `amazonaws.com.cn` in both forms. SVG objects are uploaded with `Content-Disposition: attachment`.
+Synchronous bucket URLs use `region`, then `AWS_REGION`, then `us-east-1`. When only an
+injected client or shared SDK profile knows the region, set `region` or `publicBaseUrl` explicitly.
 
 Every public object `S3Storage` uploads (previews and public raster originals, and a host's own
 direct uploads) carries `Cache-Control: public, max-age=31536000, immutable`, unless `cacheControl`
@@ -1158,8 +1162,9 @@ or a key of the wrong type, does not compile.
 private original, and is an input format only. Its size comes from Sharp, including one derived from
 `viewBox`; a fractional natural size is stored rounded, at least 1 px a side; unreadable or unsized
 SVG is rejected. The module does not sanitize SVG markup. It renders an SVG once per task, before any
-pipeline step, in a separate Node process, at the largest size the requested previews need (with
-`beforeSteps`, at least its natural size). Steps get the rendered pixels, never markup.
+pipeline step, in a separate Node process. By default the largest requested preview determines
+the render scale. With `beforeSteps` the decoder uses the largest scale required by the pipeline's
+configured profiles, at least the natural size, subject to renderer limits. Steps get pixels.
 
 `namespace` is a placement hint, not authorization. Previews inherit it, so it appears in their
 public URLs: put nothing in it you would not publish, such as a user id. Set it at upload and keep
@@ -1362,8 +1367,10 @@ that premultiplies its own bytes must not spread Sharp's `info`.
 Profile recipes include the engine ID. Bump the pipeline version when its implementation
 changes under the same ID.
 
-`SharpEngine.formats` lists every id Sharp's `toFormat` accepts that this build can write, aliases
-included. An alias takes nothing from `jpeg`'s settings: a profile using `jpg` needs its own
+`SharpEngine.formats` lists writable preview image formats and their aliases. It excludes
+raw pixels (`raw`) and Deep Zoom archives (`dz` and `tile`). `verify()` and encoding both
+reject `force: false` because it can return raw input pixels. The engine checks the actual
+output format before upload. A profile using `jpg` needs its own
 `encode.formats.jpg`, and `encode.flatten.formats` must name it, or transparent pixels turn black.
 Naming it there changes its signature, so its stored previews regenerate.
 
@@ -2032,7 +2039,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_METRICS_INVALID` | — | At construction: the `metrics` option is not a sink (`null`, or no `count()` and `timing()` functions), or `new LogMetrics(logger, { summaryIntervalMs })` got an interval that is not a positive integer of at most 2147483647 — pass `new LogMetrics(logger)`, `new NoopMetrics()` or your own `ResizeMetrics`, or leave `metrics` out for the default |
 | `RESIZE_MONGO_INDEX_MISSING` | — | From `verify()` or at worker start, logged once as an `error` by the first added task (once per model, in the background: reads never wait for it, and the line names the code and what the gap costs: concurrent adds can each store a duplicate active task, or, for a unique index without the filter, nothing queues), or the warning "reported a task in flight without its id": the `ResizeTask` collection has no gate index — unique on exactly `{ resizer: 1, fileId: 1, pipeline: 1, queue: 1 }` with `partialFilterExpression: { active: true }` (or `{ active: { $eq: true } }`) — or does not exist yet, or an index on those keys lacks `unique` or that partial filter, or Mongoose's own index build (`autoIndex`) failed (the error's `cause`, e.g. duplicate active rows) (without the filter every add after a completed task is in flight with no id and nothing queues). Create it through your migration (e.g. `ResizeTask.createIndexes()` or `syncIndexes()`; drop a wrong index on those keys first); the module never creates indexes, and a worker on the framework CLI (`autoIndex` off) neither builds them nor waits for a build: create them before it starts |
 | `RESIZE_MONGO_LOCK_MODEL_OUTDATED` | — | From `verify()` or at worker start: the lock model's strict schema has no `owner` field, so no lock could be released before it expires (e.g. a `ResizeLock` model registered on the connection before this version, which `createResizeModels` returns as it is) — add `owner: { type: String }` (see `resizeLockFields` in `…/drivers/mongo.js`) |
-| `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` | — | Mongo schema verification found missing or incompatible paths. Spread the current `resizeMediaSchemaFragment`. Include `original.sourceRevision`, both original dimensions, `resizeGenerations`, `resizeCleanup` and the full preview row including `identity`, `origin`, `encodeSig`, `profileStamp`, `sourceRevision` and `generation`. See [the revisioned store contract](./docs/storage.md). |
+| `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` | — | Mongo schema verification found missing or incompatible paths. Spread the current `resizeMediaSchemaFragment`. Include `original.storageRef`, `original.sourceRevision`, both original dimensions, `resizeGenerations`, `resizeCleanup` and `previews`. Use document arrays or `Mixed` for both lists. Keep the full preview row including `identity`, `origin`, `encodeSig`, `profileStamp`, `sourceRevision` and `generation`. See [the revisioned store contract](./docs/storage.md). |
 | `RESIZE_MONGO_MODEL_MISSING` | — | From `verify()` or at worker start: a model does not resolve: the `ResizeTask` model (scaffold `src/models/ResizeTask.ts`), the lock model (the framework's `Lock`, needed only beside a task queue without `gatesByTask`, or the model passed to `MongoLockStore`), or the media model of a plain `MongoMediaStore` (framework hosts get `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` instead) |
 | `RESIZE_MONGO_MODEL_OUTDATED` | — | The task schema lacks required fields. Inherit `ResizeTaskModel` directly. Move custom fields and indexes into the subclass and run a migration before starting the workers. See [Upgrading](./UPGRADING.md#from-070-to-080). |
 | `RESIZE_MONGO_MODEL_REQUIRED` | — | `new MongoMediaStore()` / `new MongoLockStore()` / `new MongoTaskQueue()` needs exactly one of `model` or `getModel` — or use `mongoParts(connection, { mediaModel })` |
@@ -2083,7 +2090,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_SOURCE_DECODE_FAILED` | `true` | Sharp (or a host decoder) could not decode the source, with an error the module does not classify as damage, so the source may still be damaged (a PNG cut to its 8 signature bytes gives `Input buffer has corrupt header`); the error's `cause` says why — retried, then dead-lettered |
 | `RESIZE_SOURCE_FORMAT_UNSUPPORTED` | `false` | Every decoder refused the bytes: no decoder of this process reads that format. On a task it is dead-lettered at once; from `uploadOriginal()` or `adoptOriginal()` it is `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED`. Add a decoder for it, or reject the file. A bare ref to a non-image (an mp4, HTML, an empty object) is not this code: its task is `RESIZE_SOURCE_DECODE_FAILED`, retried up to `maxAttempts`, where `adoptOriginal()` refuses it at once |
 | `RESIZE_SOURCE_METADATA_MISSING` | `false` | A decoder found no width or height in the stored source. A task with it is dead at once. Replace the original. |
-| `RESIZE_SOURCE_TOO_LARGE` | `false` | A stored original is over a limit: `limits.sourceBytes` (bytes, default 256 MiB), `limits.sourcePixels` or `limits.inputPixels` (pixels). Its task is dead-lettered at once, and inline `ensure()` rejects with it, as `adoptOriginal()` does over `limits.sourceBytes`. Raise the limit the message names, or replace the object. Two messages name no limit, and both mean the smaller of the two pixel limits. With "over the pixel budget (N)", a decoder returned more pixels than that, as a host decoder does when it ignores its box or decodes more frames than asked — fix the decoder. With "processed source exceeds pixel limits", a `beforeStep` returned more — make the step's result smaller. At upload the same refusals are `RESIZE_ORIGINAL_TOO_LARGE` and `RESIZE_ORIGINAL_TOO_MANY_PIXELS`. |
+| `RESIZE_SOURCE_TOO_LARGE` | `false` | A stored original is over a limit: `limits.sourceBytes` (bytes, default 256 MiB), `limits.sourcePixels` or `limits.inputPixels` (pixels). Its task is dead-lettered at once. Inline `ensure()` returns a `failed` result in `issues` with `retryable: false`. `adoptOriginal()` rejects with this code over `limits.sourceBytes`. Raise the limit the message names, or replace the object. Two messages name no limit, and both mean the smaller of the two pixel limits. With "over the pixel budget (N)", a decoder returned more pixels than that, as a host decoder does when it ignores its box or decodes more frames than asked — fix the decoder. With "processed source exceeds pixel limits", a `beforeStep` returned more — make the step's result smaller. At upload the same refusals are `RESIZE_ORIGINAL_TOO_LARGE` and `RESIZE_ORIGINAL_TOO_MANY_PIXELS`. |
 | `RESIZE_SQS_QUEUE_UNKNOWN` | — | A direct `SqsTaskQueue` call (`add`, `claim`) named a queue it has no URL for — add the URL to `queues`. A Resizer never gets it: its call on such a name is `RESIZE_QUEUE_NOT_SERVED` before any gate lock or `add()` (see that row) |
 | `RESIZE_SQS_QUEUE_URL_REQUIRED` | — | At construction: `new SqsTaskQueue()` with neither `queueUrl` nor a `queues` entry — pass the `'default'` queue's URL, or name every queue it serves in `queues` (`queueUrl` is optional beside `queues`; a framework `queues` entry with driver `'sqs'` and no `queueUrl` fails with `RESIZE_CONFIG_INVALID` instead) |
 | `RESIZE_STORAGE` | `true` | The default code of a `ResizeStorageError` whose throw names none. It comes from a host's or a custom driver's code: read its message. |

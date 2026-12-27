@@ -15,8 +15,8 @@ import { ResizeConfigError } from '../errors.ts';
 import { isAvifBuffer } from '../helpers/imageFormat.ts';
 import { rasterInput, readRaster } from './sharpRaster.ts';
 
-// Every id Sharp's toFormat() accepts, under the `sharp.format` entry that says whether this build
-// writes it to a Buffer. A fixed table, because `output.alias` is incomplete and a global libvips
+// Preview image formats only. Sharp can also write raw pixels and Deep Zoom archives.
+// A fixed table, because `output.alias` is incomplete and a global libvips
 // reports outputs toFormat() refuses. Aliases are listed: a host with `formats: ['jpg']` works
 // today, and renaming it would regenerate its previews.
 const TO_FORMAT_IDS: Readonly<Record<string, readonly string[]>> = {
@@ -26,8 +26,6 @@ const TO_FORMAT_IDS: Readonly<Record<string, readonly string[]>> = {
   tiff: ['tiff', 'tif'],
   gif: ['gif'],
   heif: ['heif', 'heic', 'avif'],
-  dz: ['dz', 'tile'],
-  raw: ['raw'],
   jp2: ['jp2', 'jpx', 'j2k', 'j2c'],
   jxl: ['jxl'],
 };
@@ -118,6 +116,15 @@ export class SharpEngine extends ImageEngine {
     req: EncodeRequest,
     { limits }: EngineCallOptions,
   ): Promise<EncodedImage> {
+    // A raster input would be returned as raw pixels if format conversion were disabled.
+    if (req.options.force === false || !this.formats.includes(req.format)) {
+      throw new ResizeConfigError(
+        req.options.force === false
+          ? `resize: Sharp cannot use force: false for '${req.format}'`
+          : `resize: Sharp cannot write '${req.format}' as a preview image`,
+        { code: 'RESIZE_CONFIG_INVALID' },
+      );
+    }
     const { frames = 1, delay, loop } = raster.info;
     let img = sharp(raster.data, rasterInput(raster));
     if (req.background !== undefined) {
@@ -145,6 +152,15 @@ export class SharpEngine extends ImageEngine {
     // apart, so a configured `heif: { compression: 'av1' }` gets the AVIF type and extension too.
     const format =
       info.format === 'heif' && isAvifBuffer(data) ? 'avif' : info.format;
+    if (
+      !TO_FORMAT_IDS[info.format]?.includes(req.format) ||
+      (req.format === 'avif' && format !== 'avif')
+    ) {
+      throw new ResizeConfigError(
+        `resize: Sharp returned '${format}' for '${req.format}'`,
+        { code: 'RESIZE_CONFIG_INVALID' },
+      );
+    }
     return {
       data,
       format,

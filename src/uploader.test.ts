@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import {
   resetAppInstance,
   setAppInstance,
@@ -619,6 +620,25 @@ describe('uploadOriginal — raster bytes and metadata', () => {
     );
     assert.deepEqual(uploads[0].body, orientedJpeg);
     assert.equal(uploads[0].visibility, 'private');
+  });
+
+  test('uploads a Uint8Array from another realm but still rejects a bare ArrayBuffer', async () => {
+    installApp();
+    const { storage, uploads } = recordingStorage();
+    const r = new FrameworkResizer({ storage });
+    const body: Uint8Array = runInNewContext('Uint8Array.from(bytes)', {
+      bytes: png,
+    });
+    assert.equal(body instanceof Uint8Array, false);
+    assert.equal((await r.uploadOriginal({ body })).format, 'png');
+    assert.deepEqual(uploads[0].body, png);
+    await assert.rejects(
+      r.uploadOriginal({ body: body.buffer as unknown as Uint8Array }),
+      {
+        code: 'RESIZE_ORIGINAL_BODY_INVALID',
+      },
+    );
+    assert.equal(uploads.length, 1);
   });
 
   test('accepts Uint8Array PNG and produces a different safe key for each upload', async () => {

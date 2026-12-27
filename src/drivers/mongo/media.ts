@@ -187,10 +187,95 @@ function deferredRows(rows: object, resizer: string, notBefore: Date): object {
 interface SchemaLike {
   path(path: string): unknown;
   pathType?(path: string): string;
-  options: { strict?: unknown };
+  options?: { strict?: unknown };
 }
 
 const NUMERIC_DIM_TYPES = new Set(['Number', 'Int32', 'Mixed']);
+
+interface SchemaPathLike {
+  instance?: string;
+  schema?: Partial<SchemaLike>;
+}
+
+function schemaPath(
+  schema: Partial<SchemaLike>,
+  path: string,
+): SchemaPathLike | undefined {
+  return schema.path?.(path) as SchemaPathLike | undefined;
+}
+
+// Locators are driver-owned JSON. A host may keep them as Mixed, a nested schema, or
+// a scalar when its driver uses scalar locators. Strict nested objects keep their own keys.
+function keepsLocator(schema: Partial<SchemaLike>, path: string): boolean {
+  const field = schemaPath(schema, path);
+  if (!field) {
+    return (
+      schema.pathType?.(path) === 'nested' || schema.options?.strict === false
+    );
+  }
+  return ['Mixed', 'Embedded', 'String', 'Number', 'Int32', 'Boolean'].includes(
+    field.instance ?? '',
+  );
+}
+
+// A Mixed field or an array of Mixed values can hold whole rows. A typed array must
+// contain documents, since MongoDB queries and updates address fields of each row.
+function checkRows(
+  schema: Partial<SchemaLike>,
+  path: 'previews' | 'resizeCleanup',
+  missing: string[],
+): void {
+  const field = schemaPath(schema, path);
+  if (field?.instance === 'Mixed') {
+    return;
+  }
+  if (field?.instance !== 'Array') {
+    missing.push(`${path} (Array or Mixed)`);
+    return;
+  }
+  const rows = field.schema;
+  if (typeof rows?.path !== 'function') {
+    if (schemaPath(schema, `${path}.0`)?.instance !== 'Mixed') {
+      missing.push(`${path} (document or Mixed elements)`);
+    }
+    return;
+  }
+  const locator = path === 'previews' ? 'storageRef' : 'ref';
+  if (!keepsLocator(rows, locator)) {
+    missing.push(`${path}.${locator} (Mixed, scalar or nested locator)`);
+  }
+  const required =
+    path === 'previews'
+      ? [
+          'identity',
+          'origin',
+          'encodeSig',
+          'sizeKey',
+          'format',
+          'contentType',
+          'resizer',
+          'pipeline',
+          'sourceRevision',
+          'generation',
+          'profileStamp',
+        ]
+      : ['id', 'resizer', 'pipeline', 'notBefore'];
+  for (const key of required) {
+    const type = schemaPath(rows, key)?.instance;
+    // Loose schemas preserve undeclared fields, but still cast explicitly declared ones.
+    if (
+      type === undefined &&
+      rows.options?.strict === false &&
+      rows.pathType?.(key) !== 'nested'
+    ) {
+      continue;
+    }
+    const expected = key === 'notBefore' ? 'Date' : 'String';
+    if (type !== expected && type !== 'Mixed') {
+      missing.push(`${path}.${key} (${expected})`);
+    }
+  }
+}
 
 // The preview row schema of a media model: the sub-document schema of its `previews` array, or
 // undefined when the model exposes no schema or keeps `previews` as a mixed or plain array.
@@ -201,9 +286,7 @@ function previewRowSchema(
   if (typeof schema?.path !== 'function') {
     return undefined;
   }
-  const previews = schema.path('previews') as
-    | { instance?: string; schema?: Partial<SchemaLike> }
-    | undefined;
+  const previews = schemaPath(schema, 'previews');
   const rows = previews?.instance === 'Array' ? previews.schema : undefined;
   return typeof rows?.path === 'function' ? rows : undefined;
 }
@@ -283,31 +366,6 @@ function withStorageRefs(cast: Preview[], rows: Preview[]): Preview[] {
   });
 }
 
-// The preview row paths verify() requires, each with what is lost when Mongoose strips it.
-const REQUIRED_ROW_PATHS: ReadonlyArray<[path: string, lost: string]> = [
-  ['identity', 'a preview rendered twice would be stored twice'],
-  ['origin', 'a preview would not record the original it was made from'],
-  [
-    'encodeSig',
-    'a preview would not record the encode settings it was made with',
-  ],
-  ['sizeKey', 'a read would never find a preview by its size'],
-  ['format', 'a read would never find a preview by its format'],
-  ['contentType', 'a read could never serve a preview'],
-  ['storageRef', 'a read would have no file to serve'],
-];
-
-// Whether strict rows declare `path`. Mongoose's path() gives nothing for a shape declared as
-// nested paths, though the rows keep what that shape declares. Only `storageRef` may be such a
-// shape, being the driver's own object: every other required field is a string, so a nested one
-// can never hold what the worker writes.
-function declaresRowPath(rows: Partial<SchemaLike>, path: string): boolean {
-  return (
-    Boolean(rows.path?.(path)) ||
-    (path === 'storageRef' && rows.pathType?.(path) === 'nested')
-  );
-}
-
 export class MongoMediaStore extends MediaStore {
   readonly #model: () => MongoMediaModel;
 
@@ -330,14 +388,27 @@ export class MongoMediaStore extends MediaStore {
   verify(): void {
     const model = this.mediaModel();
     const schema = (model as { schema?: Partial<SchemaLike> }).schema;
-    if (!schema?.path) {
+    if (typeof schema?.path !== 'function') {
       return;
     }
-    const instance = (path: string): string | undefined =>
-      (schema.path?.(path) as { instance?: string } | undefined)?.instance;
-    const originalMixed = instance('original') === 'Mixed';
+    const instance = (path: string) => schemaPath(schema, path)?.instance;
+    const originalType = instance('original');
     const missing: string[] = [];
-    if (!originalMixed) {
+    if (originalType !== 'Mixed') {
+      if (originalType !== undefined && originalType !== 'Embedded') {
+        missing.push('original (document or Mixed)');
+      }
+      // A single nested document has its own schema, including its strictness. A plain
+      // nested object is instead represented by paths on the parent schema.
+      const original = schemaPath(schema, 'original')?.schema;
+      if (
+        !keepsLocator(
+          original ?? schema,
+          original ? 'storageRef' : 'original.storageRef',
+        )
+      ) {
+        missing.push('original.storageRef (Mixed, scalar or nested locator)');
+      }
       if (
         !['String', 'Mixed'].includes(instance('original.sourceRevision') ?? '')
       ) {
@@ -352,48 +423,8 @@ export class MongoMediaStore extends MediaStore {
     if (instance('resizeGenerations') !== 'Mixed') {
       missing.push('resizeGenerations (Mixed)');
     }
-    if (!['Array', 'Mixed'].includes(instance('resizeCleanup') ?? '')) {
-      missing.push('resizeCleanup (Array)');
-    }
-    const rows = previewRowSchema(model);
-    if (rows?.path && rows.options?.strict !== false) {
-      for (const [path] of REQUIRED_ROW_PATHS) {
-        if (!declaresRowPath(rows, path)) {
-          missing.push(`previews.${path}`);
-        }
-      }
-      for (const path of [
-        'resizer',
-        'pipeline',
-        'sourceRevision',
-        'generation',
-        'profileStamp',
-      ]) {
-        if (!rows.path(path)) {
-          missing.push(`previews.${path}`);
-        }
-      }
-    }
-    if (rows?.path) {
-      for (const path of [
-        'identity',
-        'origin',
-        'encodeSig',
-        'sizeKey',
-        'format',
-        'contentType',
-        'resizer',
-        'pipeline',
-        'sourceRevision',
-        'generation',
-        'profileStamp',
-      ]) {
-        const field = rows.path(path) as { instance?: string } | undefined;
-        if (field && !['String', 'Mixed'].includes(field.instance ?? '')) {
-          missing.push(`previews.${path} (String)`);
-        }
-      }
-    }
+    checkRows(schema, 'previews', missing);
+    checkRows(schema, 'resizeCleanup', missing);
     if (missing.length) {
       throw new ResizeSetupError(
         `resize: the media model ${model.modelName ? `'${model.modelName}' ` : ''}cannot keep ${missing.join(', ')} — spread the current resizeMediaSchemaFragment`,

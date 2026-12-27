@@ -397,6 +397,28 @@ export class Consumer {
           { taskId: task.taskId },
         );
         const coordination = coordinationOf?.(toLeasedTask(task));
+        // A database starts the lease before its claim reply arrives. A broker may have spent
+        // most of that time long polling, so the start of the call is only a lower bound. In
+        // either case, confirm a short remaining lease before touching the task. A successful
+        // renewal establishes a fresh bound from the start of the renewal, not its reply.
+        let leaseDeadline = claimStarted + leaseMs;
+        if (
+          !signal.aborted &&
+          leaseDeadline - performance.now() <= leaseMs / 2
+        ) {
+          const confirmed = await this.#confirmClaim(task, signal);
+          if (confirmed === undefined) {
+            await sleep(idlePollMs, signal);
+            continue;
+          }
+          leaseDeadline = confirmed;
+        }
+        if (signal.aborted) {
+          if (performance.now() < leaseDeadline) {
+            await this.#giveBackAtShutdown(task, coordination);
+          }
+          break;
+        }
         // Not a task this worker runs (see ConsumerDeps.accepts): back to the queue for another.
         if (accepts && !accepts(toLeasedTask(task))) {
           await this.#giveBack(
@@ -426,17 +448,13 @@ export class Consumer {
           waitStart = performance.now();
           continue;
         }
-        // The shutdown arrived while the claim ran (a claim that returns at once ignores the
-        // signal).
-        if (signal.aborted) {
-          await this.#giveBackAtShutdown(task, coordination);
-          break;
-        }
-        await this.#runTask(task, coordination, signal, {
-          queue,
-          start: claimedAt,
-          stop: signal,
-        });
+        await this.#runTask(
+          task,
+          coordination,
+          signal,
+          { queue, start: claimedAt, stop: signal },
+          leaseDeadline,
+        );
         waitStart = performance.now();
       }
     } finally {
@@ -445,6 +463,39 @@ export class Consumer {
       // no longer keeps the process alive.
       cutTimer?.unref();
     }
+  }
+
+  /** Confirm a slow claim before starting work. An uncertain or expired renewal is left alone. */
+  async #confirmClaim(
+    task: ClaimedTask,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    const { tasks, timing, logger } = this.#deps;
+    const started = performance.now();
+    const deadline = started + timing.leaseMs;
+    try {
+      const held = await queueIo(
+        Math.min(timing.leaseMs, timing.operationTimeoutMs ?? 30_000),
+        (ioSignal) => tasks.renew(task, timing.leaseMs, { signal: ioSignal }),
+        AbortSignal.any([signal, this.#cut]),
+      );
+      if (held && performance.now() < deadline) {
+        return deadline;
+      }
+      logNeverThrow(
+        logger,
+        `resize worker: task ${task.taskId} could not confirm its lease after a slow claim — left to its next delivery`,
+        undefined,
+        'warn',
+      );
+    } catch (err) {
+      logNeverThrow(
+        logger,
+        `resize worker: confirming the lease of task ${task.taskId} after a slow claim failed — left to its next delivery`,
+        err,
+      );
+    }
+    return undefined;
   }
 
   /**
@@ -457,6 +508,7 @@ export class Consumer {
     coordination: TaskCoordination | undefined,
     signal: AbortSignal,
     claim: ClaimStart,
+    initialLeaseDeadline: number,
   ): Promise<void> {
     const { tasks, timing, handle, logger, stopGraceMs } = this.#deps;
     const { leaseMs, taskTimeoutMs } = timing;
@@ -474,7 +526,7 @@ export class Consumer {
     let leaseLost = false;
     const lost = Promise.withResolvers<void>();
     let expiryTimer: ReturnType<typeof setTimeout> | undefined;
-    let leaseDeadline = performance.now() + leaseMs;
+    let leaseDeadline = initialLeaseDeadline;
     const loseLease = () => {
       if (run.terminal) {
         return;
@@ -509,6 +561,10 @@ export class Consumer {
     const run: GateRun = { lease: leaseController.signal };
     armExpiry();
     try {
+      if (leaseLost) {
+        signal.removeEventListener('abort', onShutdown);
+        return;
+      }
       const hold = () =>
         this.#holdGate(task, gate, runningGateMs, { retake: running, run });
       let extendPending = false;
@@ -516,8 +572,11 @@ export class Consumer {
       // The renewals not answered yet: one may still report the lease lost when the task ends.
       const renewals = new Set<Promise<void>>();
       let renewalPending = false;
-      let renewalUncertain = false;
-      const heartbeat = setInterval(() => {
+      const renewLease = () => {
+        if (performance.now() >= leaseDeadline) {
+          loseLease();
+          return;
+        }
         if (renewalPending || leaseLost) {
           return;
         }
@@ -543,7 +602,7 @@ export class Consumer {
         const renewal = renewed
           .then(
             (held) => {
-              if (!held) {
+              if (!held || performance.now() >= leaseDeadline) {
                 loseLease();
               } else if (!leaseLost && !ended) {
                 leaseDeadline = Math.max(
@@ -567,17 +626,29 @@ export class Consumer {
                 ResizeError.isResizeError(err) &&
                 err.code === 'RESIZE_QUEUE_TIMEOUT'
               ) {
-                renewalUncertain = true;
+                // The I/O timeout can fire just before the lease timer. The driver may
+                // still be renewing, so no terminal action can safely follow it.
+                loseLease();
               }
               logNeverThrow(logger, 'resize worker: lease renewal failed', err);
             },
           )
           .finally(() => {
-            renewalPending = renewalUncertain;
+            renewalPending = false;
           });
         renewals.add(renewal);
         void renewal.then(() => renewals.delete(renewal));
-      }, heartbeatMs);
+      };
+      // The first heartbeat uses the remaining lease. A slow claim must not delay it until
+      // halfway through a new, locally assumed lease.
+      let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
+      const heartbeat = setTimeout(
+        () => {
+          renewLease();
+          heartbeatInterval = setInterval(renewLease, heartbeatMs);
+        },
+        Math.max(1, Math.floor((leaseDeadline - performance.now()) / 2)),
+      );
 
       // Race the handler against taskTimeoutMs: one hung I/O call must not wedge the worker (the
       // heartbeat would keep renewing it forever). The handler's rejection is always handled, so a
@@ -603,6 +674,10 @@ export class Consumer {
           ? undefined
           : untilDeadline(undefined, false, this.#cut);
       try {
+        if (performance.now() >= leaseDeadline) {
+          loseLease();
+          return;
+        }
         await Promise.race([
           handle(toLeasedTask(task), {
             signal: taskController.signal,
@@ -633,7 +708,8 @@ export class Consumer {
           clearTimeout(timer);
         }
         cut?.cancel();
-        clearInterval(heartbeat);
+        clearTimeout(heartbeat);
+        clearInterval(heartbeatInterval);
         signal.removeEventListener('abort', onShutdown);
       }
       // The outcome is read once, as the race ended: a handler that settles after a timeout must not
@@ -676,6 +752,7 @@ export class Consumer {
         renewals.size > 0 &&
         !(await this.#within(Promise.all(renewals).then(nothing), gateDeadline))
       ) {
+        loseLease();
         logNeverThrow(
           logger,
           this.#cut.aborted
@@ -690,6 +767,10 @@ export class Consumer {
       // owner, so a completion here would release the gate of the delivery that runs it now. So no
       // terminal call, no gate call and no event: the task is left to its next delivery.
       const leftAfterLeaseLoss = (): boolean => {
+        // CPU-bound work may have delayed the expiry timer beyond the lease.
+        if (!leaseLost && performance.now() >= leaseDeadline) {
+          loseLease();
+        }
         if (!leaseLost) {
           return false;
         }

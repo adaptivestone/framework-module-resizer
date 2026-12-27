@@ -758,6 +758,40 @@ describe('SqsTaskQueue lease operations', () => {
     assert.equal(sent[0].input.QueueUrl, DEAD_URL);
     assert.equal(deletes.length, 1);
   });
+  test('logger failures cannot block delivery, disposal or dead-letter forwarding', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    t.mock.method(console, 'error', () => {});
+    const broken = () => {
+      throw new Error('logger offline');
+    };
+    const logger = { info() {}, error: broken, warn: broken };
+    const valid = makeFakeSqsClient({ message: message({ Attributes: {} }) });
+    const tasks = new SqsTaskQueue({
+      queueUrl: 'q',
+      client: valid.client,
+      logger,
+    });
+    const task = await tasks.claim('default', 60_000);
+    assert.ok(task);
+    assert.equal(await tasks.fail(task, 'dead', 'boom'), true);
+    assert.deepEqual(valid.deletes, [{ QueueUrl: 'q', ReceiptHandle: 'rh' }]);
+
+    const invalid = makeFakeSqsClient({
+      message: message({ Body: 'invalid' }),
+    });
+    const dlq = new SqsTaskQueue({
+      queueUrl: 'q',
+      client: invalid.client,
+      logger,
+      deadLetterQueueUrl: DEAD_URL,
+    });
+    assert.equal(await dlq.claim('default', 60_000), null);
+    assert.deepEqual(
+      invalid.commands.map((cmd) => cmd.constructor.name),
+      ['ReceiveMessageCommand', 'SendMessageCommand', 'DeleteMessageCommand'],
+    );
+  });
+
   test('a dead task without a dead-letter queue is logged and deleted', async () => {
     const { client, deletes, sent } = makeFakeSqsClient();
     const { logger, errors } = recordingLogger();

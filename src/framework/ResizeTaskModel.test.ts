@@ -83,6 +83,7 @@ describe('ResizeTaskModel.modelSchema — spec/08 §12 fields', () => {
   test('previews carries the requested-variant shape with an open format string', () => {
     const item = ResizeTaskModel.modelSchema.previews[0];
     assert.deepEqual(Object.keys(item).sort(), [
+      '_id',
       'format',
       'generation',
       'profile',
@@ -90,7 +91,15 @@ describe('ResizeTaskModel.modelSchema — spec/08 §12 fields', () => {
       'sizeKey',
       'sourceRevision',
     ]);
-    for (const field of Object.values(item)) {
+    assert.equal(item._id, false);
+    for (const field of [
+      item.profile,
+      item.sizeKey,
+      item.format,
+      item.recipe,
+      item.sourceRevision,
+      item.generation,
+    ]) {
       assert.equal(field.type, String);
       assert.equal(field.required, true);
     }

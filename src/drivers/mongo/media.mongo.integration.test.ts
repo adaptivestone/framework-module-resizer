@@ -110,6 +110,68 @@ test('one atomic batch keeps the first duplicate identity and every rendering fi
   assert.equal(row?.createdAt?.getTime(), first.createdAt?.getTime());
 });
 
+test('verified schemas round-trip originals, previews and deferred cleanup locators', async () => {
+  const locator = { key: String, bucket: String };
+  const variants = [
+    model(),
+    model([{ ...resizeMediaSchemaFragment.previews[0], storageRef: locator }], {
+      original: { ...resizeMediaSchemaFragment.original, storageRef: locator },
+      resizeCleanup: [
+        { ...resizeMediaSchemaFragment.resizeCleanup[0], ref: locator },
+      ],
+    }),
+  ];
+  for (const Media of variants) {
+    const store = new MongoMediaStore({ model: Media });
+    store.verify();
+    const originalRef = { key: 'source', bucket: 'private' };
+    const oldRef = { key: 'old', bucket: 'public' };
+    const newRef = { key: 'new', bucket: 'public' };
+    const doc = await Media.create({
+      original: {
+        sourceRevision: 'v1',
+        storageRef: originalRef,
+        width: 64,
+        height: 48,
+      },
+    });
+    const id = String(doc._id);
+    const snapshot = async () => (await store.loadMedia(id)) as MediaLike;
+    const old = { ...preview('old'), storageRef: oldRef };
+    const next = { ...preview('new'), storageRef: newRef };
+    assert.equal(
+      (
+        await store.commit({
+          mediaId: id,
+          expected: writeExpectation(await snapshot(), scope),
+          rows: [old],
+        })
+      ).status,
+      'committed',
+    );
+    const due = new Date();
+    assert.equal(
+      (
+        await store.commit({
+          mediaId: id,
+          expected: writeExpectation(await snapshot(), scope),
+          rows: [next],
+          cleanup: { notBefore: due },
+        })
+      ).status,
+      'committed',
+    );
+    const reloaded = (await Media.findById(id).lean()) as unknown as MediaLike;
+    assert.deepEqual(reloaded.original?.storageRef, originalRef);
+    assert.deepEqual(reloaded.previews?.[0]?.storageRef, newRef);
+    assert.deepEqual(reloaded.resizeCleanup?.[0]?.ref, oldRef);
+    const pending = await store.pendingCleanup(id, scope.resizer, due, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(pending[0]?.ref)), oldRef);
+    await store.acknowledgeCleanup(id, [pending[0].id]);
+    assert.deepEqual((await snapshot()).resizeCleanup, []);
+  }
+});
+
 test('two concurrent first renders leave one winner and one superseded batch', async () => {
   const f = await fixture();
   const expected = writeExpectation(await f.snapshot(), scope);

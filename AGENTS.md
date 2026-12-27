@@ -336,8 +336,8 @@ still logged. See [Metrics](./README.md#metrics).
   do nothing. Sharp work outside `rasterToSharp` has no time limit: see **Pipelines** in the
   [Config reference](./README.md#config-reference).
 - A pipeline with steps renders the first frame of an animation only. For an SVG source a
-  `beforeStep` can get pixels larger than the source, so multiply coordinates stored in the source's
-  units by `meta.scale`.
+  `beforeStep` can get pixels larger than the source. Its scale depends on the profiles
+  configured for that pipeline. Multiply coordinates in source units by `meta.scale`.
 - Register every pipeline in `src/resizer.ts`, so the API and the worker both have it
   (`resizer.hasPipeline(name)` checks). An unknown pipeline serves nothing. When you add or rename a pipeline, deploy
   the worker before the API requests it, and the indexes before both.
