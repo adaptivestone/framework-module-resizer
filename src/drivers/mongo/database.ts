@@ -5,10 +5,8 @@
 import type { DatabaseParts, DriverContext } from '../../contracts/drivers.ts';
 import { invalidConfigValue } from '../../helpers/configSection.ts';
 import type { MongoDatabaseConfig } from '../../types.d.ts';
-import { MongoLockStore } from './locks.ts';
-import { type MongoMediaModel, MongoMediaStore } from './media.ts';
-import { createResizeModels } from './models.ts';
-import { MongoTaskQueue } from './taskQueue.ts';
+import type { MongoMediaModel } from './media.ts';
+import { mongoStores } from './parts.ts';
 
 // biome-ignore lint/complexity/noStaticOnlyClass: a driver is registered as a class with a static fromConfig, like the storage and queue drivers
 export class MongoDatabase {
@@ -60,16 +58,9 @@ export class MongoDatabase {
         'the host media model (with findById() and findOneAndUpdate() functions)',
       );
     }
-    const media = mediaModel as MongoMediaModel;
-    const { ResizeTask, ResizeLock } = createResizeModels(
-      connection as Parameters<typeof createResizeModels>[0],
-      media.modelName ? { mediaModelName: media.modelName } : {},
+    return mongoStores(
+      connection as Parameters<typeof mongoStores>[0],
+      mediaModel as MongoMediaModel,
     );
-    return {
-      media: new MongoMediaStore({ model: media }),
-      locks: new MongoLockStore({ model: ResizeLock }),
-      taskQueue: ({ queues, getTiming, logger }) =>
-        new MongoTaskQueue({ model: ResizeTask, queues, getTiming, logger }),
-    };
   }
 }

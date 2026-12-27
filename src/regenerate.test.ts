@@ -22,7 +22,9 @@ const blue = await sharp({
   .toBuffer();
 const profiles = {
   card: {
-    geometry: { mode: 'cover', width: 20, height: 20 },
+    mode: 'cover',
+    width: 20,
+    height: 20,
     formats: ['webp'],
     stale: 'same-source-and-pipeline',
   },
@@ -51,7 +53,7 @@ test('only a compatible quality change may serve a stale named profile', async (
   });
   assert.equal(changedPipeline.read(world.doc, ['card'])[0].status, 'missing');
   assert.deepEqual(
-    statuses(await quality.ensure('m', ['card'], { mode: 'inline' })),
+    statuses((await quality.ensure('m', ['card'], { mode: 'inline' })).results),
     ['created'],
   );
   assert.equal(quality.read(world.doc, ['card'])[0].status, 'ready');
@@ -68,7 +70,7 @@ test('replaced URLs remain usable until deferred cleanup reaches their retention
     },
   });
   const [old] = createdRows(
-    await world.images.ensure('m', ['card'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
   );
   const quality = await world.build({
     config: {
@@ -77,7 +79,7 @@ test('replaced URLs remain usable until deferred cleanup reaches their retention
     },
   });
   const [fresh] = createdRows(
-    await quality.ensure('m', ['card'], { mode: 'inline' }),
+    (await quality.ensure('m', ['card'], { mode: 'inline' })).results,
   );
   assert.notEqual(refKey(old.storageRef), refKey(fresh.storageRef));
   assert.ok(world.files.has(refKey(old.storageRef)));
@@ -115,7 +117,7 @@ test('invalidation fences a paused render even when there were no previews to re
     [],
   );
   release.resolve();
-  assert.deepEqual(statuses(await rendering), ['superseded']);
+  assert.deepEqual(statuses((await rendering).results), ['superseded']);
   assert.deepEqual(world.doc.previews, []);
   assert.equal(world.images.read(world.doc, ['card'])[0].status, 'missing');
   assert.equal(
@@ -124,7 +126,9 @@ test('invalidation fences a paused render even when there were no previews to re
     'the discarded upload is unreferenced and deleted',
   );
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['card'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
+    ),
     ['created'],
   );
 });
@@ -154,10 +158,10 @@ test('a source replacement cannot publish the old pixels after its paused render
     visibility: 'private',
   });
   release.resolve();
-  assert.deepEqual(statuses(await rendering), ['superseded']);
+  assert.deepEqual(statuses((await rendering).results), ['superseded']);
   assert.deepEqual(world.doc.previews, []);
   const [row] = createdRows(
-    await world.images.ensure('m', ['card'], { mode: 'inline' }),
+    (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
   );
   const bytes = world.files.get(refKey(row.storageRef));
   assert.ok(bytes);
@@ -187,7 +191,7 @@ test('deleted media cannot be resurrected by a late inline commit', async () => 
   await entered.promise;
   world.docs.delete('m');
   release.resolve();
-  assert.deepEqual(statuses(await rendering), ['superseded']);
+  assert.deepEqual(statuses((await rendering).results), ['superseded']);
   assert.equal(world.docs.has('m'), false);
 });
 
@@ -203,12 +207,15 @@ test('an unknown commit outcome is reported as failure without deleting possibly
       },
     }),
   });
-  const result = await world.images.ensure('m', ['card'], { mode: 'inline' });
+  const result = (await world.images.ensure('m', ['card'], { mode: 'inline' }))
+    .results;
   assert.deepEqual(statuses(result), ['failed']);
   assert.equal(world.doc.previews?.length, 1);
   assert.equal(world.deleted.length, 0);
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['card'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
+    ),
     ['alreadyReady'],
   );
 });
@@ -219,7 +226,9 @@ test('observers cannot turn a successful commit into an operation failure', asyn
     throw Error('observer failed');
   });
   assert.deepEqual(
-    statuses(await world.images.ensure('m', ['card'], { mode: 'inline' })),
+    statuses(
+      (await world.images.ensure('m', ['card'], { mode: 'inline' })).results,
+    ),
     ['created'],
   );
   assert.equal(world.doc.previews?.length, 1);

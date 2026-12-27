@@ -39,12 +39,6 @@ export function hasOriginal(
   return media?.original?.storageRef != null;
 }
 
-/** Scope of rows stored before previews recorded their resizer and pipeline. */
-export const DEFAULT_SCOPE: PreviewScope = Object.freeze({
-  resizer: 'default',
-  pipeline: 'default',
-});
-
 /** The scope a stored preview belongs to. */
 export function previewScope(preview: {
   resizer?: string;

@@ -458,7 +458,7 @@ describe('MongoTaskQueue setup', () => {
         /delete src\/models\/ResizeTask\.ts and re-run npx --no -- resize-scaffold/.test(
           error.message,
         ) &&
-        /--eject/.test(error.message) &&
+        !/--eject/.test(error.message) &&
         /resizeTaskFields\(\)/.test(error.message) &&
         // --force would also overwrite the host's own resizer.ts and config file.
         !/--force/.test(error.message),
@@ -577,7 +577,7 @@ describe('MongoTaskQueue setup', () => {
     const { errors } = configureQueue(() => Ejected);
     const resizer = new Resizer({
       profiles: {
-        thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
+        thumb: { mode: 'inside', width: 10, formats: ['webp'] },
       },
       storage: fakeStorage,
       config: makeImageConfig(),
@@ -589,9 +589,10 @@ describe('MongoTaskQueue setup', () => {
       id: fid(),
       original: { storageRef: { key: 'o' }, sourceRevision: 'source-1' },
       previews: [],
+      resizeGenerations: {},
     };
     for (let i = 0; i < 20; i++) {
-      const { demand } = await resizer.readAndQueue(media, ['thumb']);
+      const { results: demand } = await resizer.readAndQueue(media, ['thumb']);
       assert.equal(demand[0].status, 'unconfirmed');
     }
     assert.equal(await Ejected.countDocuments({}), 0);
@@ -1293,6 +1294,7 @@ describe('MongoTaskQueue setup', () => {
       assert.deepEqual(await tasks.add(request({ mediaId })), {
         status: 'in-flight',
         taskId: first.status === 'added' ? first.taskId : '',
+        previews: request().previews,
       });
       // What the line says: adds that read before each other's insert each store a task.
       const concurrentId = fid();
@@ -1478,7 +1480,7 @@ describe('MongoTaskQueue.add', () => {
     assert.deepEqual(calls, ['read', 'create', 'read', 'create']);
   });
 
-  test('two rounds at most: a gate that keeps changing hands is reported in-flight', async () => {
+  test('two rounds at most: a gate that keeps changing hands stays unconfirmed', async () => {
     const calls: string[] = [];
     const { errors } = configureQueue(() => ({
       create: async () => {
@@ -1530,6 +1532,7 @@ describe('MongoTaskQueue.add', () => {
     assert.deepEqual(await tasks.add(request()), {
       status: 'in-flight',
       taskId: String(taskId),
+      previews: request().previews,
     });
     assert.deepEqual([reads, creates], [1, 0]);
   });
@@ -1555,6 +1558,49 @@ describe('MongoTaskQueue.add', () => {
     assert.deepEqual(findOneCalls[1].options, { readPreference: 'primary' });
   });
 
+  test('a duplicate returns the complete canonical runnable payload, not only its requested subset', async () => {
+    const thumb = queueVariant();
+    const large = queueVariant('large', 'webp');
+    const payload = request({ previews: [large, thumb, thumb] });
+    const taskId = await addedTaskId(payload);
+    assert.deepEqual(await tasks.add({ ...payload, previews: [thumb] }), {
+      status: 'in-flight',
+      taskId,
+      previews: canonicalizeVariants([thumb, large]),
+    });
+  });
+
+  test('a lost merge confirms only the successor that actually holds the demand', async () => {
+    const previous = new mongoose.Types.ObjectId();
+    const successor = new mongoose.Types.ObjectId();
+    const payload = request();
+    let reads = 0;
+    let merges = 0;
+    configureQueue(() => ({
+      findOne: async () => {
+        reads++;
+        return reads === 1
+          ? { _id: previous, status: 'pending', previews: [] }
+          : {
+              _id: successor,
+              status: 'processing',
+              previews: payload.previews,
+            };
+      },
+      findOneAndUpdate: async () => {
+        merges++;
+        return null;
+      },
+      create: async () => assert.fail('the successor already holds the demand'),
+    }));
+    assert.deepEqual(await tasks.add(payload), {
+      status: 'in-flight',
+      taskId: String(successor),
+      previews: payload.previews,
+    });
+    assert.deepEqual([reads, merges], [2, 1]);
+  });
+
   test('a row that appears between the read and the insert is reported with its id in round two', async () => {
     const mediaId = fid();
     const other = await addedTaskId(request({ mediaId }));
@@ -1570,6 +1616,7 @@ describe('MongoTaskQueue.add', () => {
     assert.deepEqual(await tasks.add(request({ mediaId })), {
       status: 'in-flight',
       taskId: other,
+      previews: request().previews,
     });
     assert.equal(reads, 2);
     assert.equal(await M.countDocuments({ fileId: mediaId }), 1);
@@ -1613,6 +1660,7 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
       Array.from({ length: 49 }, () => ({
         status: 'in-flight',
         taskId: winners[0],
+        previews: request().previews,
       })),
     );
     assert.equal(await M.countDocuments({ fileId: mediaId, active: true }), 1);
@@ -1622,7 +1670,11 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
   test('a task in retry backoff, or given back, keeps the gate', async (t) => {
     const mediaId = fid();
     const taskId = await addedTaskId(request({ mediaId }));
-    const inFlight = { status: 'in-flight', taskId };
+    const inFlight = {
+      status: 'in-flight',
+      taskId,
+      previews: request().previews,
+    };
     const leased = await tasks.claim('default', 60_000);
     assert.equal(leased?.taskId, taskId);
     assert.ok(leased);
@@ -1686,6 +1738,7 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
       Array.from({ length: 19 }, () => ({
         status: 'in-flight',
         taskId: winners[0],
+        previews: request().previews,
       })),
     );
     const row = await M.findById(dead).lean();
@@ -1904,7 +1957,9 @@ describe('MongoTaskQueue.findActive', () => {
     const resizer = new Resizer({
       profiles: {
         thumb: {
-          geometry: { mode: 'cover', width: 300, height: 300 },
+          mode: 'cover',
+          width: 300,
+          height: 300,
           formats: ['jpeg'],
         },
       },
@@ -1914,12 +1969,16 @@ describe('MongoTaskQueue.findActive', () => {
       media: docMedia(new Map([[String(file.id), file]])),
       logger,
     });
-    const first = await resizer.ensure(String(file.id), ['thumb'], {
-      mode: 'queue',
-    });
-    const repeated = await resizer.ensure(String(file.id), ['thumb'], {
-      mode: 'queue',
-    });
+    const first = (
+      await resizer.ensure(String(file.id), ['thumb'], {
+        mode: 'queue',
+      })
+    ).results;
+    const repeated = (
+      await resizer.ensure(String(file.id), ['thumb'], {
+        mode: 'queue',
+      })
+    ).results;
     assert.equal(first[0].status, 'accepted');
     assert.equal(repeated[0].status, 'accepted');
     if (first[0].status === 'accepted' && repeated[0].status === 'accepted') {
@@ -1943,15 +2002,20 @@ describe('the gate under concurrent reads (MongoDB)', () => {
         height: 480,
       },
       previews: [],
+      resizeGenerations: {},
     };
     const resizer = new Resizer({
       profiles: {
         small: {
-          geometry: { mode: 'cover', width: 10, height: 10 },
+          mode: 'cover',
+          width: 10,
+          height: 10,
           formats: ['webp'],
         },
         large: {
-          geometry: { mode: 'cover', width: 20, height: 20 },
+          mode: 'cover',
+          width: 20,
+          height: 20,
           formats: ['webp'],
         },
       },
@@ -1968,8 +2032,29 @@ describe('the gate under concurrent reads (MongoDB)', () => {
     };
   }
 
+  test('a repeated demand confirms through one primary gate read without querying the task again', async (t) => {
+    const { read } = reader();
+    const first = await read();
+    assert.equal(first.results[0].status, 'accepted');
+    const findOne = M.findOne.bind(M);
+    const reads: unknown[] = [];
+    t.mock.method(M, 'findOne', (...args: Parameters<typeof M.findOne>) => {
+      reads.push(args[2]);
+      return findOne(...args);
+    });
+    const repeated = await read();
+    assert.deepEqual(repeated.results, first.results);
+    assert.equal(reads.length, 1);
+    assert.equal(
+      (reads[0] as { readPreference: string }).readPreference,
+      'primary',
+    );
+  });
+
   test('1000 concurrent reads of a cold media create one task row', async () => {
-    const { errors } = configureQueue();
+    // Exercise the unique gate even when a busy CI host takes longer than a
+    // request deadline to run the first Mongo callback. Timeouts have separate tests.
+    const { errors } = configureQueue(undefined, { enqueueTimeoutMs: 10_000 });
     const { fileId, read } = reader();
     const results = await Promise.all(
       Array.from({ length: 1000 }, () => read()),
@@ -1981,6 +2066,13 @@ describe('the gate under concurrent reads (MongoDB)', () => {
       0,
       'every read reports the one missing variant',
     );
+    const ids = new Set(
+      results.map(({ results: [result] }) => {
+        assert.equal(result.status, 'accepted');
+        return result.taskId;
+      }),
+    );
+    assert.equal(ids.size, 1);
     assert.equal(await M.countDocuments({ fileId }), 1);
     // The other 999 adds met the gate index and were in flight, never a write error.
     assert.deepEqual(errors, []);

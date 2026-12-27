@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { TaskQueue } from './contracts/taskQueue.ts';
+import type { TaskAddResult, TaskQueue } from './contracts/taskQueue.ts';
 import { Dispatcher, noQueueResult } from './dispatcher.ts';
 import { type MongoLockModel, MongoLockStore } from './drivers/mongo/locks.ts';
 import { ResizeSetupError } from './errors.ts';
@@ -169,6 +169,137 @@ test('identical retained demand is confirmed by findActive on its actual route',
   assert.deepEqual(result.accepted, [small]);
 });
 
+for (const { what, held, requested, accepted, codes } of [
+  {
+    what: 'a canonical superset with duplicates',
+    held: [large, small, { ...small }],
+    requested: [small],
+    accepted: [small],
+    codes: [],
+  },
+  {
+    what: 'the current recipe beside an older revision',
+    held: [small, { ...small, recipe: 'small-v2', generation: '1:0' }],
+    requested: [{ ...small, recipe: 'small-v2', generation: '1:0' }],
+    accepted: [{ ...small, recipe: 'small-v2', generation: '1:0' }],
+    codes: [],
+  },
+  {
+    what: 'an ambiguous identity and an absent sibling',
+    held: [small, { ...small, profile: 'different-profile' }],
+    requested: [small, large],
+    accepted: [],
+    codes: ['RESIZE_ENQUEUE_VARIANT_CONFLICT', 'RESIZE_TASK_IN_FLIGHT'],
+  },
+  {
+    what: 'another profile with the same preview identity',
+    held: [{ ...small, profile: 'different-profile' }],
+    requested: [small],
+    accepted: [],
+    codes: ['RESIZE_TASK_IN_FLIGHT'],
+  },
+  {
+    what: 'an empty runnable payload',
+    held: [],
+    requested: [small],
+    accepted: [],
+    codes: ['RESIZE_TASK_IN_FLIGHT'],
+  },
+]) {
+  test(`an add snapshot matches findActive confirmation for ${what}`, async () => {
+    const results = [];
+    for (const inline of [false, true]) {
+      const tasks = new MemoryTaskQueue();
+      let reads = 0;
+      tasks.add = async () => ({
+        status: 'in-flight',
+        taskId: 'active',
+        ...(inline ? { previews: held } : {}),
+      });
+      tasks.findActive = async () => {
+        reads++;
+        return [{ taskId: 'active', previews: held }];
+      };
+      const router = new RoutingTaskQueue({ default: tasks });
+      router.findActive = async () =>
+        assert.fail('confirmation belongs to the carrier');
+      const result = await fixture(router).dispatcher.enqueueConfirmed(
+        request(requested),
+      );
+      assert.deepEqual(result.accepted, canonicalizeVariants(accepted));
+      assert.deepEqual(
+        result.issues.map(({ code }) => code),
+        codes,
+      );
+      assert.equal(reads, inline ? 0 : 1);
+      results.push(result);
+    }
+    assert.deepEqual(results[1], results[0]);
+  });
+}
+
+test('inline receipts stay scoped to the entire concurrent request', async () => {
+  const tasks = new MemoryTaskQueue();
+  let adds = 0;
+  tasks.add = async (task) => {
+    adds++;
+    await new Promise((resolve) => setImmediate(resolve));
+    return {
+      status: 'in-flight',
+      taskId: JSON.stringify([
+        task.mediaId,
+        task.pipeline,
+        task.queue,
+        task.previews,
+      ]),
+      previews: task.previews,
+    };
+  };
+  tasks.findActive = async () => assert.fail('add already confirmed coverage');
+  const requests = [
+    request(),
+    request([large]),
+    { ...request(), mediaId: 'm2' },
+    { ...request(), pipeline: 'photo' },
+    request([small], 'bulk'),
+  ];
+  const { dispatcher } = fixture(tasks);
+  const results = await Promise.all(
+    requests.map((req) => dispatcher.enqueueConfirmed(req)),
+  );
+  assert.equal(adds, requests.length);
+  for (let i = 0; i < requests.length; i++) {
+    const req = requests[i];
+    assert.deepEqual(results[i].accepted, req.previews);
+    assert.equal(
+      results[i].tasks[0].taskId,
+      JSON.stringify([
+        req.mediaId,
+        req.pipeline,
+        req.queue,
+        canonicalizeVariants(req.previews),
+      ]),
+    );
+  }
+});
+
+for (const receipt of [
+  { previews: [small] },
+  { taskId: ' ', previews: [small] },
+  { taskId: 'active', previews: null },
+]) {
+  test(`an unusable inline receipt is never positive: ${JSON.stringify(receipt)}`, async () => {
+    const tasks = new MemoryTaskQueue();
+    tasks.add = async () => ({ status: 'in-flight', ...receipt }) as never;
+    tasks.findActive = async () =>
+      assert.fail('an invalid result is not a task');
+    const result = await fixture(tasks).dispatcher.enqueueConfirmed(request());
+    assert.deepEqual(result.accepted, []);
+    assert.equal(result.issues[0].code, 'RESIZE_ENQUEUE_UNCONFIRMED');
+    assert.equal(result.issues[0].retryable, false);
+  });
+}
+
 test('ambiguous payloads within a requested profile are refused without queue I/O', async () => {
   const tasks = new MemoryTaskQueue();
   const { dispatcher } = fixture(tasks);
@@ -282,6 +413,23 @@ test('an add timeout cancels I/O and reports an unknown mutation outcome', async
   assert.equal(result.issues[0].causeCode, 'RESIZE_QUEUE_TIMEOUT');
   assert.equal(result.issues[0].retryable, true);
   assert.equal(signal?.aborted, true);
+});
+
+test('an inline receipt arriving after the add deadline remains unconfirmed', async () => {
+  const tasks = new MemoryTaskQueue();
+  const late = Promise.withResolvers<TaskAddResult>();
+  tasks.add = async () => late.promise;
+  tasks.findActive = async () =>
+    assert.fail('a timed-out add has no confirmed receipt');
+  const result = await fixture(
+    tasks,
+    undefined,
+    20,
+  ).dispatcher.enqueueConfirmed(request());
+  late.resolve({ status: 'in-flight', taskId: 'active', previews: [small] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(result.accepted, []);
+  assert.equal(result.issues[0].causeCode, 'RESIZE_QUEUE_TIMEOUT');
 });
 
 for (const stage of ['send', 'acquire-response', 'acquire-error'] as const) {

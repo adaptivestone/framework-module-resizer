@@ -196,7 +196,9 @@ test("a builder route's timing is the router's option before and after the build
   const resizer = new Resizer({
     profiles: {
       thumb: {
-        geometry: { mode: 'cover', width: 10, height: 10 },
+        mode: 'cover',
+        width: 10,
+        height: 10,
         formats: ['webp'],
       },
     },
@@ -227,7 +229,8 @@ test("a builder route's timing is the router's option before and after the build
     tasks: router,
   });
   assert.equal(
-    (await resizer.ensure('m1', ['thumb'], { mode: 'queue' }))[0].status,
+    (await resizer.ensure('m1', ['thumb'], { mode: 'queue' })).results[0]
+      .status,
     'accepted',
   );
   const [row] = plain.rows;
@@ -256,7 +259,9 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
   const resizer = new Resizer({
     profiles: {
       thumb: {
-        geometry: { mode: 'cover', width: 10, height: 10 },
+        mode: 'cover',
+        width: 10,
+        height: 10,
         formats: ['webp'],
       },
     },
@@ -270,7 +275,7 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
     media: fakeMedia(),
     tasks: new RoutingTaskQueue({ default: memory }),
   });
-  const { demand } = await resizer.readAndQueue(
+  const { results: demand } = await resizer.readAndQueue(
     {
       id: 'm1',
       original: {
@@ -281,6 +286,7 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
         height: 20,
       },
       previews: [],
+      resizeGenerations: {},
     },
     ['thumb'],
   );

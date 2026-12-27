@@ -75,7 +75,7 @@ describe('getResizeConfig', () => {
     assert.equal(defaultResizeConfig.concurrency, 4);
   });
 
-  test('returns a complete framework config as it is: the merge over the package defaults keeps its objects', () => {
+  test('keeps driver references but snapshots image settings', () => {
     const config = makeResizeConfig({
       upload: { formats: ['webp'] },
       storage: { driver: 'local', rootDir: './m', publicBaseUrl: '/m' },
@@ -85,7 +85,9 @@ describe('getResizeConfig', () => {
     install(config);
     const resolved = getResizeConfig();
     assert.strictEqual(getResizeConfig(), resolved);
-    assert.strictEqual(resolved.image.upload, config.upload);
+    assert.notStrictEqual(resolved.image.upload, config.upload);
+    assert.deepEqual(resolved.image.upload, config.upload);
+    assert.ok(Object.isFrozen(resolved.image.upload));
     assert.strictEqual(resolved.storage, config.storage);
     assert.equal(resolved.queue, 'default');
     assert.deepEqual(resolved.image.upload.formats, ['webp']);
@@ -108,12 +110,12 @@ describe('getResizeConfig', () => {
     // values by identity and never looks inside them.
     let maxBytesReads = 0;
     const config = makeResizeConfig();
-    config.upload = new Proxy(config.upload, {
-      get(target, key, receiver) {
-        if (key === 'maxBytes') {
-          maxBytesReads += 1;
-        }
-        return Reflect.get(target, key, receiver);
+    const maxBytes = config.upload.maxBytes;
+    Object.defineProperty(config.upload, 'maxBytes', {
+      enumerable: true,
+      get() {
+        maxBytesReads += 1;
+        return maxBytes;
       },
     });
     install(config);
@@ -233,16 +235,18 @@ describe('getResizeConfig', () => {
     assert.throws(() => getResizeConfig(), /not initialized/);
   });
 
-  test('preserves the framework-provided object and nested encoder options', () => {
+  test('snapshots the framework-provided nested encoder options', () => {
     const config = makeResizeConfig({
       encode: { formats: { webp: { quality: 71, effort: 6 } } },
     });
     install(config);
-    assert.strictEqual(getResizeConfig().image.encode, config.encode);
+    assert.notStrictEqual(getResizeConfig().image.encode, config.encode);
     assert.deepEqual(getResizeConfig().image.encode.formats.webp, {
       quality: 71,
       effort: 6,
     });
+    assert.ok(Object.isFrozen(getResizeConfig().image.encode.formats.webp));
+    assert.equal(Object.isFrozen(config.encode.formats.webp), false);
   });
 });
 
@@ -638,21 +642,9 @@ describe('config split: core validation vs framework loading', () => {
     });
   });
 
-  test('defaultFrameworkResizeConfig is the per-Resizer defaults: the image settings, no process-wide section', async () => {
+  test('framework files need no manual spread of image defaults', async () => {
     const framework = await import('../framework/index.ts');
-    assert.deepEqual(
-      framework.defaultFrameworkResizeConfig,
-      defaultResizeConfig,
-    );
-    for (const key of [
-      'worker',
-      'coordination',
-      'queue',
-      'queues',
-      'storage',
-    ]) {
-      assert.equal(key in framework.defaultFrameworkResizeConfig, false, key);
-    }
+    assert.equal('defaultFrameworkResizeConfig' in framework, false);
     assert.deepEqual(framework.defaultWorkerOptions, {
       enabled: false,
       sharpConcurrency: 1,

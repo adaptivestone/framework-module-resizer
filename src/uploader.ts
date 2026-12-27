@@ -364,7 +364,8 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_BODY_INVALID' },
       );
     }
-    if (opts.visibility !== 'public' && opts.visibility !== 'private') {
+    const { visibility = 'private' } = opts;
+    if (visibility !== 'public' && visibility !== 'private') {
       throw new ResizeOriginalError(
         'resize uploadOriginal: visibility must be public or private',
         { code: 'RESIZE_ORIGINAL_VISIBILITY_INVALID' },
@@ -427,7 +428,7 @@ export class Uploader {
         );
       }
     }
-    if (opts.visibility === 'public') {
+    if (visibility === 'public') {
       this.#checkPublic(measured, 'uploadOriginal');
     }
     if (config.upload.verify === 'decode') {
@@ -440,7 +441,7 @@ export class Uploader {
         key,
         body,
         contentType: measured.contentType,
-        visibility: opts.visibility,
+        visibility,
         ...(opts.namespace === undefined ? {} : { namespace: opts.namespace }),
       });
     } catch (cause) {

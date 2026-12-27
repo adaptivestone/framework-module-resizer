@@ -110,7 +110,9 @@ test('an adopted object with a hostile key renders: previews land on clean keys,
     storage: s3.storage(),
     profiles: {
       thumb: {
-        geometry: { mode: 'cover', width: 16, height: 16 },
+        mode: 'cover',
+        width: 16,
+        height: 16,
         formats: ['webp'],
       },
     },
@@ -124,7 +126,8 @@ test('an adopted object with a hostile key renders: previews land on clean keys,
   assert.equal(original.format, 'jpeg');
   const media: MediaLike = { id: 'm1', original, previews: [] };
   docs.set('m1', media);
-  const [result] = await resizer.ensure('m1', ['thumb'], { mode: 'inline' });
+  const [result] = (await resizer.ensure('m1', ['thumb'], { mode: 'inline' }))
+    .results;
   assert.equal(result.status, 'created');
   assert.match(
     (result.preview.storageRef as { key: string }).key,

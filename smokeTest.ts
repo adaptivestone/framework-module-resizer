@@ -40,36 +40,13 @@ const PKG = '@adaptivestone/framework-module-resize';
 // (a) main entry: exactly the expected runtime exports, and no driver class leaks into it.
 const mod = await import(PKG);
 const expected = [
-  'formatPictureUrls',
-  'hasOriginal',
-  'ResizeError',
-  'ResizeSetupError',
-  'ResizeConfigError',
-  'ResizeMediaError',
-  'ResizeStorageError',
-  'ResizeSecurityError',
-  'ResizeGenerateError',
-  'ResizeNoOriginalError',
-  'ResizeOriginalError',
-  'getResizer',
   'Resizer',
-  'LockStore',
-  'MediaStore',
-  'ResizeStorage',
-  'SourceDecoder',
-  'ImageEngine',
-  'SharpEngine',
-  'TaskQueue',
-  'RoutingTaskQueue',
-  'carrierOf',
+  'ResizeError',
   'createResizer',
-  'resetResizerForTests',
+  'getResizer',
+  'hasOriginal',
+  'formatPictureUrls',
   'runWorker',
-  'rasterToSharp',
-  'sharpToRaster',
-  'LogMetrics',
-  'NoopMetrics',
-  'ResizeMetrics',
 ];
 for (const name of expected) {
   assert.ok(name in mod, 'main entry missing export: ' + name);
@@ -150,9 +127,11 @@ const safe = [
   ['/framework.js', 'runResizeWorker'],
   ['/framework.js', 'resizeMediaSchemaFragment'],
   ['/framework.js', 'resizeMediaPaths'],
-  ['/framework.js', 'defaultFrameworkResizeConfig'],
   ['/framework.js', 'defaultWorkerOptions'],
-  ['/lambda.js', 'createSqsHandler'],
+  ['/testing.js', 'resetResizerForTests'],
+  ['/drivers.js', 'ResizeStorage'],
+  ['/errors.js', 'ResizeStorageError'],
+  ['/pipeline.js', 'sharpToRaster'],
 ];
 for (const [sub, exp] of safe) {
   const m = await import(PKG + sub);
@@ -167,7 +146,6 @@ const expectedFramework = [
   'FrameworkResizer',
   'ResizeTaskModel',
   'ResizeWorker',
-  'defaultFrameworkResizeConfig',
   'defaultWorkerOptions',
   'resizeMediaPaths',
   'resizeMediaSchemaFragment',
@@ -195,7 +173,7 @@ console.log(
 `;
 
 // Runs in a consumer installed WITHOUT peer dependencies (no @adaptivestone/framework, no
-// mongoose): the main entry, the config, the fs and Mongo drivers and the lambda entry must load, a
+// mongoose): the main entry, the config, the fs and Mongo drivers and their contracts must load, a
 // custom driver extends a contract class, and a core Resizer must work.
 const CHECK_FRAMEWORK_FREE = `import assert from 'node:assert/strict';
 
@@ -217,12 +195,13 @@ assert.equal(resizer.name, 'default');
 await resizer.ready();
 const mongo = await import(PKG + '/drivers/mongo.js');
 const fs = await import(PKG + '/drivers/fs.js');
-class MemoryMedia extends mod.MediaStore {
+const drivers = await import(PKG + '/drivers.js');
+class MemoryMedia extends drivers.MediaStore {
   async loadMedia() { return null; }
   async commit() { return { status: 'gone', stored: [], removed: [] }; }
   async invalidatePreviews() { return { status:'gone', generations:{}, removed:[] }; }
 }
-class MemoryLocks extends mod.LockStore {
+class MemoryLocks extends drivers.LockStore {
   async acquire() { return true; }
   async extend() { return true; }
   async release() { return true; }
@@ -248,9 +227,6 @@ assert.equal(typeof mongo.mongoParts, 'function');
 assert.equal(typeof mongo.MongoDatabase.fromConfig, 'function');
 assert.equal(typeof fs.LocalFsStorage.fromConfig, 'function');
 console.log('  ok  drivers/fs.js and drivers/mongo.js load without mongoose; custom drivers extend MediaStore and LockStore');
-const lambda = await import(PKG + '/lambda.js');
-assert.equal(typeof lambda.createSqsHandler, 'function');
-console.log('  ok  lambda.js loads with no peer at all: no framework, no mongoose, no AWS SDK');
 // createResizer builds the local storage through its built-in driver, imported on first use.
 const factory = await mod.createResizer(
   { storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
@@ -312,26 +288,15 @@ console.log('  ok  without the presigner the s3 subpath loads, and signedUrl rej
 
 // Compiled inside the throwaway consumer so package resolution and declarations come from the
 // installed tarball. These imports intentionally avoid the optional AWS-backed subpaths.
-const CHECK_TYPES = `import { Resizer } from '@adaptivestone/framework-module-resize';
-import {
-  type CreateResizerOptions,
-  createResizer,
-  type DriverRegistry,
-  type InvalidateOpts,
-  LockStore,
-  type MediaInput,
-  type ResizeStorage,
-  MediaStore,
-  NoopMetrics,
-  type QueueConfig,
-  type QueueDriver,
-  type ResizerConfig,
-  type StorageDriver,
-  type StorageRef,
-  type TaskQueue,
+const CHECK_TYPES = `import {
+  Resizer, type CreateResizerOptions, createResizer, type InvalidateOpts,
+  type MediaInput, type ResizerConfig,
 } from '@adaptivestone/framework-module-resize';
 import {
-  defaultFrameworkResizeConfig,
+  type DriverRegistry, LockStore, type ResizeStorage, MediaStore, NoopMetrics,
+  type QueueConfig, type QueueDriver, type StorageDriver, type StorageRef, type TaskQueue,
+} from '@adaptivestone/framework-module-resize/drivers.js';
+import {
   defaultWorkerOptions,
   FrameworkLockStore,
   FrameworkMediaStore,
@@ -339,18 +304,12 @@ import {
   type FrameworkResizeConfig,
 } from '@adaptivestone/framework-module-resize/framework.js';
 import ResizeTaskModel from '@adaptivestone/framework-module-resize/framework/ResizeTaskModel.js';
-import { createSqsHandler, type SqsHandler } from '@adaptivestone/framework-module-resize/lambda.js';
-
-// Push delivery: the handler file's one line. Importing the entry needs no AWS SDK and no AWS types.
-export const pushHandler: SqsHandler = createSqsHandler();
-
 // The scaffold imports the defining model file so framework codegen can detect its ancestor.
 class ResizeTask extends ResizeTaskModel {}
 void ResizeTask;
 
 // The scaffolded config with its worker switched on must stay a complete config.
 const hostConfig = {
-  ...defaultFrameworkResizeConfig,
   mediaModelName: 'File',
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   queue: 'default',
@@ -359,7 +318,6 @@ const hostConfig = {
 } satisfies FrameworkResizeConfig;
 // A second Resizer's own file: its queue is a name defined in resize.ts.
 const listingsConfig = {
-  ...defaultFrameworkResizeConfig,
   mediaModelName: 'Listing',
   storage: { driver: 'local', rootDir: './var/listings', publicBaseUrl: '/listings' },
   queue: 'bulk',
@@ -462,18 +420,24 @@ const useProfiles = async (storage: ResizeStorage, file: MediaInput) => {
       commit: async () => ({ status: 'gone', stored: [], removed: [] }),
       invalidatePreviews: async () => ({ status: 'gone', generations: {}, removed: [] }),
     },
-    profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp'] } },
+    profiles: { thumb: { mode: 'inside', width: 320 } },
   });
   const name: 'thumb' = images.read(file, ['thumb'])[0].profile;
-  const framework = new FrameworkResizer({ profiles: { card: { geometry: { mode:'inside', width: 360 }, formats:['webp'] } } });
-  const direct = new Resizer({ storage, media:plainMedia, profiles:{ card: { geometry: { mode:'inside', width:360 }, formats:['webp'] } } });
+  const framework = new FrameworkResizer({ profiles: { card: { mode: 'inside', width: 360 } } });
+  const direct = new Resizer({ storage, media:plainMedia, profiles:{ card: { mode: 'inside', width: 360 } } });
   const workerInstances: Resizer[] = [images, direct, framework];
   void workerInstances;
   // @ts-expect-error framework profile names are checked
   framework.read(file, ['crad']);
   // @ts-expect-error direct construction checks profile names too
   direct.read(file, ['crad']);
-  await images.ensure('id', [name], { mode: 'inline' });
+  const url: string | undefined = images.url(file, name);
+  const { ok, ready, results, issues } = await images.ensure('id', name);
+  void [url, ok, ready, results, issues];
+  // @ts-expect-error URL lookups also require an exact profile name
+  images.url(file, 'typo');
+  // @ts-expect-error presets are selected explicitly
+  await images.ensure('id');
   // @ts-expect-error a misspelt profile is a type error
   images.read(file, ['thmub']);
   // @ts-expect-error raw sizes are no longer part of the public API
@@ -825,34 +789,6 @@ try {
   console.log(
     '  ok  an --inline scaffold passes --check --inline and compiles',
   );
-
-  // (d4) `--eject`: the full editable ResizeTask model, then --check.
-  const ejectDir = join(consumer, 'scaffold-eject');
-  mkdirSync(ejectDir);
-  writeEsmPackage(ejectDir);
-  run(
-    'npx',
-    ['--no', '--', 'resize-scaffold', '--eject', '--agents', 'skip'],
-    ejectDir,
-  );
-  // The same four files as the default form, with the full model in place of the shim.
-  for (const rel of scaffoldFiles) {
-    if (!existsSync(join(ejectDir, rel))) {
-      throw new Error(`resize-scaffold --eject did not emit ${rel}`);
-    }
-  }
-  if (
-    !readFileSync(join(ejectDir, 'src/models/ResizeTask.ts'), 'utf8').includes(
-      'extends BaseModel',
-    )
-  ) {
-    throw new Error(
-      'resize-scaffold --eject did not emit the full model: src/models/ResizeTask.ts does not contain `extends BaseModel`',
-    );
-  }
-  run('npx', ['--no', '--', 'resize-scaffold', '--check'], ejectDir);
-  compileScaffold(ejectDir);
-  console.log('  ok  an --eject scaffold passes --check and compiles');
 
   // (e) install the AWS SDKs a host needs, then the sqs/s3 subpaths must import and expose their
   // classes. The presigner stays out on purpose: only signedUrl may ask for it.

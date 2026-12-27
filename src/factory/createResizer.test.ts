@@ -46,7 +46,9 @@ import { resolveQueueEntries } from './queues.ts';
 const WHERE = 'the config passed to createResizer()';
 const profiles = {
   thumb: {
-    geometry: { mode: 'cover', width: 16, height: 16 },
+    mode: 'cover',
+    width: 16,
+    height: 16,
     formats: ['webp'],
   },
 } as const;
@@ -117,7 +119,7 @@ test('a config object and one call: custom storage and database drivers register
   assert.equal(resizer.queueName, 'default');
 
   const {
-    demand: [warm],
+    results: [warm],
   } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(warm.status, 'accepted');
   await workUntil(
@@ -205,13 +207,13 @@ test('a custom queue driver registered by name: queues on two backends route, an
   const media = await storedMedia(resizer, fake.docs);
 
   const {
-    demand: [onDefault],
+    results: [onDefault],
   } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(onDefault.status, 'accepted');
   assert.equal(plain.built.length, 0);
   assert.equal(fake.built[0].built[0].rows.length, 1);
   const {
-    demand: [onBulk],
+    results: [onBulk],
   } = await resizer.readAndQueue(media, ['thumb'], 'bulk');
   assert.equal(onBulk.status, 'accepted');
   assert.equal(plain.built.length, 1);
@@ -373,7 +375,7 @@ test('a function config reads its database section on first use and runs upload,
   assert.equal(fake.built.length, 1);
   assert.equal(resizer.config.concurrency, 2);
   const {
-    demand: [warm],
+    results: [warm],
   } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(warm.status, 'accepted');
   await workUntil(
@@ -452,7 +454,7 @@ test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINA
   );
   const media = await storedMedia(resizer, nulled.database.fake.docs);
   const {
-    demand: [warm],
+    results: [warm],
   } = await resizer.readAndQueue(media, ['thumb']);
   assert.equal(warm.status, 'unconfirmed');
   assert.equal(warm.retryable, false);

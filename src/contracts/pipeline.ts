@@ -17,7 +17,7 @@ export type BeforeStep = (
     scale: number;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * inline generation and under push delivery.
+     * inline generation.
      */
     signal?: AbortSignal;
   },
@@ -41,7 +41,7 @@ export type VariantStep = (
     source: SourceInfo;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
-     * inline generation and under push delivery.
+     * inline generation.
      */
     signal?: AbortSignal;
   },

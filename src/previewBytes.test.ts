@@ -126,7 +126,7 @@ async function uploaded(
   const profiles = Object.fromEntries(
     Object.entries(geometries).map(([name, geometry]) => [
       name,
-      { geometry, formats },
+      { ...geometry, formats },
     ]),
   );
   const world = await profileWorld({
@@ -135,9 +135,11 @@ async function uploaded(
     config,
     pipelines: { default: pipeline },
   });
-  const result = await world.images.ensure('m', Object.keys(profiles), {
-    mode: 'inline',
-  });
+  const result = (
+    await world.images.ensure('m', Object.keys(profiles), {
+      mode: 'inline',
+    })
+  ).results;
   assert.ok(result.every((row) => row.status === 'created'));
   return new Map(
     createdRows(result).map((row) => [

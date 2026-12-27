@@ -3,7 +3,8 @@ import type { MediaStore } from './contracts/media.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { type Dispatcher, noQueueResult } from './dispatcher.ts';
-import { ResizeError, ResizeSetupError } from './errors.ts';
+import { ResizeSetupError } from './errors.ts';
+import { isModuleError, logNeverThrow } from './helpers/log.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { requireMediaId } from './images.ts';
 import type { CompiledVariant } from './plan.ts';
@@ -13,10 +14,29 @@ import type {
   MediaInput,
   MediaLike,
   Preview,
+  PreviewReport,
   PreviewScope,
   ProfileRead,
   ProfileResult,
+  ResizeLogger,
 } from './types.d.ts';
+
+/** Preserve per-variant failures and distinguish accepted work from visible output. */
+export function previewReport<Name extends string>(
+  results: ProfileResult<Name>[],
+): PreviewReport<Name> {
+  const issues = results.filter((entry) => 'reason' in entry);
+  return {
+    ok: issues.length === 0,
+    ready:
+      results.length > 0 &&
+      results.every(
+        ({ status }) => status === 'created' || status === 'alreadyReady',
+      ),
+    issues,
+    results,
+  };
+}
 
 interface Services {
   catalog: Catalog;
@@ -25,6 +45,7 @@ interface Services {
   media: MediaStore;
   name: string;
   metrics: ResizeMetrics;
+  logger: ResizeLogger;
   queueName: string;
   dispatcher: () => Dispatcher | undefined;
 }
@@ -65,7 +86,7 @@ function failure(error: unknown): {
   reason: string;
   retryable: boolean;
 } {
-  return ResizeError.isResizeError(error)
+  return isModuleError(error)
     ? { status: 'failed', reason: error.code, retryable: error.retryable }
     : { status: 'failed', reason: 'driver', retryable: true };
 }
@@ -73,6 +94,7 @@ function failure(error: unknown): {
 /** The same plan feeds the synchronous read, inline generation and durable dispatch. */
 export class ProfileOperations {
   readonly #deps: Services;
+  #warnedUrl = false;
   constructor(deps: Services) {
     this.#deps = deps;
   }
@@ -101,7 +123,7 @@ export class ProfileOperations {
     });
   }
 
-  read(input: MediaInput, names: readonly string[]): ProfileRead[] {
+  read(input: MediaInput, names: string | readonly string[]): ProfileRead[] {
     const media = input as MediaLike;
     return this.#view(
       media,
@@ -141,7 +163,16 @@ export class ProfileOperations {
           width: row.actualWidth,
           height: row.actualHeight,
         };
-      } catch {
+      } catch (error) {
+        if (!this.#warnedUrl) {
+          this.#warnedUrl = true;
+          logNeverThrow(
+            this.#deps.logger,
+            'resize: storage.publicUrl failed (reported once per Resizer)',
+            error,
+            'warn',
+          );
+        }
         return { ...key, status: 'unavailable', reason: 'url' };
       }
     });
@@ -166,8 +197,9 @@ export class ProfileOperations {
 
   async ensure(
     mediaId: string,
-    names: readonly string[],
+    names: string | readonly string[],
     options: EnsureOptions,
+    expectedRevision?: string,
   ): Promise<ProfileResult[]> {
     const { catalog, media: store } = this.#deps;
     const selected = catalog.select(names);
@@ -187,13 +219,18 @@ export class ProfileOperations {
     try {
       media = await store.loadMedia(mediaId);
     } catch (error) {
+      logNeverThrow(this.#deps.logger, 'resize: media.loadMedia failed', error);
       return all.map((key) => ({ ...key, ...failure(error) }));
     }
-    if (!media) {
+    if (
+      !media ||
+      (expectedRevision !== undefined &&
+        media.original?.sourceRevision !== expectedRevision)
+    ) {
       return all.map((key) => ({
         ...key,
         status: 'superseded',
-        reason: 'gone',
+        reason: media ? 'superseded' : 'gone',
         retryable: false,
       }));
     }
@@ -205,11 +242,12 @@ export class ProfileOperations {
     return this.#execute(media, mediaId, this.#plan(media, selected), options);
   }
 
-  /** A lazy read uses the host's snapshot. It does not need a second database read. */
+  /** Keep the caller's view even when dispatch needs to recover omitted generation counters. */
   async readAndQueue(
     input: MediaInput,
-    names: readonly string[],
-    queue?: string,
+    names: string | readonly string[],
+    queue: string | undefined,
+    canDispatch: boolean,
   ) {
     const media = input as MediaLike;
     const cells = this.#plan(media, this.#deps.catalog.select(names));
@@ -226,10 +264,17 @@ export class ProfileOperations {
         demand: cells.map((cell) => ({ ...address(cell), ...failure(error) })),
       };
     }
-    const demand = await this.#execute(media, id, cells, {
-      mode: 'queue',
-      queue,
-    });
+    const options = { mode: 'queue', queue } as const;
+    // A legacy record and a partial projection can both lack counters. Only the
+    // store can distinguish them. Never enqueue a replacement source on an old read.
+    const source = sourceOf(media);
+    const demand =
+      canDispatch &&
+      media.resizeGenerations == null &&
+      'sourceRevision' in source &&
+      cells.some((cell) => !cell.fresh)
+        ? await this.ensure(id, names, options, source.sourceRevision)
+        : await this.#execute(media, id, cells, options);
     return { view, demand };
   }
 

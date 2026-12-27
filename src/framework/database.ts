@@ -1,7 +1,6 @@
 // FrameworkDatabase: the database parts of a FrameworkResizer, over the framework app's models.
-// It is the database driver the adapter registers as 'framework' (an internal name: a host's
-// `drivers.database.framework` is replaced by it), and its section is the constant one the
-// adapter passes, never a section of a config file:
+// The adapter supplies the internal 'framework' database. Only storage and queue drivers
+// can be registered by a framework host.
 // - media: FrameworkMediaStore, the app's media model (`mediaModelName` of the Resizer's config);
 // - locks: FrameworkLockStore, the framework's own Lock model, used only beside a queue that
 //   takes gate locks;

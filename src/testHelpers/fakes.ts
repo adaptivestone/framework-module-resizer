@@ -20,6 +20,7 @@ import type {
 } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
 import type {
+  LoadedMedia,
   MediaCommit,
   MediaInvalidation,
   MediaStore,
@@ -233,7 +234,18 @@ export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
     ];
   };
   return {
-    loadMedia: parts.load ?? (async (id) => docs.get(id) ?? null),
+    loadMedia:
+      parts.load ??
+      (async (id) => {
+        const doc = docs.get(id);
+        if (!doc) {
+          return null;
+        }
+        if (!Array.isArray(doc.previews)) {
+          throw new ResizeSetupError(`fakeMedia: ${id} has no previews array`);
+        }
+        return doc as LoadedMedia;
+      }),
     commit:
       parts.commit ??
       (async (args) => {

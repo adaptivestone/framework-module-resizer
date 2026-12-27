@@ -3,6 +3,63 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.7.0 to 0.8.0
+
+**Before upgrading** check for an experimental Lambda handler or a copied task model.
+The Lambda push entry has been retired. If used, stop producers, drain old deliveries
+and switch to a polling SQS worker before resuming. Database and SQS polling workers
+continue to use the existing task and media schemas. Keep the registered names, geometry,
+formats and versioned pipelines unchanged to reuse stored profiles and queued recipes.
+
+1. Flatten each profile. Move `mode`, `width`, `height` and `upscale` out of `geometry`.
+   A single WebP output needs no `formats` key. Keep `formats` on other profiles and retain
+   its order. The pipeline step still receives `meta.variant.geometry`. Remove unknown
+   profile keys. The catalog now rejects them during setup.
+2. Remove the import and spread of `defaultFrameworkResizeConfig`. Write only overrides,
+   including nested image settings. The image snapshot is immutable. Arrays and
+   `encode.formats` still replace the entire default. Set `drivers` on the constructor.
+   A custom database driver belongs to `createResizer`. The framework supplies its own database.
+3. Change `const rows = await images.ensure(…)` to `const { results: rows } = await images.ensure(…)`.
+   Replace `readAndQueue(…).demand` with the report's `results`. For ordinary callers use
+   `report.issues` and `report.ready` directly. An accepted task has `ok: true` while the
+   previews can still be pending. Keep an explicit mode where delivery policy matters.
+4. Move driver and worker contracts, storage reference types and metrics to `…/drivers.js`,
+   raster helpers and hooks to `…/pipeline.js`, error subclasses to `…/errors.js` and
+   `resetResizerForTests` to `…/testing.js`. `ResizeError` remains at the root. See
+   [package exports](./README.md#package-exports) for the current set.
+5. Replace a copied `--eject` model with a subclass of the package model. Review custom fields,
+   `fileRef` and indexes before removing the local schema. Keep the original file name and
+   direct import for framework code generation. Omit the two overrides if no extra fields or indexes are needed.
+
+```ts
+import ResizeTaskModel from '@adaptivestone/framework-module-resize/framework/ResizeTaskModel.js';
+
+export default class ResizeTask extends ResizeTaskModel {
+  static get modelSchema() {
+    return { ...super.modelSchema, tenant: { type: String } } as const;
+  }
+  static initHooks(schema: Parameters<typeof ResizeTaskModel.initHooks>[0]) {
+    super.initHooks(schema);
+    schema.index({ tenant: 1 });
+  }
+}
+```
+
+Check custom integrations before rollout.
+
+- Return `LoadedMedia | null` from `MediaStore.loadMedia`. The full `previews` array is
+  required. Initialise it to `[]` for a new record. Keep `resizeGenerations` in projections
+  via `resizeMediaPaths`. Missing counters trigger a reload before dispatch.
+- Use `picture.sizes.card?.webp?.url` when indexing `PictureUrls`. Either key can be absent.
+- Keep `worker`, `queues` and `coordination` in `src/config/resize.ts`. The constructor's
+  explicit `config` option now rejects these process-wide keys at compile time too.
+
+Apply required indexes via migration before starting workers. `resize-scaffold --check`
+checks files and required references only. Run your TypeScript checks and a boot test with
+`await images.verify()`. Test a missing preview, inline creation, an accepted task and a
+subsequent read after the worker stores it. Verify that a failed queue leaves the old view
+usable. Earlier sections below describe the version named in each heading.
+
 ## From 0.6.1 to 0.7.0
 
 Keep your media schema, task model and indexes. Two-sided `inside` and `cover` profiles
@@ -64,13 +121,13 @@ now requires `demandVersion` and the profile fields inside `previews`.
 1. Stop old producers and drain pending tasks before switching workers. Update API and worker
    together. The recipe and broker gate formats changed. The stock task model picks up new
    fields automatically. Regenerate an ejected model or copy the new `demandVersion` and
-   preview fields into it. Keep the active-task unique index. See [queue changes](./docs/0.6-queue.md).
+   preview fields into it. Keep the active-task unique index. See [queue changes](./docs/queue.md).
 2. Spread the current `resizeMediaSchemaFragment`. Include `resizeMediaPaths` in projections.
    For existing originals persist a unique opaque `sourceRevision` once per record. Keep the
    storage ref and measured dimensions. For every future replacement save the new
    `uploadOriginal` or `adoptOriginal` result in full. Give new uploads distinct keys.
    Invalidate old raw-size rows when retiring that catalog. A profile uses separate identities.
-3. Implement the [revisioned store contract](./docs/0.6-storage.md) in custom drivers. Schedule
+3. Implement the [revisioned store contract](./docs/storage.md) in custom drivers. Schedule
    `drainCleanup` for due entries. The default delay is 24 hours. Remove eager deletion of
    replaced files from observers. For immediate removal use `revoke` and purge cached copies.
 4. Await `createResizer`. Connect first and create indexes in a migration before calling it.
@@ -82,7 +139,7 @@ now requires `demandVersion` and the profile fields inside `previews`.
    upload, `mode: 'queue'` for background work or `readAndQueue` for lazy generation.
    Inspect each result and reload the document after a write. Apply request-specific selection
    to the names and use `formatPictureUrls(view)`. Version any pixel changes to pipeline steps.
-6. Check [geometry and animation](./docs/0.6-render.md). Profiles default to no enlargement
+6. Check [geometry and animation](./docs/render.md). Profiles default to no enlargement
    and hide stale rows. Set `upscale: true` for an exact crop larger than the original.
    Old recipes regenerate on demand. Configure `operationTimeoutMs` above the broker long poll
    and tune `enqueueTimeoutMs` to your read budget.
@@ -254,8 +311,7 @@ npm i @adaptivestone/framework-module-resize
 
 Stored previews do not regenerate on this upgrade. Deploy the API and the workers together.
 
-Push delivery is new in this release. It is optional and a preview, so it is not an upgrade step: see
-[Push delivery (preview)](./README.md#push-delivery-preview).
+The optional push preview introduced in 0.4 was retired in 0.8. See the [0.8 migration](#from-070-to-080).
 
 ### Before you run `npm i`
 
@@ -534,13 +590,11 @@ After:
 ```ts
 // src/config/resize.ts
 import {
-  defaultFrameworkResizeConfig,
   defaultWorkerOptions,
   type FrameworkResizeConfig,
 } from '@adaptivestone/framework-module-resize/framework.js';
 
 export default {
-  ...defaultFrameworkResizeConfig,
   mediaModelName: 'File',
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   queue: 'default', // a key of `queues`, or false for eager only
@@ -565,12 +619,10 @@ export default {
 
 // src/config/resizeListings.ts: only this Resizer's own sections
 import {
-  defaultFrameworkResizeConfig,
   type FrameworkResizeConfig,
 } from '@adaptivestone/framework-module-resize/framework.js';
 
 export default {
-  ...defaultFrameworkResizeConfig,
   mediaModelName: 'Listing',
   storage: { driver: 'local', rootDir: './var/listings', publicBaseUrl: '/listings' },
   queue: 'listings',
@@ -853,7 +905,7 @@ Each fails with `RESIZE_CONFIG_REMOVED_KEY`, and the message says where the valu
   entry:
 
   ```ts
-  import { rasterToSharp, sharpToRaster } from '@adaptivestone/framework-module-resize';
+  import { rasterToSharp, sharpToRaster } from '@adaptivestone/framework-module-resize/pipeline.js';
 
   beforeSteps: [async (buf) => sharp(buf).blur(5).toBuffer()], // before
   beforeSteps: [async (r) => sharpToRaster(rasterToSharp(r).blur(5))], // now

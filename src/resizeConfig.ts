@@ -1,6 +1,7 @@
 // Pure validation of a complete resize config. It reads no framework state; the framework
 // adapter (src/framework/config.ts) loads the config from the app and checks mediaModelName.
 import { ResizeConfigError } from './errors.ts';
+import { mergeImageConfig } from './factory/image.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import type {
   QueueTimingOptions,
@@ -37,7 +38,7 @@ const FAIL_ON_LEVELS: ReadonlySet<unknown> = new Set([
 const REMOVED_KEYS: Record<string, string> = {
   webpAvifOnly: 'profiles.<name>.formats',
   formats: 'profiles.<name>.formats',
-  maxSize: 'profiles.<name>.geometry',
+  maxSize: 'profiles.<name>.width / height',
   'encode.sharpen.fit': 'encode.sharpen.inside',
   'encode.quality': 'encode.formats.<format>.quality',
   'encode.effort': 'encode.formats.<format>.effort',
@@ -283,4 +284,46 @@ export function validateQueueTiming(
 export function validateResizeConfig(config: unknown): ResizeConfig {
   validateRequiredResizeConfigFields(config);
   return config;
+}
+
+// Only snapshots produced here are reused. Caller-owned objects remain mutable and are never
+// cached: a framework config may replace a section after a failed initialization.
+const imageSnapshots = new WeakSet<object>();
+
+/** Default, validate and detach image settings once, before compiling or rendering profiles. */
+export function resolveImageConfig(config: unknown): ResizeConfig {
+  if (isRecord(config) && imageSnapshots.has(config)) {
+    return config as unknown as ResizeConfig;
+  }
+  const checked = validateResizeConfig(mergeImageConfig(config));
+  const freeze = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) {
+      return;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (
+      !Array.isArray(value) &&
+      prototype !== Object.prototype &&
+      prototype !== null
+    ) {
+      throw new TypeError(
+        'image settings must contain only plain objects and arrays',
+      );
+    }
+    Object.freeze(value);
+    for (const child of Object.values(value)) {
+      freeze(child);
+    }
+  };
+  try {
+    const snapshot = structuredClone(checked);
+    freeze(snapshot);
+    imageSnapshots.add(snapshot);
+    return snapshot;
+  } catch (cause) {
+    throw new ResizeConfigError('resize: profile settings must be plain data', {
+      code: 'RESIZE_CONFIG_INVALID',
+      cause,
+    });
+  }
 }

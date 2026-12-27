@@ -56,6 +56,12 @@ import {
 } from './config.ts';
 import { FrameworkDatabase, type FrameworkDatabaseConfig } from './database.ts';
 
+// Process-wide sections are read from src/config/resize.ts, never the config option.
+type ResizerConfig<D extends DriverRegistry> = Omit<
+  FrameworkResizeConfig<D>,
+  'queues' | 'worker' | 'coordination'
+> & { queues?: never; worker?: never; coordination?: never };
+
 export interface FrameworkResizerOptions<
   // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
   D extends DriverRegistry = {},
@@ -80,8 +86,8 @@ export interface FrameworkResizerOptions<
   // for `storage`, queue drivers for the `queues` entries ('local', 's3', 'database' and 'sqs' are
   // built in; a host driver of the same name replaces one). Every FrameworkResizer shares one
   // task queue, so each must pass the same `drivers.queue` (RESIZE_DRIVER_CONFLICT otherwise).
-  drivers?: D;
-  config?: FrameworkResizeConfig<D>; // an explicit config instead of reading `configName`
+  drivers?: D & { database?: never };
+  config?: ResizerConfig<D>; // an explicit config instead of reading `configName`
   storage?: ResizeStorage; // default: built from the config's `storage`
   media?: MediaStore; // default: FrameworkMediaStore over the config's `mediaModelName`
   // default: FrameworkLockStore (the framework's Lock model) beside a task queue that takes gate
@@ -169,7 +175,8 @@ function frameworkSource(
   config: object | undefined,
 ): FactorySource {
   const source: ConfigSource = { configName, explicit: config !== undefined };
-  const explicit = config ? resolveFrameworkConfig(config, source) : undefined;
+  const explicit =
+    config === undefined ? undefined : resolveFrameworkConfig(config, source);
   // The same sections object while src/config/resize.ts is unchanged, so the factory checks the
   // queue drivers once per value of the file.
   let last:
@@ -178,7 +185,9 @@ function frameworkSource(
   const database: FrameworkDatabaseConfig = {
     driver: 'framework',
     configName,
-    ...(config ? { config: config as FrameworkDatabaseConfig['config'] } : {}),
+    ...(config === undefined
+      ? {}
+      : { config: config as FrameworkDatabaseConfig['config'] }),
   };
   return {
     own: () => explicit ?? getResizeConfig(configName),
@@ -219,13 +228,15 @@ function withFrameworkDatabase(drivers: unknown): DriverRegistry {
   if (drivers !== undefined && !isRecord(drivers)) {
     return drivers as DriverRegistry;
   }
-  const database = drivers?.database;
-  if (database !== undefined && !isRecord(database)) {
-    return drivers as DriverRegistry;
+  if (drivers?.database !== undefined) {
+    throw new ResizeSetupError(
+      'resize: `drivers.database` is not a FrameworkResizer option — the framework supplies its database and models; use createResizer() for a custom database driver',
+      { code: 'RESIZE_DRIVER_INVALID', retryable: false },
+    );
   }
   return {
     ...drivers,
-    database: { ...database, framework: FrameworkDatabase },
+    database: { framework: FrameworkDatabase },
   } as DriverRegistry;
 }
 

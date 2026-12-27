@@ -8,7 +8,7 @@
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
 import { deleteRefs, hasDelete, refKey } from './cleanup.ts';
-import defaultResizeConfig, { defaultCoordination } from './config/resize.ts';
+import { defaultCoordination } from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
 import type { HookName, HookSignatures, HookTaps } from './contracts/hooks.ts';
@@ -38,9 +38,9 @@ import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { describeRef } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
-import { ProfileOperations } from './profileOperations.ts';
+import { ProfileOperations, previewReport } from './profileOperations.ts';
 import { Registry } from './registry.ts';
-import { validateResizeConfig } from './resizeConfig.ts';
+import { resolveImageConfig } from './resizeConfig.ts';
 import { carrierOf, isRouter, unavailableReason } from './routing.ts';
 import { timingOf } from './timing.ts';
 import type {
@@ -52,10 +52,12 @@ import type {
   MediaInput,
   MediaLike,
   Original,
+  PreviewReport,
   ProfileCatalog,
   ProfileRead,
   ProfileResult,
   ResizeConfig,
+  ResizeConfigInput,
   ResizeEventBus,
   ResizeLogger,
   ResizeProfile,
@@ -77,9 +79,9 @@ export interface ResizerOptions {
   /** Framework discovery is opt-in for explicitly wired instances. */
   register?: boolean;
   name?: string; // registry key; default 'default'
-  // The complete image config (default: the package defaults), or a function returning it, which
-  // is called and validated on first use (the framework adapter reads its config file lazily).
-  config?: ResizeConfig | (() => ResizeConfig);
+  // Image settings over the package defaults, or a function returning them, called and validated
+  // on first use (the framework adapter reads its config file lazily). Nested keys are optional.
+  config?: ResizeConfigInput | (() => ResizeConfigInput);
   logger?: ResizeLogger; // default: console
   // Where reads, uploads, variants and task outcomes are reported; default: new LogMetrics(logger),
   // one summary line per window and one line per task outcome. new NoopMetrics() turns it off.
@@ -111,34 +113,6 @@ export interface ResizerOptions {
   // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
   // `cleanup`, else true); `false` keeps 0.4 behaviour.
   cleanup?: boolean;
-}
-
-// A compiled recipe and its renderer must see exactly the same settings throughout
-// this instance's lifetime. Snapshot image data only, never driver instances.
-function imageSettings(config: ResizeConfig, snapshot: boolean): ResizeConfig {
-  const checked = validateResizeConfig(config);
-  if (!snapshot) {
-    return checked;
-  }
-  const freeze = (value: unknown): void => {
-    if (!value || typeof value !== 'object' || Object.isFrozen(value)) {
-      return;
-    }
-    Object.freeze(value);
-    for (const child of Object.values(value)) {
-      freeze(child);
-    }
-  };
-  try {
-    const copy = structuredClone(checked);
-    freeze(copy);
-    return copy;
-  } catch (cause) {
-    throw new ResizeConfigError('resize: profile settings must be plain data', {
-      code: 'RESIZE_CONFIG_INVALID',
-      cause,
-    });
-  }
 }
 
 // Constructed Resizers by name (see src/registry.ts).
@@ -241,7 +215,7 @@ export class Resizer<Name extends string = string> {
   // The queue name: given as a string, set at construction; given as a function, set on first use.
   readonly #queueNameSource: () => string;
   #queueName: string | undefined;
-  readonly #config: () => ResizeConfig;
+  readonly #config: () => ResizeConfigInput;
   #resolvedConfig: ResizeConfig | undefined;
   readonly logger: ResizeLogger;
   // The host's metrics sink (or the default LogMetrics), and the guarded view of it that labels
@@ -352,11 +326,11 @@ export class Resizer<Name extends string = string> {
     this.#cleanupOption = opts.cleanup;
     // Validate before registering, so a bad config never claims the name and a corrected
     // retry succeeds.
-    const config = opts.config ?? defaultResizeConfig;
+    const config = opts.config === undefined ? {} : opts.config;
     if (typeof config === 'function') {
       this.#config = config;
     } else {
-      this.#resolvedConfig = imageSettings(config, opts.profiles !== undefined);
+      this.#resolvedConfig = resolveImageConfig(config);
       this.#config = () => config;
     }
     this.logger = opts.logger ?? console;
@@ -462,14 +436,14 @@ export class Resizer<Name extends string = string> {
 
   #notReady(part: string): never {
     throw new ResizeSetupError(
-      `resize: Resizer '${this.name}' has not loaded \`${part}\` yet — await resizer.ready() before reading it (the Resizer's own methods do this)`,
+      `resize: Resizer '${this.name}' has not loaded \`${part}\` yet — await resizer.ready() or verify() before synchronous access, including read() and url()`,
       { code: 'RESIZE_NOT_READY' },
     );
   }
 
   /**
-   * Load the parts given as functions, each once, then build the services. Every method of the
-   * Resizer (and the worker) awaits it first, so hosts only need it before reading `storage`,
+   * Load the parts given as functions, each once, then build the services. Async operations
+   * await it first. Call it before synchronous read(), url() or direct access to `storage`,
    * `media`, `locks`, `tasks` or a `queueName` given as a function directly. In this order: the
    * parts load; the image config is read and validated; the queue name is read and validated; a
    * Resizer with a task queue builds its Dispatcher; the services are built. A part, config or
@@ -578,6 +552,7 @@ export class Resizer<Name extends string = string> {
         catalog,
         processor,
         name: this.name,
+        logger: this.logger,
         media,
         storage,
         metrics: this.#boundMetrics,
@@ -599,7 +574,10 @@ export class Resizer<Name extends string = string> {
   protected onServicesBuilt(): void {}
 
   /** Synchronous. Never loads a document, uses a queue or decodes bytes. */
-  read(media: MediaInput, profiles: readonly Name[]): ProfileRead<Name>[] {
+  read(
+    media: MediaInput,
+    profiles: Name | readonly Name[],
+  ): ProfileRead<Name>[] {
     if (!this.#builtServices) {
       this.#notReady('profiles');
     }
@@ -609,28 +587,54 @@ export class Resizer<Name extends string = string> {
     ) as ProfileRead<Name>[];
   }
 
-  /** Fetch authoritative media, then generate or enqueue exactly the requested profiles. */
+  /** First ready URL in profile format order. An opted-in stale URL is a last resort. */
+  url(media: MediaInput, profile: Name): string | undefined {
+    const view = this.read(media, [profile]);
+    let stale: string | undefined;
+    for (const entry of view) {
+      if (entry.status === 'ready') {
+        return entry.url;
+      }
+      if (entry.status === 'stale') {
+        stale ??= entry.url;
+      }
+    }
+    return stale;
+  }
+
+  /** Prefer the configured queue. Never fall back to rendering after a queue failure. */
   async ensure(
     mediaId: string,
-    profiles: readonly Name[],
-    options: EnsureOptions,
-  ): Promise<ProfileResult<Name>[]> {
+    profiles: Name | readonly Name[],
+    options?: EnsureOptions,
+  ): Promise<PreviewReport<Name>> {
     const { operations } = await this.#services();
-    return operations.ensure(mediaId, profiles, options) as Promise<
-      ProfileResult<Name>[]
-    >;
+    const results = await operations.ensure(
+      mediaId,
+      profiles,
+      options === undefined
+        ? { mode: this.#tasks ? 'queue' : 'inline' }
+        : options,
+    );
+    return previewReport(results as ProfileResult<Name>[]);
   }
 
   async readAndQueue(
     media: MediaInput,
-    profiles: readonly Name[],
+    profiles: Name | readonly Name[],
     queue?: string,
-  ): Promise<{ view: ProfileRead<Name>[]; demand: ProfileResult<Name>[] }> {
+  ): Promise<PreviewReport<Name> & { view: ProfileRead<Name>[] }> {
     const { operations } = await this.#services();
-    return operations.readAndQueue(media, profiles, queue) as Promise<{
-      view: ProfileRead<Name>[];
-      demand: ProfileResult<Name>[];
-    }>;
+    const { view, demand } = await operations.readAndQueue(
+      media,
+      profiles,
+      queue,
+      this.#dispatcher !== undefined,
+    );
+    return {
+      view: view as ProfileRead<Name>[],
+      ...previewReport(demand as ProfileResult<Name>[]),
+    };
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
@@ -720,10 +724,7 @@ export class Resizer<Name extends string = string> {
 
   /** The validated image config; a lazy config (a function) is read and validated on first use. */
   get config(): ResizeConfig {
-    this.#resolvedConfig ??= imageSettings(
-      this.#config(),
-      this.#profiles !== undefined,
-    );
+    this.#resolvedConfig ??= resolveImageConfig(this.#config());
     return this.#resolvedConfig;
   }
 
@@ -905,7 +906,22 @@ export class Resizer<Name extends string = string> {
     const refs: StorageRef[] = [];
     const doubtful: StorageRef[] = [];
     const doubtfulKeys = new Set<string>();
-    const deferred = (media.resizeCleanup ?? []).map((entry) => ({
+    const cleanup = media.resizeCleanup ?? [];
+    if (
+      !Array.isArray(cleanup) ||
+      cleanup.some(
+        (entry) =>
+          entry?.ref == null ||
+          typeof entry.resizer !== 'string' ||
+          !entry.resizer,
+      )
+    ) {
+      throw new ResizeMediaError(
+        `resize: invalid resizeCleanup for media ${mediaId}. Repair the deletion snapshot before retrying.`,
+        { code: 'RESIZE_MEDIA_CLEANUP_INVALID', mediaId, retryable: false },
+      );
+    }
+    const deferred = cleanup.map((entry) => ({
       storageRef: entry.ref,
       resizer: entry.resizer,
     }));

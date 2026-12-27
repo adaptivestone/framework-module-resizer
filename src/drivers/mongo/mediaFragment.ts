@@ -60,7 +60,8 @@ export const resizeMediaSchemaFragment = {
       encodeSig: { type: String },
     },
   ],
-  resizeGenerations: { type: 'Mixed' },
+  // A present empty map is generation zero. A missing field may be a projection.
+  resizeGenerations: { type: 'Mixed', default: () => ({}) },
   resizeCleanup: [
     {
       id: { type: String },

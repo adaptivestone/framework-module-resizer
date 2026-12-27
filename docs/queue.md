@@ -1,12 +1,14 @@
-# Queue changes in 0.6
+# Queue delivery and confirmation
 
 Mongo retains additional canonical variant payloads in the active task. Pending tasks claim the
 union. A claim is a snapshot; if more demand arrives while it runs, completing that delivery makes
 the durable task pending again, with a fresh attempt budget. The add/complete conditions close the
 race where completion removes the active gate before an enqueue can merge its demand. No later
-read or additional enqueue is needed for confirmed Mongo demand.
+read or additional enqueue is needed for confirmed Mongo demand. For a duplicate, Mongo
+returns the complete runnable task payload from the primary read. The dispatcher checks it
+for matching variants and conflicting recipes without reading the active task again.
 
-In 0.6.1 the worker rechecks stored coverage after a concurrent writer wins an atomic
+The worker rechecks stored coverage after a concurrent writer wins an atomic
 batch. If the source and generation still match, missing variants retry. A failed
 delivery with additional demand goes back to pending and emits `onTaskFailed`.
 The dead-letter hook and cooldown apply only when the task actually becomes dead.
@@ -18,8 +20,8 @@ the worker reports `RESIZE_SIZE_INVALID`. Drain old jobs before changing recipes
 
 The task schema adds `demandVersion`, and each task variant identifies the `profile`,
 `sizeKey`, `format`, `recipe`, `sourceRevision` and `generation`. Geometry comes from the
-worker's compiled profile. Regenerate an ejected ResizeTask model before
-starting 0.6 workers. Every custom task queue must retain the complete canonical preview payload.
+worker's compiled profile. Switch a copied task schema to a subclass of `ResizeTaskModel` before
+starting workers. Every custom task queue must retain the complete canonical preview payload.
 
 SQS and other brokers without a durable queryable task row use a gate per canonical request
 payload, carried as `gateKey` alongside `gateOwner`. Identical hot requests share that gate. A

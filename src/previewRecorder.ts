@@ -52,7 +52,7 @@ const KEPT_FIELDS = [
   'identity',
 ] as const;
 
-export type KeptField =
+type KeptField =
   | (typeof KEPT_FIELDS)[number]
   | 'contentType'
   | 'resizer'

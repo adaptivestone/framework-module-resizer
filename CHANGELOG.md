@@ -1,3 +1,36 @@
+# 0.8.0
+
+[Upgrade from 0.7.0](./UPGRADING.md#from-070-to-080) before updating applications.
+
+**Breaking changes**
+
+- Define flat profiles with a default WebP output. Unknown keys fail at setup.
+- Return the entire `previews` array from `MediaStore.loadMedia`. Use the `LoadedMedia`
+  driver type. Check both keys before reading a URL from `PictureUrls`.
+- Keep process-wide options in the shared config file. The explicit constructor config
+  now excludes them in TypeScript.
+- Upload originals privately by default. Read a single stored preview with `url`. Request one profile or a list with `ensure`.
+- `ensure` follows the configured queue or renders inline without one. Both `ensure` and
+  `readAndQueue` report `ok`, `ready`, `issues` and individual `results`.
+- Limit the root entry to application code. Driver contracts, pipeline utilities,
+  error subclasses and test helpers have their own entry points.
+- Supply only configuration overrides. Framework, standalone and direct construction
+  resolve image settings through the same validation path.
+- Remove the experimental Lambda entry and copied task model generator. The polling
+  SQS driver remains available. The scaffold check only inspects files and references.
+
+**Fixes**
+
+- Resolve omitted generation counters before dispatch after an invalidation. Suppress a
+  superseded request if the source changed since the snapshot.
+- Report malformed `resizeCleanup` before deleting files. Log media loading and URL errors.
+- Avoid a second Mongo read for duplicate tasks by checking the complete payload returned by the queue.
+
+**Documentation**
+- Historical implementation plans are available in the [0.7.0 archive](https://github.com/adaptivestone/framework-module-resizer/tree/v0.7.0/docs).
+  The current [queue](./docs/queue.md), [storage](./docs/storage.md) and [rendering](./docs/render.md)
+  contracts describe operational guarantees.
+
 # 0.7.0
 
 Breaking release. See [upgrading from 0.6.1](./UPGRADING.md#from-061-to-070).
@@ -74,8 +107,8 @@ Breaking release. Read [the migration guide](./UPGRADING.md) before deploying.
 
 **Documentation**
 
-- Added [rendering](./docs/0.6-render.md), [storage](./docs/0.6-storage.md) and
-  [queue](./docs/0.6-queue.md) notes, plus examples for cards and full-photo galleries.
+- Added [rendering](./docs/render.md), [storage](./docs/storage.md) and
+  [queue](./docs/queue.md) notes, plus examples for cards and full-photo galleries.
 
 # 0.5.1
 
@@ -580,7 +613,7 @@ it lists what to change before you run `npm i`.
   supported. The trigger must set `ReportBatchItemFailures`, or retries are lost silently, and a
   batch that does not fit one function timeout can kill healthy tasks unrun: see the README section,
   which leads with the settings to get right. It has not run on real AWS yet, so it stays a preview until the
-  [check list](https://github.com/adaptivestone/framework-module-resizer/blob/main/RELEASE.md#push-delivery-needs-an-aws-account)
+  [check list](https://github.com/adaptivestone/framework-module-resizer/blob/v0.7.0/RELEASE.md)
   passes. Workers are unchanged: `src/consumer.ts` did not change for this.
   New codes: `RESIZE_DELIVERY_UNSUPPORTED`, `RESIZE_SQS_EVENT_INVALID`.
 

@@ -20,11 +20,6 @@ import {
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import defaultResizeConfig from '../../config/resize.ts';
-import { getProcessConfig, getResizeConfig } from '../config.ts';
-import {
-  defaultFrameworkResizeConfig,
-  defaultWorkerOptions,
-} from '../defaults.ts';
 import { runScaffold } from './command.ts';
 
 // A fresh temp project root per test (node:fs.mkdtemp under os.tmpdir()).
@@ -73,149 +68,77 @@ const RESIZER = 'src/resizer.ts';
 const CONFIG = 'src/config/resize.ts';
 
 describe('runScaffold — default run', () => {
-  test('emits the four files with the expected key content', async () => {
+  test('emits practical card, model, worker and config files', async () => {
     const { code } = await run([]);
     assert.equal(code, 0);
 
     const resizer = await read(RESIZER);
     assert.match(resizer, /new FrameworkResizer\(\{/);
-    assert.match(resizer, /framework\.js/);
-    assert.doesNotMatch(
-      resizer,
-      /^\s*(storage|media|locks|tasks):/m,
-      'drivers live in the config',
-    );
+    assert.match(resizer, /card: \{ mode: 'cover', width: 360, height: 270 \}/);
+    assert.doesNotMatch(resizer, /geometry:|formats:|pipelines:/);
+    assert.doesNotMatch(resizer, /^\s*(storage|media|locks|tasks):/m);
+    assert.match(resizer, /resizer\.verify\(\) after server\.init\(\)/);
+    assert.match(resizer, /resizer\.url\(file, 'card'\)/);
+    assert.match(resizer, /resizer\.ensure\(String\(file\.id\), 'card'\)/);
+
     assert.match(
-      resizer,
-      /a normal static import is fine[\s\S]+resizer\.verify\(\)/,
-      'the framework is read lazily, so the guidance is a static import (+ verify() at boot)',
+      await read(MODEL),
+      /^import ResizeTaskModel from '@adaptivestone\/framework-module-resize\/framework\/ResizeTaskModel\.js';$/m,
     );
     assert.match(await read(MODEL), /extends ResizeTaskModel/);
     const command = await read(COMMAND);
-    assert.match(
-      command,
-      /^import '\.\.\/resizer\.ts';$/m,
-      'the worker command must build the Resizers in the CLI process',
-    );
+    assert.match(command, /^import '\.\.\/resizer\.ts';$/m);
     assert.match(
       command,
       /export \{ ResizeWorker as default \} from '@adaptivestone\/framework-module-resize\/framework\.js';/,
     );
-    const configSource = await read(CONFIG);
-    for (const name of [
-      'defaultFrameworkResizeConfig',
-      'defaultWorkerOptions',
-    ]) {
-      assert.match(
-        configSource,
-        new RegExp(
-          `^import \\{[^}]*\\b${name}\\b[^}]*\\} from '@adaptivestone/framework-module-resize/framework\\.js';$`,
-          'm',
-        ),
-        `${name} is imported from …/framework.js`,
-      );
-    }
-    assert.equal(
-      configSource.match(/from '@adaptivestone\/framework-module-resize\//g)
-        ?.length,
-      1,
-      'one import, from …/framework.js',
-    );
-    assert.doesNotMatch(configSource, /config\/resize\.js/);
+
+    const config = await read(CONFIG);
     assert.match(
-      configSource,
-      /^ {2}worker: \{ \.\.\.defaultWorkerOptions, enabled: false \},$/m,
+      config,
+      /^import type \{ FrameworkResizeConfig \} from '@adaptivestone\/framework-module-resize\/framework\.js';$/m,
     );
-    assert.match(configSource, /enabled: true[^\n]*`npm run cli ResizeWorker`/);
-    assert.match(configSource, /storage: \{ driver: 'local'/);
-    assert.match(configSource, /^ {2}queue: 'default',/m);
+    assert.match(config, /satisfies FrameworkResizeConfig;/);
+    assert.doesNotMatch(
+      config,
+      /defaultFrameworkResizeConfig|defaultWorkerOptions|\.\.\./,
+    );
+    assert.match(config, /mediaModelName: 'File'/);
+    assert.match(config, /driver: 'local'/);
     assert.match(
-      configSource,
+      config,
       /^ {2}queues: \{ default: \{ driver: 'database' \} \},/m,
     );
-    assert.match(
-      configSource,
-      /indexes[\s\S]+migration process; the module never creates them/,
+    assert.doesNotMatch(
+      config,
+      /^ {2}queue:/m,
+      'the default queue is implicit',
     );
-    // The per-Resizer sections first, then the process-wide ones, in this order.
-    let at = -1;
-    for (const part of [
-      '...defaultFrameworkResizeConfig,',
-      "mediaModelName: 'File'",
-      "storage: { driver: 'local'",
-      "queue: 'default',",
-      '// process-wide sections, read only from this file',
-      "queues: { default: { driver: 'database' } },",
-      "// or { driver: 'sqs', queueUrl: '…' }",
-      '// coordination: { gateTtlMs: 600_000, cooldownMs: 600_000 }',
-      'worker: { ...defaultWorkerOptions, enabled: false },',
-      '} satisfies FrameworkResizeConfig;',
-    ]) {
-      const next = configSource.indexOf(part, at + 1);
-      assert.ok(next > at, `${part} comes next`);
-      at = next;
-    }
-    // The closing comment after it, read as one text across its wrapped lines.
-    assert.ok(
-      configSource
-        .slice(at)
-        .replace(/\n\s*\/\/\s*/g, ' ')
-        .includes(
-          'a resize.ts that holds only the process-wide sections (no default Resizer) writes `satisfies Partial<FrameworkResizeConfig>`',
-        ),
-      'the closing comment says what a process-only resize.ts writes',
-    );
+    assert.match(config, /^ {2}worker: \{ enabled: false \},$/m);
+    assert.match(config, /Create ResizeTask indexes through a migration/);
+  });
 
-    // The template's effective config, mirrored here so it is checked by the resolvers.
-    const scaffoldedConfig = {
-      ...defaultFrameworkResizeConfig,
+  test('the config can be loaded without a runtime import of the package', async () => {
+    await run([]);
+    await writeFile(join(root, 'package.json'), '{ "type": "module" }\n');
+    const { default: config } = await import(
+      pathToFileURL(join(root, CONFIG)).href
+    );
+    assert.deepEqual(config, {
       mediaModelName: 'File',
       storage: {
-        driver: 'local' as const,
+        driver: 'local',
         rootDir: './var/media',
-        publicBaseUrl: '/media',
+        privateRootDir: './var/media-private',
+        publicBaseUrl:
+          process.env.RESIZE_PUBLIC_BASE_URL || 'http://localhost:3300/media',
       },
-      queue: 'default',
-      queues: { default: { driver: 'database' as const } },
-      worker: { ...defaultWorkerOptions, enabled: false },
-    };
-    assert.deepEqual(scaffoldedConfig.upload.formats, [
-      'jpeg',
-      'png',
-      'webp',
-      'avif',
-      'gif',
-      'svg',
-    ]);
-    assert.deepEqual(Object.keys(scaffoldedConfig.encode.formats), [
-      'jpeg',
-      'webp',
-      'avif',
-    ]);
-    assert.deepEqual(scaffoldedConfig.encode.formats.tiff, undefined);
-
-    setAppInstance({
-      getConfig: () => scaffoldedConfig,
-      getModel: () => ({}),
-      logger: { info() {}, warn() {}, error() {} },
-    } as never);
-    const resolved = getResizeConfig();
-    assert.equal(resolved.mediaModelName, 'File');
-    assert.equal(resolved.queue, 'default');
-    assert.strictEqual(resolved.storage, scaffoldedConfig.storage);
-    assert.strictEqual(resolved.image.encode, scaffoldedConfig.encode);
-    const processConfig = getProcessConfig();
-    assert.deepEqual([...processConfig.queues.keys()], ['default']);
-    assert.equal(
-      processConfig.queues.get('default')?.section.driver,
-      'database',
-    );
-    assert.deepEqual(processConfig.worker, scaffoldedConfig.worker);
-    assert.equal(processConfig.coordination, undefined);
+      queues: { default: { driver: 'database' } },
+      worker: { enabled: false },
+    });
   });
 
   test('auto-creates missing directories', async () => {
-    // The temp root starts empty — no src/, no nested dirs.
     assert.equal(await exists('src'), false);
     await run([]);
     assert.equal(await exists('src/models'), true);
@@ -225,46 +148,23 @@ describe('runScaffold — default run', () => {
 
   test('reports each written file as created', async () => {
     const { out } = await run([]);
-    assert.match(out, /created/);
-    assert.match(out, new RegExp(RESIZER));
-    assert.match(out, new RegExp(MODEL));
+    for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
+      assert.ok(out.includes(`created          ${file}`), out);
+    }
   });
 
-  test('the model shim imports the defining file so codegen can follow its ancestor', async () => {
-    await run([]);
-    assert.match(
-      await read(MODEL),
-      /^import ResizeTaskModel from '@adaptivestone\/framework-module-resize\/framework\/ResizeTaskModel\.js';$/m,
-    );
-  });
-
-  test('next steps explain the queues and the worker switch required to run the worker', async () => {
+  test('next steps explain boot verification, card usage, queues and the worker switch', async () => {
     const { out } = await run([]);
+    assert.match(out, /resizer\.verify\(\) after server\.init\(\)/);
+    assert.match(out, /resizer\.url\(file, 'card'\)/);
+    assert.match(out, /resizer\.ensure\(String\(file\.id\), 'card'\)/);
     assert.match(out, /`queues`/);
     assert.match(out, /'sqs'/);
-    assert.match(out, /worker\.enabled/);
     assert.match(
       out,
       /worker: \{ enabled: true \} in src\/config\/resize\.ts or an environment file/,
     );
     assert.match(out, /for the worker to run/);
-  });
-
-  test('the usage text names queues and worker.enabled', async () => {
-    const { out } = await run(['--help']);
-    assert.match(out, /`queues`/);
-    assert.match(out, /worker\.enabled/);
-  });
-
-  test('the config template shows a second backend, the repeatable --queue and PartialFrameworkResizeConfig', async () => {
-    await run([]);
-    const config = await read(CONFIG);
-    assert.match(config, /bulk: \{ driver: 'sqs', queueUrl: '…' \}/);
-    assert.match(
-      config,
-      /npm run cli ResizeWorker -- --queue=default --queue=bulk/,
-    );
-    assert.match(config, /satisfies PartialFrameworkResizeConfig/);
   });
 });
 
@@ -304,350 +204,143 @@ describe('runScaffold — idempotency & --force', () => {
   });
 });
 
-describe('runScaffold — --eject', () => {
-  test('writes the full editable model (schema + indexes, BaseModel subpath)', async () => {
-    const { code } = await run(['--eject']);
-    assert.equal(code, 0);
+describe('runScaffold — usage errors', () => {
+  for (const argv of [
+    ['--eject'],
+    ['--eager'],
+    ['--unknown'],
+    ['--inline', '--eject'],
+    ['--check', '--eject'],
+    ['--help', '--eject'],
+    ['--out', 'new-project', '--eject'],
+  ]) {
+    test(`${argv.join(' ')} is rejected before any writes`, async () => {
+      const { code, err } = await run(argv);
+      assert.equal(code, 1);
+      assert.match(err, /Unknown option/);
+      assert.deepEqual(await readdir(root), []);
+    });
+  }
 
-    const model = await read(MODEL);
-    assert.match(model, /modelSchema/);
-    assert.match(model, /initHooks/);
-    assert.match(model, /extends BaseModel/);
-    assert.match(model, /@adaptivestone\/framework\/modules\/BaseModel\.js/);
-    assert.match(
-      model,
-      /resizer:\s*\{\s*type:\s*String,\s*default:\s*'default'\s*\}/,
-      'the ejected schema records the Resizer of each task',
-    );
-    assert.match(
-      model,
-      /queue:\s*\{\s*type:\s*String,\s*default:\s*'default'\s*\}/,
-      'the ejected schema records the queue of each task',
-    );
-    assert.match(
-      model,
-      /availableAt:\s*\{\s*type:\s*Date,\s*default:\s*Date\.now\s*\}/,
-      'the ejected schema records when each task is due',
-    );
-    assert.match(
-      model,
-      /\{ queue: 1, status: 1, availableAt: 1 \}/,
-      'the ejected schema carries the queue-scoped claim index',
-    );
-    assert.doesNotMatch(model, /\{ queue: 1, status: 1, createdAt: 1 \}/);
-    // Still the full set of files.
-    assert.equal(await exists(COMMAND), true);
-    assert.equal(await exists(CONFIG), true);
-  });
-
-  test('the ejected schema carries active, cooldownUntil and the gate index, and no requestKey', async () => {
-    await run(['--eject']);
-    const model = await read(MODEL);
-    assert.match(
-      model,
-      /active:\s*\{\s*type:\s*Boolean/,
-      'the ejected schema marks the task that holds the gate',
-    );
-    assert.match(
-      model,
-      /cooldownUntil:\s*\{\s*type:\s*Date/,
-      'the ejected schema records how long a dead task keeps the gate',
-    );
-    assert.match(
-      model,
-      /\{ resizer: 1, fileId: 1, pipeline: 1, queue: 1 \}/,
-      'the ejected schema carries the gate index',
-    );
-    assert.match(
-      model,
-      /partialFilterExpression:\s*\{\s*active:\s*true\s*\}/,
-      'the gate index covers active tasks only',
-    );
-    assert.doesNotMatch(model, /requestKey/);
-  });
-
-  test('an ejected model that still declares requestKey is not drift', async () => {
-    await run(['--eject']);
-    const model = (await read(MODEL)).replace(
-      /^ {6}queue: \{[^\n]+\n/m,
-      (line) => `${line}      requestKey: { type: String },\n`,
-    );
-    assert.match(model, /requestKey: \{ type: String \}/);
-    await writeFile(join(root, MODEL), model);
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 0, out);
-    assert.doesNotMatch(out, /drift/);
-  });
-
-  test('honors skip-if-exists without --force', async () => {
-    await run([]); // writes the shim
-    const { out } = await run(['--eject']); // model already exists
-    assert.match(out, /exists \(skipped\)/);
-    assert.match(await read(MODEL), /extends ResizeTaskModel/); // still the shim
+  test('unexpected positional arguments are rejected before any writes', async () => {
+    const { code, err } = await run(['unexpected']);
+    assert.equal(code, 1);
+    assert.match(err, /Unexpected argument/);
+    assert.deepEqual(await readdir(root), []);
   });
 });
 
 describe('runScaffold — --inline', () => {
-  test('rejects the removed flag and the incompatible model option', async () => {
-    const removed = await run(['--eager']);
-    assert.equal(removed.code, 1);
-    assert.match(removed.err, /--eager was renamed to --inline/);
-    const incompatible = await run(['--inline', '--eject']);
-    assert.equal(incompatible.code, 1);
-    assert.match(
-      incompatible.err,
-      /--inline and --eject cannot be used together/,
-    );
-    assert.equal(await exists('src'), false);
-  });
-
-  test('emits only resizer.ts + config, with local storage and no task queue', async () => {
+  test('emits only resizer.ts and config with background tasks disabled', async () => {
     const { code } = await run(['--inline']);
     assert.equal(code, 0);
-
     assert.equal(await exists(RESIZER), true);
     assert.equal(await exists(CONFIG), true);
     assert.equal(await exists(MODEL), false);
     assert.equal(await exists(COMMAND), false);
 
     const resizer = await read(RESIZER);
-    assert.match(resizer, /a normal static import is fine/);
     assert.match(resizer, /new FrameworkResizer\(\{/);
-    const configSource = await read(CONFIG);
-    assert.match(configSource, /storage: \{ driver: 'local'[^}]*publicBaseUrl/);
-    assert.match(configSource, /^ {2}queue: false,/m);
-    assert.doesNotMatch(configSource, /^\s*queues:/m, 'inline: no task queues');
+    assert.match(resizer, /card: \{ mode: 'cover', width: 360, height: 270 \}/);
+    const config = await read(CONFIG);
+    assert.match(config, /driver: 'local'/);
+    assert.match(config, /^ {2}queue: false,/m);
+    assert.doesNotMatch(config, /^\s*(queues|worker):/m);
     assert.match(
-      configSource,
-      /Generate previews with ensure\(\.\.\., \{ mode: 'inline' \}\)/,
+      config,
+      /ensure\(\) renders inline when background tasks are disabled/,
     );
     assert.match(
-      configSource,
-      /^import \{\n {2}defaultFrameworkResizeConfig,\n {2}type FrameworkResizeConfig,\n\} from '@adaptivestone\/framework-module-resize\/framework\.js';$/m,
+      config,
+      /^import type \{ FrameworkResizeConfig \} from '@adaptivestone\/framework-module-resize\/framework\.js';$/m,
     );
-    assert.doesNotMatch(configSource, /config\/resize\.js/);
     assert.doesNotMatch(
-      configSource,
-      /^\s*(\/\/\s*)?worker:/m,
-      'inline: no worker section',
+      config,
+      /defaultFrameworkResizeConfig|defaultWorkerOptions/,
     );
   });
 });
 
 describe('runScaffold — --check', () => {
-  test('clean scaffold → exit 0 with ok lines', async () => {
-    await run([]);
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 0);
-    assert.match(out, /ok/);
-    assert.doesNotMatch(out, /missing|drift/);
-  });
+  for (const flags of [[], ['--inline']]) {
+    test(`a clean ${flags[0] ?? 'queued'} scaffold passes`, async () => {
+      await run(flags);
+      const { code, out } = await run(['--check', ...flags]);
+      assert.equal(code, 0);
+      assert.match(out, /ok/);
+      assert.doesNotMatch(out, /missing|drift/);
+      assert.match(
+        out,
+        /does not run or validate TypeScript configs or environment overrides/,
+      );
+    });
+  }
 
-  test('missing file → exit 1 + missing', async () => {
+  for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
+    test(`missing ${file} fails`, async () => {
+      await run([]);
+      await rm(join(root, file));
+      const { code, out } = await run(['--check']);
+      assert.equal(code, 1);
+      assert.ok(out.includes(`missing          ${file}`), out);
+    });
+  }
+
+  test('a resizer without a construction site is drift', async () => {
     await run([]);
-    await rm(join(root, CONFIG));
+    await writeFile(join(root, RESIZER), 'export const resizer = {};\n');
     const { code, out } = await run(['--check']);
     assert.equal(code, 1);
-    assert.match(out, /missing/);
+    assert.match(out, /drift\s+src\/resizer\.ts/);
   });
 
-  test('corrupted model shim (no extends ResizeTaskModel) → exit 1 + drift', async () => {
-    await run([]);
-    await writeFile(join(root, MODEL), 'export default class ResizeTask {}\n');
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(out, /drift/);
-    assert.match(
-      out,
-      /delete the file and re-run npx --no -- resize-scaffold for a fresh shim/,
-    );
-    assert.doesNotMatch(out, /--force/);
-  });
-
-  test('an ejected model passes --check (it owns its schema)', async () => {
-    await run(['--eject']);
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 0, out);
-    assert.doesNotMatch(out, /drift/);
-  });
-
-  test('a shim importing the defining model subpath passes --check', async () => {
+  test('a core Resizer construction site is also supported', async () => {
     await run([]);
     await writeFile(
-      join(root, MODEL),
-      "import ResizeTaskModel from '@adaptivestone/framework-module-resize/framework/ResizeTaskModel.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n",
+      join(root, RESIZER),
+      'export const resizer = new Resizer({});\n',
     );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 0, out);
+    assert.equal((await run(['--check'])).code, 0);
   });
 
-  test('the old barrel import is drift with a regeneration hint that keeps the host files', async () => {
-    await run([]);
-    const oldShim =
-      "import { ResizeTaskModel } from '@adaptivestone/framework-module-resize/framework.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n";
-    await writeFile(join(root, MODEL), oldShim);
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
-    assert.match(out, /framework\/ResizeTaskModel\.js/);
-    assert.match(
-      out,
-      /delete the file and re-run npx --no -- resize-scaffold for a fresh shim/,
-    );
-    assert.doesNotMatch(out, /--force/);
-    assert.equal(
-      await read(MODEL),
-      oldShim,
-      '--check never rewrites the host model',
-    );
-  });
-
-  for (const fields of [
-    ['resizer'],
-    ['queue'],
-    ['availableAt'],
-    ['active'],
-    ['cooldownUntil'],
-    ['demandVersion'],
-    ['startedAt'],
-    ['finishedAt'],
-    ['startedAt', 'finishedAt'],
-    ['resizer', 'queue', 'availableAt', 'active', 'cooldownUntil'],
+  for (const model of [
+    'export default class ResizeTask {}\n',
+    "import { ResizeTaskModel } from '@adaptivestone/framework-module-resize/framework.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n",
+    "import BaseModel from '@adaptivestone/framework/modules/BaseModel.js';\nexport default class ResizeTask extends BaseModel {}\n",
   ]) {
-    test(`an ejected model missing ${fields.join(', ')} is drift even with its indexes intact`, async () => {
-      await run(['--eject']);
-      const ejected = await read(MODEL);
-      let model = ejected;
-      for (const field of fields) {
-        const without = model.replace(
-          new RegExp(`^ {6}${field}: \\{[^\\n]+\\n`, 'm'),
-          '',
-        );
-        assert.notEqual(without, model, `the template declares ${field}`);
-        model = without;
-      }
+    test(`a model without the package-owned shim references is drift: ${model.split('\n')[0]}`, async () => {
+      await run([]);
       await writeFile(join(root, MODEL), model);
       const { code, out } = await run(['--check']);
       assert.equal(code, 1);
       assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
+      assert.match(out, /framework\/ResizeTaskModel\.js/);
       assert.match(
         out,
-        /an ejected BaseModel with resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields/,
+        /delete the file and re-run npx --no -- resize-scaffold for a fresh shim/,
       );
-      assert.match(
-        out,
-        /port the resizer, queue, availableAt, active, cooldownUntil, startedAt and finishedAt fields \(and the gate index\)/,
-      );
-      assert.match(
-        out,
-        /delete the file and re-run npx --no -- resize-scaffold --eject/,
-      );
-      assert.doesNotMatch(out, /--force/);
-      assert.equal(
-        await read(MODEL),
-        model,
-        '--check never rewrites an ejected model',
-      );
+      assert.doesNotMatch(out, /--force|--eject/);
+      assert.equal(await read(MODEL), model);
     });
   }
 
-  for (const field of [
-    'profile',
-    'sizeKey',
-    'format',
-    'recipe',
-    'sourceRevision',
-    'generation',
+  for (const command of [
+    "export { default } from './somewhere-else.js';\n",
+    "export { ResizeWorker as default } from '@adaptivestone/framework-module-resize/framework.js';\n",
   ]) {
-    test(`an ejected model missing previews.${field} is drift`, async () => {
-      await run(['--eject']);
-      const ejected = await read(MODEL);
-      const outdated = ejected.replace(
-        new RegExp(`^ {10}${field}: \\{[^\\n]+\\n`, 'm'),
-        '',
-      );
-      assert.notEqual(
-        outdated,
-        ejected,
-        `the template declares previews.${field}`,
-      );
-      await writeFile(join(root, MODEL), outdated);
+    test(`a command missing its module or construction-site reference is drift: ${command.trim()}`, async () => {
+      await run([]);
+      await writeFile(join(root, COMMAND), command);
       const { code, out } = await run(['--check']);
       assert.equal(code, 1);
-      assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
       assert.match(
         out,
-        /demandVersion and previews\.profile, sizeKey, format, recipe, sourceRevision and generation/,
+        /drift\s+src\/commands\/ResizeWorker\.ts — must import/,
       );
-      assert.equal(
-        await read(MODEL),
-        outdated,
-        '--check never rewrites an ejected model',
-      );
+      assert.match(out, /re-run npx --no -- resize-scaffold/);
+      assert.equal(await read(COMMAND), command);
     });
   }
-
-  test('a profile field outside previews does not satisfy the ejected preview schema check', async () => {
-    await run(['--eject']);
-    const ejected = await read(MODEL);
-    const misplaced = ejected
-      .replace(/^ {10}profile: \{[^\n]+\n/m, '')
-      .replace(
-        '      status: {',
-        '      profile: { type: String },\n      status: {',
-      );
-    await writeFile(join(root, MODEL), misplaced);
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
-  });
-
-  test('the --eject template declares startedAt and finishedAt and passes --check', async () => {
-    await run(['--eject']);
-    const ejected = await read(MODEL);
-    assert.match(ejected, /startedAt:\s*\{\s*type:\s*Date\s*\}/);
-    assert.match(ejected, /finishedAt:\s*\{\s*type:\s*Date\s*\}/);
-    const clean = await run(['--check']);
-    assert.equal(clean.code, 0, clean.out);
-    assert.doesNotMatch(clean.out, /drift/);
-  });
-
-  test('an old model shim importing the removed subpath → exit 1 + drift', async () => {
-    await run([]);
-    await writeFile(
-      join(root, MODEL),
-      "import ResizeTaskModel from '@adaptivestone/framework-module-resize/models/ResizeTask.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n",
-    );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(
-      out,
-      /drift\s+src\/models\/ResizeTask\.ts — must extend ResizeTaskModel/,
-    );
-  });
-
-  test('drifted command re-export path → exit 1 + drift', async () => {
-    await run([]);
-    await writeFile(
-      join(root, COMMAND),
-      "export { default } from './somewhere-else.js';\n",
-    );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(out, /drift/);
-  });
-
-  test('bare command re-export (no construction site) → exit 1 + drift with the fix', async () => {
-    await run([]);
-    await writeFile(
-      join(root, COMMAND),
-      "export { ResizeWorker as default } from '@adaptivestone/framework-module-resize/framework.js';\n",
-    );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1);
-    assert.match(out, /drift\s+src\/commands\/ResizeWorker\.ts — must import/);
-    assert.match(out, /re-run npx --no -- resize-scaffold/);
-  });
 
   test('a host command that builds its Resizers from ../resizer.ts passes', async () => {
     await run([]);
@@ -662,201 +355,41 @@ describe('runScaffold — --check', () => {
         '',
       ].join('\n'),
     );
-    const { code } = await run(['--check']);
-    assert.equal(code, 0);
+    assert.equal((await run(['--check'])).code, 0);
   });
 
-  test('--check reports an old-shape config as drift with the migration hint', async () => {
+  test('configs are checked for existence only and environment overrides are untouched', async () => {
     await run([]);
-    // What resize-scaffold wrote before 0.3.0.
-    const oldConfig = [
-      "import type { FrameworkResizeConfig } from '@adaptivestone/framework-module-resize/framework.js';",
-      "import { defaultFrameworkResizeConfig } from '@adaptivestone/framework-module-resize/config/resize.js';",
-      '',
-      'export default {',
-      '  ...defaultFrameworkResizeConfig,',
-      "  mediaModelName: 'File',",
-      "  queue: { driver: 'database' },",
-      '} satisfies FrameworkResizeConfig;',
-      '',
-    ].join('\n');
-    const newImport = oldConfig.replace(
-      'framework-module-resize/config/resize.js',
-      'framework-module-resize/framework.js',
-    );
-    for (const [label, content] of [
-      ['the old import and a queue object', oldConfig],
-      ['a queue object', newImport],
-      ['a queue object, spaced', newImport.replace('queue: {', 'queue :{')],
-      [
-        'the old import, wrapped',
-        oldConfig
-          .replace("queue: { driver: 'database' }", "queue: 'default'")
-          .replace(
-            'import { defaultFrameworkResizeConfig } from',
-            'import {\n  defaultFrameworkResizeConfig,\n} from',
-          ),
-      ],
-    ]) {
-      await writeFile(join(root, CONFIG), content);
-      for (const flags of [['--check'], ['--check', '--inline']]) {
-        const { code, out } = await run(flags);
-        assert.equal(code, 1, `${label} ${flags.join(' ')}`);
-        assert.match(
-          out,
-          /drift\s+src\/config\/resize\.ts — uses the old config shape/,
-          label,
-        );
-        assert.ok(
-          out.includes(
-            "define each queue once as queues: { default: { driver: 'database' } }, set queue: 'default' (a name), and import defaultFrameworkResizeConfig and defaultWorkerOptions from @adaptivestone/framework-module-resize/framework.js (CHANGELOG 0.3.0); or move the file aside, re-run npx --no -- resize-scaffold and copy your settings back",
-          ),
-          label,
-        );
-      }
-      assert.equal(
-        await read(CONFIG),
-        content,
-        '--check never rewrites the config',
-      );
-    }
-  });
-
-  test('a fresh scaffold passes --check; a commented-out old line is no drift', async () => {
-    for (const flags of [[], ['--inline']]) {
-      await rm(join(root, 'src'), { recursive: true, force: true });
-      await run([...flags, '--agents', 'skip']);
-      const fresh = await run(['--check', ...flags]);
-      assert.equal(fresh.code, 0, fresh.out);
-      assert.match(fresh.out, /ok\s+src\/config\/resize\.ts/);
-      const config = (await read(CONFIG)).replace(
-        'export default {',
-        [
-          "// import { defaultFrameworkResizeConfig } from '@adaptivestone/framework-module-resize/config/resize.js';",
-          'export default {',
-          "  // queue: { driver: 'database' },",
-          "    //queue:{ driver: 'sqs', queueUrl: '…' },",
-        ].join('\n'),
-      );
-      await writeFile(join(root, CONFIG), config);
-      const commented = await run(['--check', ...flags]);
-      assert.equal(commented.code, 0, commented.out);
-      assert.doesNotMatch(commented.out, /drift/);
-    }
-  });
-
-  test('a queue entry nested in queues is no drift; only a top-level queue object is', async () => {
-    await run([]);
-    const config = (queues: string) =>
-      [
-        "import { defaultFrameworkResizeConfig, type FrameworkResizeConfig } from '@adaptivestone/framework-module-resize/framework.js';",
-        '',
-        'export default {',
-        '  ...defaultFrameworkResizeConfig,',
-        "  mediaModelName: 'File', // the host's media model { (a brace in a comment)",
-        "  storage: { driver: 'local', rootDir: './var/{media}', publicBaseUrl: '/media' },",
-        "  queue: 'queue',",
-        queues,
-        '} satisfies FrameworkResizeConfig;',
-        '',
-      ].join('\n');
-    for (const queues of [
-      "  queues: { queue: { driver: 'database' } },",
-      [
-        '  queues: {',
-        "    default: { driver: 'database' },",
-        "    queue: { driver: 'sqs', queueUrl: 'https://sqs.example/{q}' },",
-        '  },',
-      ].join('\n'),
-    ]) {
-      await writeFile(join(root, CONFIG), config(queues));
-      const { code, out } = await run(['--check']);
-      assert.equal(code, 0, out);
-      assert.match(out, /ok\s+src\/config\/resize\.ts/);
-    }
-    await writeFile(
-      join(root, CONFIG),
-      config("  queues: { queue: { driver: 'database' } },").replace(
-        "  queue: 'queue',",
-        "  queue: { driver: 'database' },",
-      ),
-    );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 1, out);
-    assert.match(
-      out,
-      /drift\s+src\/config\/resize\.ts — uses the old config shape/,
-    );
-  });
-
-  test('an old-shape environment override is drift naming that file; a new-shape one passes', async () => {
-    await run([]);
-    const production = 'src/config/resize.production.ts';
-    await writeFile(
-      join(root, production),
-      [
-        "import type { FrameworkResizeConfig } from '@adaptivestone/framework-module-resize/framework.js';",
-        '',
-        'export default {',
-        "  queue: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },",
-        '} satisfies Partial<FrameworkResizeConfig>;',
-        '',
-      ].join('\n'),
-    );
+    const config =
+      "throw new Error('config must not run');\nexport default { invalid TypeScript;\n";
+    const override =
+      "throw new Error('override must not run');\nexport default { queue: { driver: 'database' } };\n";
+    await writeFile(join(root, CONFIG), config);
+    await writeFile(join(root, 'src/config/resize.production.ts'), override);
     for (const flags of [['--check'], ['--check', '--inline']]) {
       const { code, out } = await run(flags);
-      assert.equal(code, 1, out);
+      assert.equal(code, 0, out);
       assert.match(out, /ok\s+src\/config\/resize\.ts/);
-      assert.match(
-        out,
-        /drift\s+src\/config\/resize\.production\.ts — uses the old config shape — define the queue in queues of src\/config\/resize\.ts \(or in this override\)/,
-      );
-      // The scaffold never writes an override, so its hint never says to re-run it.
-      const line = out
-        .split('\n')
-        .find((l) => l.includes('resize.production.ts'));
-      assert.ok(line !== undefined, out);
-      assert.ok(
-        line?.includes('then delete the old queue: { … } object'),
-        line,
-      );
-      assert.doesNotMatch(line ?? '', /resize-scaffold/);
+      assert.doesNotMatch(out, /resize\.production\.ts/);
+      assert.equal(await read(CONFIG), config);
+      assert.equal(await read('src/config/resize.production.ts'), override);
     }
-    await writeFile(
-      join(root, production),
-      [
-        "import type { FrameworkResizeConfig } from '@adaptivestone/framework-module-resize/framework.js';",
-        '',
-        'export default {',
-        "  queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } },",
-        '} satisfies Partial<FrameworkResizeConfig>;',
-        '',
-      ].join('\n'),
-    );
+  });
+
+  test('a directory in place of a required file fails', async () => {
+    await run([]);
+    await rm(join(root, CONFIG));
+    await mkdir(join(root, CONFIG));
     const { code, out } = await run(['--check']);
-    assert.equal(code, 0, out);
-    assert.match(out, /ok\s+src\/config\/resize\.production\.ts/);
+    assert.equal(code, 1);
+    assert.match(out, /missing\s+src\/config\/resize\.ts/);
   });
 
-  test('no line of the config templates matches the old-shape check, comments included', async () => {
-    for (const name of ['resize.config.ts.tpl', 'resize.config.queue.ts.tpl']) {
-      const source = await readFile(
-        new URL(`./templates/${name}`, import.meta.url),
-        'utf8',
-      );
-      for (const line of source.split('\n')) {
-        assert.doesNotMatch(line, /\bqueue\s*:\s*\{/, `${name}: ${line}`);
-        assert.doesNotMatch(line, /config\/resize\.js/, `${name}: ${line}`);
-      }
-    }
-  });
-
-  test('never creates files (empty root → exit 1, nothing written)', async () => {
+  test('never creates files in an empty root', async () => {
     const { code, out } = await run(['--check']);
     assert.equal(code, 1);
     assert.match(out, /missing/);
-    assert.equal(await exists('src'), false);
-    assert.equal(await exists(RESIZER), false);
+    assert.deepEqual(await readdir(root), []);
   });
 });
 
@@ -876,7 +409,13 @@ describe('runScaffold — --help', () => {
     const { code, out } = await run(['--help']);
     assert.equal(code, 0);
     assert.match(out, /resize-scaffold/);
-    assert.equal(await exists(RESIZER), false);
+    assert.match(out, /src\/config\/resize\.ts is checked for existence only/);
+    assert.match(
+      out,
+      /Does not run or validate TypeScript configs or environment overrides/,
+    );
+    assert.doesNotMatch(out, /--eject|old shape/);
+    assert.deepEqual(await readdir(root), []);
   });
 
   test('it says --no refuses to install, since npx still looks the name up', async () => {
@@ -1038,22 +577,19 @@ describe('runScaffold — local storage', () => {
       );
       assert.doesNotMatch(source, /publicBaseUrl: '\/media'/);
       assert.doesNotMatch(source, /TODO\(REQUIRED\)/);
-      assert.match(source, /Never serve a folder above/);
+      assert.match(source, /Never serve a folder above rootDir/);
       assert.doesNotMatch(source, /s3-request-presigner/);
       // Read as one text across its wrapped lines.
       const text = source.replace(/\n\s*\/\/\s*/g, ' ');
       assert.match(
         text,
-        /set RESIZE_PUBLIC_BASE_URL in every deployed environment/,
+        /Set RESIZE_PUBLIC_BASE_URL in every deployed environment/,
       );
       assert.match(
         text,
-        /An override that moves `rootDir` must move `privateRootDir` too/,
+        /An override that moves rootDir must move privateRootDir too/,
       );
-      assert.match(
-        text,
-        /With a wrong name, verify\(\) throws RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN/,
-      );
+      assert.match(text, /Change this to your media model's registered name/);
     });
   }
 
@@ -1365,7 +901,7 @@ describe('runScaffold — local storage', () => {
     const { out } = await run(['--inline']);
     assert.match(
       out,
-      /resizer\.ensure\(.*mode: 'inline'.*after saving the original/,
+      /resizer\.ensure\(String\(file\.id\), 'card'\) generates inline after saving the original/,
     );
     assert.doesNotMatch(out, /npm run cli ResizeWorker/);
   });
@@ -1387,7 +923,7 @@ describe('runScaffold — local storage', () => {
     assert.doesNotMatch(out, /defines the 'default' queue/);
     assert.match(
       out,
-      /src\/config\/resize\.ts was kept: if it has no `queues`, add queues: \{ default: \{ driver: 'database' \} \}.*Set queue: 'default' in place of queue: false/s,
+      /src\/config\/resize\.ts was kept: if it has no `queues`, add queues: \{ default: \{ driver: 'database' \} \}.*Remove queue: false to use the 'default' queue/s,
     );
   });
 

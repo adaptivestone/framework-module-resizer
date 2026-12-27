@@ -10,12 +10,11 @@
 // the section.
 import type { QueueDriver, QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
-import { mergeImageConfig } from '../factory/image.ts';
 import { checkedQueue, queueObjectRemoved } from '../factory/lane.ts';
 import { resolveQueueEntries } from '../factory/queues.ts';
 import { validateSqsEntries } from '../helpers/queueSections.ts';
 import { MAX_TIMER_MS } from '../helpers/sleep.ts';
-import { validateResizeConfig } from '../resizeConfig.ts';
+import { resolveImageConfig } from '../resizeConfig.ts';
 import type {
   CoordinationOptions,
   FrameworkResizeConfig,
@@ -157,6 +156,16 @@ export function resolveFrameworkConfig(
     );
   }
   const where = sourceName(source);
+  if (raw.drivers !== undefined) {
+    throw invalid(
+      `\`drivers\` in ${where} is not a config key — pass storage and queue drivers to new FrameworkResizer({ drivers })`,
+    );
+  }
+  if (raw.database !== undefined) {
+    throw invalid(
+      `\`database\` in ${where} is not a framework setting — the framework supplies its database and models`,
+    );
+  }
   // The name itself is checked against the Resizer's drivers when it reads the section.
   if (
     storage !== undefined &&
@@ -180,7 +189,7 @@ export function resolveFrameworkConfig(
     }
   }
   const result: ResolvedFrameworkConfig = {
-    image: validateResizeConfig(mergeImageConfig(image)),
+    image: resolveImageConfig(image),
     mediaModelName,
     storage: storage as { driver: string } | undefined,
     queue: queue as string | false | undefined,

@@ -197,24 +197,21 @@ describe('AGENTS.md stays what a new integration needs', () => {
     );
   });
 
-  test('step 8 leads push delivery with the settings a host must get right', async () => {
-    const doc = (await readAgents()).replace(/\s+/g, ' ');
-    const push = doc.slice(doc.indexOf('Push delivery (preview)'));
-    for (const needle of [
-      'createSqsHandler()',
-      'ReportBatchItemFailures',
-      'batch size 1',
-      'do not bundle',
-      'install Sharp',
-      '`maxReceiveCount` = `maxAttempts` + 2',
-      'MaximumConcurrency',
-      './README.md#push-delivery-preview',
+  test('teaches storage readiness separately from enqueue confirmation', async () => {
+    const doc = await readAgents();
+    for (const text of [
+      "resizer.url(fileDoc, 'thumb')",
+      "resizer.ensure(id, 'thumb')",
+      'report.ok',
+      'report.ready',
+      'report.issues',
+      'report.results',
     ]) {
-      assert.ok(push.includes(needle), needle);
+      assert.ok(doc.includes(text), text);
     }
-    assert.ok(
-      push.indexOf('ReportBatchItemFailures') < push.indexOf('batch size 1'),
-      'ReportBatchItemFailures leads',
+    assert.doesNotMatch(
+      doc,
+      /--eject|createSqsHandler|defaultFrameworkResizeConfig/,
     );
   });
 });

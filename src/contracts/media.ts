@@ -6,6 +6,9 @@ import type {
   PreviewScope,
 } from '../types.d.ts';
 
+/** A complete stored snapshot for rendering. An empty previews array means no previews exist. */
+export type LoadedMedia = MediaLike & { previews: Preview[] };
+
 export interface MediaWriteExpectation {
   scope: PreviewScope;
   sourceRevision: string;
@@ -45,7 +48,8 @@ export interface MediaInvalidationResult {
 }
 
 export abstract class MediaStore {
-  abstract loadMedia(mediaId: string): Promise<MediaLike | null>;
+  /** Return null only for a missing document; otherwise include the complete previews array. */
+  abstract loadMedia(mediaId: string): Promise<LoadedMedia | null>;
 
   /**
    * Atomically check source revision, Resizer/pipeline generations and observed signature pairs,

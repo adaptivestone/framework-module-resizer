@@ -38,8 +38,8 @@ const bytes = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  small: { geometry: { mode: 'inside', width: 8 }, formats: ['webp'] },
-  large: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] },
+  small: { mode: 'inside', width: 8, formats: ['webp'] },
+  large: { mode: 'inside', width: 16, formats: ['webp'] },
 } as const satisfies ProfileCatalog;
 const timing = { idlePollMs: 5, leaseMs: 5000 };
 let server: MongoMemoryServer;
@@ -183,13 +183,13 @@ test('one Framework worker serves two profile Resizers sharing the real Mongo qu
     tasks,
   });
   assert.equal(
-    (await main.ensure(String(first.id), ['small'], { mode: 'queue' }))[0]
-      .status,
+    (await main.ensure(String(first.id), ['small'], { mode: 'queue' }))
+      .results[0].status,
     'accepted',
   );
   assert.equal(
-    (await listings.ensure(String(second.id), ['large'], { mode: 'queue' }))[0]
-      .status,
+    (await listings.ensure(String(second.id), ['large'], { mode: 'queue' }))
+      .results[0].status,
     'accepted',
   );
   await drain([main, listings]);
@@ -251,8 +251,8 @@ test('runResizeWorker discovers a config-wired profile Resizer and exits on SIGT
     });
     const media = await File.create({ original });
     assert.equal(
-      (await images.ensure(String(media.id), ['small'], { mode: 'queue' }))[0]
-        .status,
+      (await images.ensure(String(media.id), ['small'], { mode: 'queue' }))
+        .results[0].status,
       'accepted',
     );
     images.hook('afterTaskComplete', () => {
@@ -359,13 +359,15 @@ test('a named backend routed to a broker retains distinct compiled demand beside
     media: docMedia(new Map([[String(media.id), media]])),
     drivers: { queue: { sqs: broker } },
   });
-  const bulk = await images.ensure(String(media.id), ['large'], {
-    mode: 'queue',
-    queue: 'bulk',
-  });
+  const bulk = (
+    await images.ensure(String(media.id), ['large'], {
+      mode: 'queue',
+      queue: 'bulk',
+    })
+  ).results;
   const own = await images.readAndQueue(media, ['small']);
   assert.equal(bulk[0].status, 'accepted');
-  assert.equal(own.demand[0].status, 'accepted');
+  assert.equal(own.results[0].status, 'accepted');
   assert.equal(broker.built[0].rows[0].task.previews[0].profile, 'small');
   await drain([images], {}, ['default', 'bulk']);
   assert.deepEqual(

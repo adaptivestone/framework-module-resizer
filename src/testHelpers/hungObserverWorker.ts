@@ -16,7 +16,7 @@ const images = await createResizer(
   {},
   {
     profiles: {
-      thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
     },
     storage: files.storage,
     media: docMedia(docs),

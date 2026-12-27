@@ -18,10 +18,7 @@ export type {
   SqsQueueConfig,
   StorageConfig,
 } from '../types.d.ts';
-export {
-  defaultFrameworkResizeConfig,
-  defaultWorkerOptions,
-} from './defaults.ts';
+export { defaultWorkerOptions } from './defaults.ts';
 export { FrameworkLockStore } from './locks.ts';
 export {
   FrameworkMediaStore,

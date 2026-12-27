@@ -361,7 +361,7 @@ test('public revoke drains current and retained URLs with the unbounded safe-int
       media: store,
       logger: silentLogger,
       profiles: {
-        thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['jpeg'] },
+        thumb: { mode: 'inside', width: 10, formats: ['jpeg'] },
       },
       pipelines: { default: {} },
     },

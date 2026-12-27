@@ -64,7 +64,7 @@ test('the slug rule gives the anchors the documents already rely on', () => {
   for (const anchor of [
     'dispatch-issues',
     'adoptoriginal',
-    'push-delivery-preview',
+    'profiles',
     'error-codes',
     'symptoms-without-a-code',
   ]) {

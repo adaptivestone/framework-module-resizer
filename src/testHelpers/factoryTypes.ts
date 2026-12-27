@@ -18,21 +18,21 @@ import { S3Storage } from '../drivers/s3.ts';
 import { SqsTaskQueue } from '../drivers/sqs.ts';
 import { databaseQueueDriver } from '../factory/databaseQueue.ts';
 import type { ResizerConfig } from '../factory/types.ts';
-import { defaultFrameworkResizeConfig } from '../framework/defaults.ts';
 import { FrameworkResizer } from '../framework/resizer.ts';
 import { sqsBackendKey, validateSqsEntries } from '../helpers/queueSections.ts';
-import type { Resizer } from '../resizer.ts';
+import { Resizer } from '../resizer.ts';
 import type {
   DatabaseQueueConfig,
   FrameworkResizeConfig,
   LocalStorageConfig,
   MongoDatabaseConfig,
   PartialFrameworkResizeConfig,
+  PictureUrls,
   ProfileGeometry,
   S3StorageConfig,
   SqsQueueConfig,
 } from '../types.d.ts';
-import { storage } from './contractShapes.ts';
+import { media, storage } from './contractShapes.ts';
 
 export const local: LocalStorageConfig = {
   driver: 'local',
@@ -41,12 +41,31 @@ export const local: LocalStorageConfig = {
 };
 
 export const file = {
-  ...defaultFrameworkResizeConfig,
   mediaModelName: 'File',
   storage: local,
   queue: 'default',
   queues: { default: { driver: 'database' } },
 } satisfies FrameworkResizeConfig;
+
+// The explicit constructor config holds only this Resizer's sections.
+const { queues: _queues, ...ownFile } = file;
+
+export const processFile = {
+  ...file,
+  worker: { enabled: true },
+  coordination: { cooldownMs: 1000 },
+} satisfies FrameworkResizeConfig;
+
+// Both levels of the URL map can be absent under strictNullChecks.
+type Assert<T extends true> = T;
+export type PictureUrlLookupPins = [
+  Assert<undefined extends PictureUrls['sizes'][string] ? true : false>,
+  Assert<
+    undefined extends NonNullable<PictureUrls['sizes'][string]>[string]
+      ? true
+      : false
+  >,
+];
 
 // biome-ignore lint/complexity/noStaticOnlyClass: pins that a class with a static fromConfig is a driver, as LocalFsStorage is
 export class MemoryStorageDriver {
@@ -102,9 +121,15 @@ export const envFile = {
 } satisfies Partial<FrameworkResizeConfig>;
 
 export const shallow = {
-  // @ts-expect-error Partial<> leaves nested keys required
   limits: { sourcePixels: 1 },
 } satisfies Partial<FrameworkResizeConfig>;
+
+// Every entry point accepts the same nested image overrides, with no defaults spread.
+export const partialImage = new Resizer({
+  storage,
+  media,
+  config: { upload: { maxBytes: 1000 }, encode: { sharpen: { cover: false } } },
+});
 
 export const wrongNested = {
   // @ts-expect-error a nested key still has its type
@@ -203,27 +228,49 @@ export const plainQueue: QueueDriver<{ driver: 'plain' }> = {
 // Never called: constructing would register a Resizer.
 export function frameworkResizers(): Resizer[] {
   const plainResizer: Resizer = new FrameworkResizer(); // no drivers; still a Resizer
+  const withQueues = { ...ownFile, queues: file.queues };
+  const withWorker = { ...ownFile, worker: processFile.worker };
+  const withCoordination = {
+    ...ownFile,
+    coordination: processFile.coordination,
+  };
   return [
     plainResizer,
     new FrameworkResizer({
+      // @ts-expect-error process-wide queues belong in src/config/resize.ts
+      config: withQueues,
+    }),
+    new FrameworkResizer({
+      // @ts-expect-error process-wide worker settings belong in src/config/resize.ts
+      config: withWorker,
+    }),
+    new FrameworkResizer({
+      // @ts-expect-error process-wide coordination belongs in src/config/resize.ts
+      config: withCoordination,
+    }),
+    new FrameworkResizer({
+      // @ts-expect-error the framework owns its database driver
+      drivers: { database: { mongo: MongoDatabase } },
+    }),
+    new FrameworkResizer({
       drivers: { storage: { memory: MemoryStorageDriver } },
-      config: { ...file, storage: { driver: 'memory', bucket: 'b' } },
+      config: { ...ownFile, storage: { driver: 'memory', bucket: 'b' } },
     }),
     new FrameworkResizer({
       config: {
-        ...file,
+        ...ownFile,
         // @ts-expect-error a custom storage section in the config option without its driver
         storage: { driver: 'memory', bucket: 'b' },
       },
     }),
     new FrameworkResizer({
       drivers: { queue: { plain: plainQueue } },
-      config: { ...file, queues: { bulk: { driver: 'plain' } } },
+      config: { ...ownFile, queue: 'bulk' },
     }),
     new FrameworkResizer({
       drivers: { storage: { memory: MemoryStorageDriver } },
       config: {
-        ...file,
+        ...ownFile,
         // @ts-expect-error a registered driver's section keeps its field types
         storage: { driver: 'memory', bucket: 1 },
       },

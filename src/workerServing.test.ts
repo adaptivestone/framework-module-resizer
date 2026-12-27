@@ -1,6 +1,4 @@
-// prepareServing, the wiring `runWorker()` and push delivery share: what it hands back, and the only
-// things that differ for a pushed serving. That pull did not change is proved by src/worker.test.ts
-// and src/framework/worker.test.ts, which pass untouched.
+// Worker startup wiring, including its checks, task routing, metrics and diagnostic messages.
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import sharp from 'sharp';
@@ -23,12 +21,7 @@ import {
 } from './testHelpers/fakes.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { ResizeLogger } from './types.d.ts';
-import {
-  flushMetrics,
-  prepareServing,
-  type RunWorkerOptions,
-  runWorker,
-} from './worker.ts';
+import { flushMetrics, prepareServing, runWorker } from './worker.ts';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -56,34 +49,7 @@ const other: LeasedTask = {
 
 afterEach(resetResizerForTests);
 
-test('a pushed serving never gives a task back: no accepts, and a task of another Resizer rejects with RESIZE_NO_RESIZER', async () => {
-  const tasks = new ReleasingTaskQueue();
-  const resizer = make({ tasks });
-  const lines: string[] = [];
-  const logger = {
-    info() {},
-    warn() {},
-    error: (m: string) => lines.push(m),
-  };
-  const serving = await prepareServing({
-    resizers: [resizer],
-    pushed: true,
-    logger,
-  });
-  assert.ok(serving);
-  const deps = serving.depsOf('default', tasks, tasks);
-  assert.equal(deps.accepts, undefined);
-  await assert.rejects(
-    deps.handle(other, { signal: new AbortController().signal }),
-    { code: 'RESIZE_NO_RESIZER' },
-  );
-  assert.match(lines.join('\n'), /createSqsHandler\(\{ resizers \}\)/);
-  assert.match(lines.join('\n'), /cannot go to another consumer/);
-});
-
-// `pushed` is prepareServing's switch, not a runWorker option. A JavaScript caller has no type to stop
-// it, and in a worker it would dead-letter another worker's task instead of giving it back.
-test('runWorker ignores a `pushed` it is passed: a task of another Resizer is given back, even at maxAttempts 1', async (t) => {
+test('a task of another Resizer is given back, even at maxAttempts 1', async (t) => {
   const tasks = new ReleasingTaskQueue({
     timing: { maxAttempts: 1, idlePollMs: 1 },
   });
@@ -107,13 +73,12 @@ test('runWorker ignores a `pushed` it is passed: a task of another Resizer is gi
     signal: stop.signal,
     resizers: [resizer],
     logger: silentLogger,
-    pushed: true,
-  } as RunWorkerOptions);
+  });
   assert.notEqual(row.status, 'dead');
   assert.ok(tasks.releaseCalls.length >= 3, `${tasks.releaseCalls.length}`);
 });
 
-test('a pulled serving keeps accepts on a queue that can give back', async () => {
+test('a worker keeps accepts on a queue that can give back', async () => {
   const tasks = new ReleasingTaskQueue();
   const serving = await prepareServing({
     resizers: [make({ tasks })],
@@ -231,15 +196,7 @@ test('flushMetrics never waits past its own 5 s bound, whatever it is given', as
   assert.equal(settled, true);
 });
 
-test('a pushed serving with no Resizer says where to import them', async () => {
-  await assert.rejects(prepareServing({ pushed: true, logger: silentLogger }), {
-    code: 'RESIZE_NO_RESIZER',
-    message: /handler's file/,
-  });
-});
-
-// Phase D's start check: a Lambda handler gets it through prepareServing, at its first invocation.
-test('a pushed serving keeps the start checks: an engine that cannot write a configured format', async () => {
+test('worker startup refuses an engine that cannot write a configured format', async () => {
   const engine: ImageEngine = {
     id: 'none',
     formats: ['png'],
@@ -257,40 +214,31 @@ test('a pushed serving keeps the start checks: an engine that cannot write a con
           engine,
           profiles: {
             card: {
-              geometry: { mode: 'inside', width: 160 },
+              mode: 'inside',
+              width: 160,
               formats: ['webp'],
             },
           },
         }),
       ],
-      pushed: true,
       logger: silentLogger,
     }),
     { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
   );
 });
 
-// A Lambda host has no worker to be told about, and a worker host's lines are what its alerts match:
-// every message prepareServing can write comes in both forms, and each is pinned whole. (The one line
-// left out, on a coordination that cannot be read, has no way to fire: see coordinationOf.)
+// Worker diagnostics are pinned whole because hosts match them in alerts. The line on a
+// coordination that cannot be read has no way to fire: see coordinationOf.
 interface Wording {
   what: string;
   // Rejects, or logs, or both: the test reads the lines it logged, then what it rejected with.
-  run: (opts: { pushed: boolean; logger: ResizeLogger }) => Promise<unknown>;
+  run: (opts: { logger: ResizeLogger }) => Promise<unknown>;
   worker: string[];
-  handler: string[];
 }
-const notServedTask = async ({
-  pushed,
-  logger,
-}: {
-  pushed: boolean;
-  logger: ResizeLogger;
-}) => {
+const notServedTask = async ({ logger }: { logger: ResizeLogger }) => {
   const tasks = new PlainTaskQueue();
   const serving = await prepareServing({
     resizers: [make({ tasks })],
-    pushed,
     logger,
   });
   assert.ok(serving);
@@ -298,17 +246,12 @@ const notServedTask = async ({
 };
 const NOT_SERVED_BY_WORKER =
   "Resizer 'other' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)";
-const NOT_SERVED_BY_HANDLER =
-  "Resizer 'other' is not served by this handler (pass it in createSqsHandler({ resizers }) or construct it before the first invocation)";
 const WORDINGS: Wording[] = [
   {
     what: 'an empty queue list',
     run: (opts) => prepareServing({ ...opts, queue: [] }),
     worker: [
       'resize worker: `queue` must be a queue name or a non-empty list of them',
-    ],
-    handler: [
-      'resize lambda: `queue` must be a queue name or a non-empty list of them',
     ],
   },
   {
@@ -317,9 +260,6 @@ const WORDINGS: Wording[] = [
     worker: [
       "resize worker: every queue name must be a non-empty string (got '')",
     ],
-    handler: [
-      "resize lambda: every queue name must be a non-empty string (got '')",
-    ],
   },
   {
     what: 'an empty resizers list',
@@ -327,18 +267,12 @@ const WORDINGS: Wording[] = [
     worker: [
       'resize worker: the `resizers` list is empty — pass the Resizers this worker serves',
     ],
-    handler: [
-      'resize lambda: the `resizers` list is empty — pass the Resizers this handler serves',
-    ],
   },
   {
     what: 'no Resizer constructed',
     run: (opts) => prepareServing(opts),
     worker: [
       'resize worker: no Resizer constructed — construct your Resizers in the worker process before starting it',
-    ],
-    handler: [
-      "resize lambda: no Resizer constructed — import the file that constructs your Resizers in the handler's file, before the first invocation",
     ],
   },
   {
@@ -352,17 +286,11 @@ const WORDINGS: Wording[] = [
     worker: [
       "resize worker: the `resizers` list names 'x' twice — list each Resizer once",
     ],
-    handler: [
-      "resize lambda: the `resizers` list names 'x' twice — list each Resizer once",
-    ],
   },
   {
     what: 'no task queue at all',
     run: (opts) => prepareServing({ ...opts, resizers: [make({})] }),
     worker: ['resize worker: no Resizer has a task queue (inline-only wiring)'],
-    handler: [
-      'resize lambda: no Resizer has a task queue (inline-only wiring)',
-    ],
   },
   {
     what: 'a name no task queue serves',
@@ -377,10 +305,6 @@ const WORDINGS: Wording[] = [
     worker: [
       "resize worker: a task queue does not serve queue 'bulk' — skipping it",
       "resize worker: no task queue serves queue 'bulk'",
-    ],
-    handler: [
-      "resize lambda: a task queue does not serve queue 'bulk' — skipping it",
-      "resize lambda: no task queue serves queue 'bulk'",
     ],
   },
   {
@@ -402,10 +326,6 @@ const WORDINGS: Wording[] = [
       "resize worker: queue 'default' of Resizer 'default': its backend could not be built",
       'no backend',
     ],
-    handler: [
-      "resize lambda: queue 'default' of Resizer 'default': its backend could not be built",
-      'no backend',
-    ],
   },
   {
     what: 'an unlisted Resizer on the same task queue',
@@ -417,9 +337,6 @@ const WORDINGS: Wording[] = [
     },
     worker: [
       "resize worker: Resizer(s) 'other' share a task queue this worker consumes for queue 'default' but are not in the `resizers` list — the worker would claim their tasks without running them; list them too, or give them their own task queue",
-    ],
-    handler: [
-      "resize lambda: Resizer(s) 'other' share a task queue this handler consumes for queue 'default' but are not in the `resizers` list — their messages would reach this handler, which cannot run them; list them too, or give them their own task queue",
     ],
   },
   {
@@ -437,9 +354,6 @@ const WORDINGS: Wording[] = [
     worker: [
       "resize worker: the task queue of Resizer(s) 'other' failed to load, so whether it is one this worker consumes for queue 'default' could not be determined — fix that task queue (the load error is the cause)",
     ],
-    handler: [
-      "resize lambda: the task queue of Resizer(s) 'other' failed to load, so whether it is one this handler consumes for queue 'default' could not be determined — fix that task queue (the load error is the cause)",
-    ],
   },
   {
     what: 'a task of a Resizer not served',
@@ -451,10 +365,6 @@ const WORDINGS: Wording[] = [
       `resize worker: ${NOT_SERVED_BY_WORKER} — this task queue cannot give tasks back, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)`,
       `resize worker: ${NOT_SERVED_BY_WORKER}`,
     ],
-    handler: [
-      `resize lambda: ${NOT_SERVED_BY_HANDLER} — a pushed message cannot go to another consumer, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)`,
-      `resize lambda: ${NOT_SERVED_BY_HANDLER}`,
-    ],
   },
   {
     what: 'an event of a Resizer not served',
@@ -462,30 +372,19 @@ const WORDINGS: Wording[] = [
     worker: [
       `resize worker: failed for task t dropped — ${NOT_SERVED_BY_WORKER}`,
     ],
-    handler: [
-      `resize lambda: failed for task t dropped — ${NOT_SERVED_BY_HANDLER}`,
-    ],
   },
 ];
 
-for (const { what, run, worker, handler } of WORDINGS) {
-  test(`what is said about ${what}: a worker's text stays, and a handler's names no worker`, async () => {
-    const said = async (pushed: boolean): Promise<string[]> => {
-      resetResizerForTests();
-      const lines: string[] = [];
-      const line = (message: string) => {
-        lines.push(message);
-      };
-      await run({
-        pushed,
-        logger: { info: line, warn: line, error: line },
-      }).catch((err: Error) => line(err.message));
-      return lines;
+for (const { what, run, worker } of WORDINGS) {
+  test(`what a worker says about ${what}`, async () => {
+    const lines: string[] = [];
+    const line = (message: string) => {
+      lines.push(message);
     };
-    assert.deepEqual(await said(false), worker);
-    const pushedLines = await said(true);
-    assert.deepEqual(pushedLines, handler);
-    assert.doesNotMatch(pushedLines.join('\n'), /worker/);
+    await run({
+      logger: { info: line, warn: line, error: line },
+    }).catch((err: Error) => line(err.message));
+    assert.deepEqual(lines, worker);
   });
 }
 

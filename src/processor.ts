@@ -573,7 +573,6 @@ interface RenderPendingResult {
   // their identity (its answer can already lack the field it lost), as they were before any
   // observer ran. Empty without a persist.
   written: Preview[];
-  failedCount: number;
   // Those removed rows themselves, for onPreviewReplaced, which fires after the cleanup.
   removed: Preview[];
   // What the cleanup may delete after a fresh read: the refs of `removed`, and of every rendered
@@ -588,8 +587,8 @@ interface RenderPendingResult {
   // original this call rendered from.
   originDims?: { width: number; height: number };
   origin?: string;
-  // The dimensions the persist recorded on a media that had none stored.
-  backfilled?: { width: number; height: number };
+  // Whether the write backfilled the original dimensions.
+  backfilled?: boolean;
 }
 
 export interface InlineRenderResult {
@@ -836,7 +835,6 @@ export class Processor {
     const {
       generated,
       written,
-      failedCount,
       failures,
       finalFailures,
       originDims,
@@ -947,7 +945,7 @@ export class Processor {
           : '';
       throw new ResizeGenerateError({
         mediaId: task.mediaId,
-        failed: Math.max(failedCount, missing.length),
+        failed: Math.max(failures.size, missing.length),
         requested: requested.length,
         missing: missingIdentities,
         message: `resize worker: task for media ${task.mediaId} is incomplete${counted}; missing ${missingIdentities.join(', ')} — failing for retry/dead-letter`,
@@ -1009,8 +1007,7 @@ export class Processor {
   /**
    * After the fresh read that follows a persist (`fresh`: the media, null when it is gone, undefined
    * when the read failed): delete the candidates that no row and not the original names
-   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows. Resolves with the
-   * refs whose delete failed, each logged. No delete starts once `detached` (the task's stop
+   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows. No delete starts once `detached` (the task's stop
    * deadline; inline ensure has none) has aborted.
    */
   async #afterPersist(
@@ -1019,12 +1016,12 @@ export class Processor {
     pending: Pick<RenderPendingResult, 'candidates' | 'removed'>,
     fresh: MediaLike | null | undefined,
     detached?: AbortSignal,
-  ): Promise<StorageRef[]> {
+  ): Promise<void> {
     const { hooks, logger, storage } = this.#deps;
     const deferred = new Set(
       pending.removed.flatMap((row) => readableRef(row).map(refKey)),
     );
-    const undeleted = await deleteUnreferenced({
+    await deleteUnreferenced({
       storage,
       logger,
       enabled: this.#cleanup,
@@ -1045,8 +1042,7 @@ export class Processor {
       !detached?.aborted
     ) {
       try {
-        const drained = await this.drainCleanup({ mediaId });
-        undeleted.push(...drained.failed.map(({ ref }) => ref));
+        await this.drainCleanup({ mediaId });
       } catch (error) {
         // The replacement and its retirement records are already committed. A failed drain
         // must neither turn that write into a failure nor suppress its replacement observers.
@@ -1061,7 +1057,6 @@ export class Processor {
     for (const row of pending.removed) {
       await hooks.runObservers('onPreviewReplaced', row);
     }
-    return undeleted;
   }
 
   async #renderPending(args: RenderPendingArgs): Promise<RenderPendingResult> {
@@ -1095,7 +1090,6 @@ export class Processor {
     requirePipeline(pipelines, name, pipelineName);
 
     let generated: Preview[] = [];
-    let failedCount = 0;
     let removed: Preview[] = [];
     let candidates: StorageRef[] = [];
     let written: Preview[] = [];
@@ -1108,7 +1102,6 @@ export class Processor {
       measuredFresh,
       generated,
       written: [],
-      failedCount,
       removed: [],
       candidates: [],
       failures,
@@ -1235,7 +1228,7 @@ export class Processor {
           ...nothing(),
           commitStatus,
           originDims: mediaDims,
-          ...(backfillDims ? { backfilled: backfillDims } : {}),
+          backfilled: !!backfillDims,
         };
       }
     }
@@ -1379,7 +1372,6 @@ export class Processor {
           failure,
           'warn',
         );
-        failedCount += 1;
         failures.set(plan.identity, failure);
         if (notRetryable(failure)) {
           finalFailures.add(plan.identity);
@@ -1476,14 +1468,13 @@ export class Processor {
       commitStatus,
       measuredFresh,
       written,
-      failedCount,
       removed,
       candidates,
       failures,
       finalFailures,
       originDims: mediaDims,
       origin,
-      ...(backfillDims ? { backfilled: backfillDims } : {}),
+      backfilled: !!backfillDims,
     };
   }
 }

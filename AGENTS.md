@@ -28,7 +28,7 @@ the active task and reschedules work added during a claim. Broker queues dedupli
 payload. Distinct requests can overlap. Queue timeouts leave delivery unconfirmed.
 See [Coordination](./README.md#coordination).
 
-**Previews.** Only stored previews are served. For cards use `geometry: { mode: 'cover',
+**Previews.** Only stored previews are served. For cards use `{ mode: 'cover',
 width: 360, height: 270 }` and a matching frame. `cover` requires both bounds. Use `inside` for the
 whole photo in a gallery, with one or both bounds. Both preserve proportions. Enlargement is opt-in.
 Read actual dimensions from the returned entries.
@@ -55,7 +55,6 @@ Keep all SVG originals private.
    ```bash
    npx --no -- resize-scaffold            # emits ResizeTask + ResizeWorker
    # npx --no -- resize-scaffold --inline # no queue or worker
-   # npx --no -- resize-scaffold --eject  # full editable ResizeTask model
    ```
 
    `--inline` emits `src/resizer.ts` + `src/config/resize.ts` (local storage, no queue). The default
@@ -63,7 +62,8 @@ Keep all SVG originals private.
    pointer to this guide to the host's `AGENTS.md` (`--agents claude|print|skip` to redirect or
    suppress it) and, before it writes the config, `/var/` to the host's `.gitignore`, because the
    local storage keeps private originals under `./var`. Gate drift in CI with
-   `npx --no -- resize-scaffold --check` (`--check --inline` for an inline-only host).
+   `npx --no -- resize-scaffold --check` (`--check --inline` for an inline-only host). This checks files and references only.
+   Type-check the app and call `verify()` in a boot test for the active environment.
 
 3. `src/resizer.ts` holds behaviour only — ONE construction call. It builds every part from the
    config file on first use:
@@ -72,8 +72,7 @@ Keep all SVG originals private.
    import { FrameworkResizer } from '@adaptivestone/framework-module-resize/framework.js';
 
    export const resizer = new FrameworkResizer({
-     profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp'] } },
-     pipelines: { default: {} },
+     profiles: { thumb: { mode: 'inside', width: 320 } },
    });
    ```
 
@@ -84,10 +83,10 @@ Keep all SVG originals private.
    [Drivers](./README.md#drivers). `decoders` and `engine` are passed in code in every process that
    renders or calls `verify()`. With `queues` on several backends, `resizer.tasks` is a
    `RoutingTaskQueue`: ask `carrierOf(resizer.tasks, name)` for a name's backend, and do not test
-   `instanceof MongoTaskQueue`. A custom driver extends the exported abstract class (`ResizeStorage`,
+   `instanceof MongoTaskQueue`. Custom drivers use the contracts in `…/drivers.js` (`ResizeStorage`,
    `MediaStore`, `LockStore`, `TaskQueue`) or is any object of the same shape, with no `app`
    parameter; a custom decoder extends `SourceDecoder`. Each contract is in the README. For profiles,
-   custom media drivers implement [revisioned commits](./docs/0.6-storage.md).
+   custom media drivers implement [revisioned commits](./docs/storage.md).
 
    Without the framework: one config object and one call, `createResizer(config, { drivers })`
    from the main entry (or wire the parts by hand, see
@@ -103,7 +102,7 @@ Keep all SVG originals private.
      storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
      database: { driver: 'mongo', connection: mongoose.connection, mediaModel: File },
      queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl }
-   }, { profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp'] } } });
+   }, { profiles: { thumb: { mode: 'inside', width: 320 } } });
    ```
 
 4. Import `src/resizer.ts` wherever you need the Resizer. In Framework call `await getResizer().verify()` after
@@ -112,8 +111,8 @@ Keep all SVG originals private.
    instance. A failed initialization rejects the async call. Once ready, check per-format outcomes
    and keep the current view available when queue confirmation fails.
 
-5. The scaffolded `src/config/resize.ts` spreads `defaultFrameworkResizeConfig` (the image settings)
-   from `@adaptivestone/framework-module-resize/framework.js` and `satisfies FrameworkResizeConfig`.
+5. Type `src/config/resize.ts` with `satisfies FrameworkResizeConfig` from `…/framework.js`.
+   Supply only overrides. The library fills and validates the image settings.
    Set `mediaModelName: 'File'` (your host media model's name). It holds the Resizer's own sections:
    - `storage`: `{ driver: 'local', rootDir, publicBaseUrl, privateRootDir? }` or
      `{ driver: 's3', bucketPublic, bucketPrivate?, publicBaseUrl?, region?, endpoint?,
@@ -193,15 +192,6 @@ Keep all SVG originals private.
    `npm run cli ResizeWorker -- --queue=default --queue=bulk` consumes both). The flag permits the
    command to run; it does not start a worker in the API. Inline generation needs no worker.
 
-   Push delivery (preview): an SQS-triggered Lambda can run tasks instead of a worker process, with
-   `createSqsHandler()` from `…/lambda.js`. It has not run on real AWS. Standard queues only; do not
-   bundle it, and install Sharp for the function's architecture, or the import fails. Read the README
-   [`Push delivery (preview)`](./README.md#push-delivery-preview) section first:
-   `ReportBatchItemFailures` (without it failed tasks are lost silently), batch size 1, a function
-   timeout well above the task's time, `maxReceiveCount` = `maxAttempts` + 2, the visibility timeout,
-   `deadLetterQueueUrl`, the IAM permissions the managed role lacks, `MaximumConcurrency` rather than
-   low reserved concurrency. Its troubleshooting table is there too.
-
 ## Use
 
 Store an original (no model creation and no queue work; persist the returned value in the host):
@@ -245,17 +235,22 @@ https://framework.adaptivestone.com/docs/resize#adopting
 import { formatPictureUrls } from '@adaptivestone/framework-module-resize';
 
 const id = String(fileDoc.id);
-const picture = formatPictureUrls(resizer.read(fileDoc, ['thumb']), { id });
-const { view, demand } = await resizer.readAndQueue(fileDoc, ['thumb']);
-const queued = await resizer.ensure(id, ['thumb'], { mode: 'queue' });
-const inline = await resizer.ensure(id, ['thumb'], { mode: 'inline' });
+const src = resizer.url(fileDoc, 'thumb');
+const picture = formatPictureUrls(resizer.read(fileDoc, 'thumb'), { id });
+const report = await resizer.ensure(id, 'thumb');
+const { view, issues } = await resizer.readAndQueue(fileDoc, ['thumb']);
 ```
 
-These are alternative workflows. Synchronous reads return ready, stale, missing or unavailable
-per format. Stale delivery is opt-in for a quality-only change. Commands load by ID and report
-each variant. Check failures and unconfirmed deliveries. Reload after a write. Persist the whole
-original, including its new `sourceRevision`, on every replacement. Use the same profiles and
-versioned steps in each process. See [Profiles](./README.md#profiles).
+These are alternative workflows. `url` and `read` are synchronous and never enqueue work.
+`url` returns the first ready URL, a permitted stale fallback or `undefined`. A missing
+`formats` selects WebP. `ensure` uses the configured queue, or renders inline if disabled.
+Explicit `{ mode: 'inline' }` and `{ mode: 'queue' }` override that choice. Check `report.ok`
+for acceptance, `report.ready` for all stored variants and `report.issues` for failures.
+See `report.results` for every variant. Use `picture.sizes.thumb?.webp?.url` for optional keys.
+A custom `loadMedia` returns `null` for a missing document or the full document with `previews`
+(initially `[]`). Include `resizeGenerations` in projections to avoid a reload before dispatch. `readAndQueue` adds a snapshot `view` to this report.
+Reload after a write. Store the whole original, including `sourceRevision`, on every replacement.
+See [Profiles](./README.md#profiles).
 
 **Errors.** Setup and invalid profile selection can throw a `ResizeError`. Check `error.code` and
 `error.retryable`. Inline failures and queue failures can also appear as individual results.
@@ -289,26 +284,25 @@ if (deleted) {
 Hooks are typed — register at construction (`hooks:`) or later via `getResizer().hook(name, fn)`.
 The two preview observers also run for inline generation. Available hooks are `onPreviewGenerated`,
 `onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. Use `HookName` and
-`HookSignatures` for typed handlers. Keep observers short because the module awaits them. The
+`HookSignatures` from `…/pipeline.js` for typed handlers. Keep observers short because the module awaits them. The
 revisioned store schedules cleanup before `onPreviewReplaced`. Keep a sweep
 for abandoned uploads. See [Deleting files](./README.md#deleting-files).
 
 Pipelines: `beforeSteps` run once on the decoded first frame, and `steps` once per variant
 on that size's pixels, after the resize and before the encode; both take a `Raster` and return a
 `Raster`. A variantStep reads the preview's size from `raster.info` and owns its copy of the pixels.
-A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in inline `ensure()`
-and under push delivery. An optional pipeline `version` (string) is part of each preview row's
+A step's `meta.signal` aborts at a worker stop, never at a timeout, and is absent in inline `ensure()`. An optional pipeline `version` (string) is part of each preview row's
 `encodeSig`: bump it when a step's output changes, and the pipeline's stored previews are
 regenerated by the next command or read-and-queue call. A version change hides old profile output.
 For a blur or redaction, set `serveStale: false` on the pipeline too. See
 [Changing what a pipeline removes](./README.md#changing-what-a-pipeline-removes).
 
 ```ts
-import { rasterToSharp, sharpToRaster } from '@adaptivestone/framework-module-resize';
+import { rasterToSharp, sharpToRaster } from '@adaptivestone/framework-module-resize/pipeline.js';
 // beforeSteps: [async (r) => sharpToRaster(rasterToSharp(r).blur(5))]
 ```
 
-Metrics: by default a `LogMetrics` writes one summary `info` line per window and one line per task
+Metrics from `…/drivers.js`. By default `LogMetrics` writes one summary `info` line per window and one line per task
 outcome. `new FrameworkResizer({ metrics: new NoopMetrics() })` turns that off; task failures are
 still logged. See [Metrics](./README.md#metrics).
 
@@ -389,7 +383,7 @@ message, not the code, so find its row by the message's words.
 | `RESIZE_CONFIG_QUEUE_UNKNOWN` on first use or from `verify()` | the Resizer's queue name is not an entry of `queues` in `src/config/resize.ts` — add `queues.<name>`, set `queue`/`queueName` to a defined name, or `queue: false` (`tasks: false` when the name came from the option) for inline-only generation |
 | `RESIZE_CONFIG_STORAGE_MISSING` | add `storage: { driver: 'local', … }` (or `'s3'`) to the config named in the message, or pass `storage` to `new FrameworkResizer()` |
 | `RESIZE_CONFIG_INVALID` | the config is malformed, and the message names the part — fix it. `engine` and `decoders` keys in a config are refused: each is an option, in code |
-| `RESIZE_NOT_READY` | host code read `resizer.storage` / `media` / `locks` / `tasks` or a config-file `resizer.queueName` before the Resizer loaded them — `await resizer.ready()` first (the Resizer's methods do this themselves) |
+| `RESIZE_NOT_READY` | host code read `resizer.storage` / `media` / `locks` / `tasks` or a config-file `resizer.queueName` before the Resizer loaded them — call `await resizer.verify()` at startup or `await resizer.ready()` before synchronous access, including `read` and `url` |
 | `RESIZE_MONGO_INDEX_MISSING` from `verify()` or at worker start | the `ResizeTask` collection has no gate index, unique on `{ resizer: 1, fileId: 1, pipeline: 1, queue: 1 }` with `partialFilterExpression: { active: true }` — create it through your migration (e.g. `ResizeTask.createIndexes()`), before the worker starts |
 | `RESIZE_MONGO_MODEL_MISSING` from `verify()` or at worker start | a model does not resolve (`… model is not registered`): the `ResizeTask` model (scaffold `src/models/ResizeTask.ts`), or the framework's `Lock`, needed only beside a task queue without `gatesByTask` |
 | `RESIZE_MONGO_NOT_CONNECTED` from `verify()` or at worker start | call `verify()` after the connection has opened (after `Server.init()` in a framework host) |

@@ -30,7 +30,9 @@ async function fixture(step?: (raster: Raster) => Promise<Raster>) {
         },
         profiles: {
           thumb: {
-            geometry: { mode: 'inside', width: 10, upscale: false },
+            mode: 'inside',
+            width: 10,
+            upscale: false,
             formats: ['jpeg'],
           },
         },
@@ -55,7 +57,8 @@ test('commands use ids and leave a frozen read snapshot untouched', async () => 
   const f = await fixture();
   const snapshot = Object.freeze(structuredClone(f.doc));
   assert.equal(f.resizer.read(snapshot, ['thumb'])[0].status, 'missing');
-  const result = await f.resizer.ensure('m', ['thumb'], { mode: 'inline' });
+  const result = (await f.resizer.ensure('m', ['thumb'], { mode: 'inline' }))
+    .results;
   assert.equal(result[0].status, 'created');
   assert.equal(f.doc.previews?.length, 1);
   assert.equal(snapshot.previews?.length, 0);
@@ -68,7 +71,8 @@ test('invalidation while the first render is running publishes no old output', a
     return raster;
   });
   invalidate = () => f.resizer.invalidate({ mediaId: 'm' });
-  const result = await f.resizer.ensure('m', ['thumb'], { mode: 'inline' });
+  const result = (await f.resizer.ensure('m', ['thumb'], { mode: 'inline' }))
+    .results;
   assert.equal(result[0].status, 'superseded');
   assert.equal(f.doc.previews?.length, 0);
   assert.equal(
@@ -134,7 +138,8 @@ for (const stage of [
       return original.acknowledgeCleanup(...args);
     };
 
-    const result = await next.ensure('m', ['thumb'], { mode: 'inline' });
+    const result = (await next.ensure('m', ['thumb'], { mode: 'inline' }))
+      .results;
     assert.equal(result[0].status, 'created');
     assert.equal(next.read(f.doc, ['thumb'])[0].status, 'ready');
     assert.notDeepEqual(f.doc.previews?.[0]?.storageRef, old.storageRef);

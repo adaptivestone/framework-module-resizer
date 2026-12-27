@@ -140,7 +140,7 @@ function withoutSharpFlag(raster: Raster): Raster {
 }
 
 /** The top frame, without timing (the raster itself when it has one frame and no timing). */
-export function firstFrame(raster: Raster): Raster {
+function firstFrame(raster: Raster): Raster {
   const { width, height, channels, frames = 1, delay, loop } = raster.info;
   if (frames === 1 && delay === undefined && loop === undefined) {
     return raster;

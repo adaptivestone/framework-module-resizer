@@ -29,13 +29,19 @@ test('the parsed value exports of every entry equal its runtime exports', async 
 
 test('type exports come from export lists, own declarations and types.d.ts', async () => {
   const main = await entryOf('.');
+  const drivers = await entryOf('./drivers.js');
   for (const name of [
     'MediaLike',
-    'ProfileResult',
     'TaskAddResult',
     'DecodeBox',
-    'ResizerOptions',
     'MetricLabels',
+  ]) {
+    assert.ok(drivers.types.has(name) && !main.types.has(name), name);
+  }
+  for (const name of [
+    'MediaInput',
+    'ProfileResult',
+    'ResizerOptions',
     'RunWorkerOptions',
   ]) {
     assert.ok(main.types.has(name), name);
@@ -55,8 +61,8 @@ test('type exports come from export lists, own declarations and types.d.ts', asy
     'defaultCoordination',
     'defaultQueueOptions',
   ]);
-  assert.equal((await packageEntries()).length, 9);
-  assert.equal(exportKeys().length, 10);
+  assert.equal((await packageEntries()).length, 12);
+  assert.equal(exportKeys().length, 13);
   assert.ok(exportKeys().includes('./package.json'));
 });
 
@@ -64,7 +70,7 @@ const PKG = '@adaptivestone/framework-module-resize';
 
 // Each valid form on its own, in a ```ts fence, then the same Resizer import in plain prose.
 const validLines = [
-  `import { Resizer, type MediaLike } from '${PKG}';`,
+  `import { Resizer, type MediaInput } from '${PKG}';`,
   `import type { ProfileResult } from "${PKG}";`,
   `import ResizeTaskModel from '${PKG}/framework/ResizeTaskModel.js';`,
   `import * as fs from '${PKG}/drivers/fs.js';`,
@@ -94,7 +100,7 @@ test('docImports reads every import form inside code fences', () => {
       typeOnly: false,
       named: [
         { name: 'Resizer', type: false },
-        { name: 'MediaLike', type: true },
+        { name: 'MediaInput', type: true },
       ],
       sideEffect: false,
     },
@@ -176,7 +182,7 @@ test('importProblems accepts the valid fixture imports and flags each bad one', 
     [`import * as gone from '${PKG}/drivers/gone.js';`, './drivers/gone.js'],
     [`import '${PKG}/missing.js';`, './missing.js'],
     [`import type { NotAType } from '${PKG}/framework.js';`, 'NotAType'],
-    [`import { type MediaLike } from '${PKG}/drivers/s3.js';`, 'MediaLike'],
+    [`import { type MediaInput } from '${PKG}/drivers/s3.js';`, 'MediaInput'],
     [`import { name } from '${PKG}/package.json';`, 'name'],
     [
       `import {\n  FrameworkResizer,\n  NotThere,\n} from '${PKG}/framework.js';`,
@@ -346,7 +352,7 @@ test('`export … from` re-exports are read and checked like imports', async () 
       [
         `export { default } from '${PKG}/framework/ResizeTaskModel.js';`,
         `export { FrameworkResizer as Resizer } from '${PKG}/framework.js';`,
-        `export type { MediaLike } from '${PKG}';`,
+        `export type { MediaInput } from '${PKG}';`,
         `export * from '${PKG}/drivers/fs.js';`,
         `export * as s3 from '${PKG}/drivers/s3.js';`,
       ].join('\n'),
@@ -368,7 +374,7 @@ test('`export … from` re-exports are read and checked like imports', async () 
     {
       subpath: '.',
       typeOnly: true,
-      named: [{ name: 'MediaLike', type: false }],
+      named: [{ name: 'MediaInput', type: false }],
       sideEffect: false,
     },
     {
@@ -495,12 +501,12 @@ test('a string import name may hold quotes, commas, braces and escapes', async (
   }
   // The names beside such a string are read as usual.
   const [imp] = docImports(
-    fenced(`import { 'a,}b' as X, Resizer, type MediaLike } from '${PKG}';`),
+    fenced(`import { 'a,}b' as X, Resizer, type MediaInput } from '${PKG}';`),
   );
   assert.deepEqual(imp?.named, [
     { name: 'a,}b', type: false },
     { name: 'Resizer', type: false },
-    { name: 'MediaLike', type: true },
+    { name: 'MediaInput', type: true },
   ]);
 });
 

@@ -57,10 +57,13 @@ test('group only visible URLs under the profile and format, preserving measured 
 });
 test('ignore invalid dimension pairs even on a hand-built entry', () => {
   for (const height of [undefined, 0, -1, NaN, Infinity]) {
-    assert.deepEqual(formatPictureUrls([{ ...card, height }]).sizes.card.webp, {
-      url: '/new',
-      contentType: 'image/webp',
-    });
+    assert.deepEqual(
+      formatPictureUrls([{ ...card, height }]).sizes.card?.webp,
+      {
+        url: '/new',
+        contentType: 'image/webp',
+      },
+    );
   }
 });
 test('profile and format names cannot address inherited properties', () => {
@@ -69,8 +72,16 @@ test('profile and format names cannot address inherited properties', () => {
       { ...card, profile: name, format: name },
     ]);
     assert.ok(Object.hasOwn(result.sizes, name));
-    assert.ok(Object.hasOwn(result.sizes[name], name));
-    assert.equal(result.sizes[name][name].url, card.url);
+    const byFormat = result.sizes[name];
+    assert.ok(byFormat);
+    assert.ok(Object.hasOwn(byFormat, name));
+    assert.equal(byFormat[name]?.url, card.url);
     assert.equal(Object.getPrototypeOf(result.sizes), Object.prototype);
   }
+});
+
+test('missing profile and format lookups are absent', () => {
+  const result = formatPictureUrls([card]);
+  assert.equal(result.sizes.missing, undefined);
+  assert.equal(result.sizes.card?.jpeg, undefined);
 });

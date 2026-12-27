@@ -20,8 +20,8 @@ const bytes = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  small: { geometry: { mode: 'inside', width: 8 }, formats: ['webp'] },
-  large: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] },
+  small: { mode: 'inside', width: 8, formats: ['webp'] },
+  large: { mode: 'inside', width: 16, formats: ['webp'] },
 } as const satisfies ProfileCatalog;
 afterEach(resetResizerForTests);
 async function world(
@@ -74,7 +74,7 @@ for (const Queue of [MemoryTaskQueue, PlainTaskQueue]) {
       reads.every(
         (read) =>
           read.view[0].status === 'missing' &&
-          read.demand[0].status === 'accepted',
+          read.results[0].status === 'accepted',
       ),
     );
     assert.equal(tasks.rows.length, 1);
@@ -101,7 +101,7 @@ test('a pending database task retains new profiles and the worker drains their u
   const s = await world(tasks);
   await s.resizer.readAndQueue(s.file, ['small']);
   const second = await s.resizer.readAndQueue(s.file, ['large']);
-  assert.equal(second.demand[0].status, 'accepted');
+  assert.equal(second.results[0].status, 'accepted');
   assert.equal(tasks.rows.length, 1);
   assert.equal(tasks.rows[0].task.previews.length, 2);
   await workUntil(
@@ -122,9 +122,11 @@ test('broker gates cover identical payloads and release after the task completes
   const key = tasks.rows[0].task.gateKey;
   assert.ok(key);
   assert.ok(s.locks.entry(key));
-  const repeated = await s.resizer.ensure('m1', ['small'], { mode: 'queue' });
+  const repeated = (await s.resizer.ensure('m1', ['small'], { mode: 'queue' }))
+    .results;
   assert.equal(repeated[0].status, 'unconfirmed');
-  const distinct = await s.resizer.ensure('m1', ['large'], { mode: 'queue' });
+  const distinct = (await s.resizer.ensure('m1', ['large'], { mode: 'queue' }))
+    .results;
   assert.equal(distinct[0].status, 'accepted');
   assert.equal(tasks.rows.length, 2);
   await workUntil({ logger, resizers: [s.resizer] }, () =>
@@ -150,11 +152,13 @@ test('broker retry backoff retains the identical-payload gate without discarding
   assert.ok(key);
   assert.ok((s.locks.entry(key)?.expiresAt ?? 0) > Date.now() + 50_000);
   assert.equal(
-    (await s.resizer.ensure('m1', ['small'], { mode: 'queue' }))[0].status,
+    (await s.resizer.ensure('m1', ['small'], { mode: 'queue' })).results[0]
+      .status,
     'unconfirmed',
   );
   assert.equal(
-    (await s.resizer.ensure('m1', ['large'], { mode: 'queue' }))[0].status,
+    (await s.resizer.ensure('m1', ['large'], { mode: 'queue' })).results[0]
+      .status,
     'accepted',
   );
   assert.equal(tasks.rows.length, 2);
@@ -188,7 +192,8 @@ test('a broker source revision change has its own payload gate', async () => {
   assert.ok(s.file.original);
   s.file.original = { ...s.file.original, sourceRevision: 'source-2' };
   assert.equal(
-    (await s.resizer.ensure('m1', ['small'], { mode: 'queue' }))[0].status,
+    (await s.resizer.ensure('m1', ['small'], { mode: 'queue' })).results[0]
+      .status,
     'accepted',
   );
   assert.notEqual(tasks.rows[0].task.gateKey, tasks.rows[1].task.gateKey);

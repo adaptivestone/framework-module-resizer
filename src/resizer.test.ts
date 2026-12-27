@@ -44,7 +44,9 @@ import {
 
 const profiles = {
   card: {
-    geometry: { mode: 'cover', width: 10, height: 10 },
+    mode: 'cover',
+    width: 10,
+    height: 10,
     formats: ['webp'],
   },
 } as const;
@@ -52,6 +54,7 @@ const source = () => ({
   id: 'm1',
   original: { storageRef: 'original', sourceRevision: 'a' },
   previews: [],
+  resizeGenerations: {},
 });
 
 // ---------------------------------------------------------------------------
@@ -242,7 +245,8 @@ describe('Resizer constructor — driver wiring', () => {
     });
     r.hook('onPreviewGenerated', (row) => ran.push(row.sizeKey));
     assert.equal(r.hasPipeline('photo'), true);
-    const [result] = await r.ensure('m1', ['card'], { mode: 'inline' });
+    const [result] = (await r.ensure('m1', ['card'], { mode: 'inline' }))
+      .results;
     assert.equal(result.status, 'created');
     assert.deepEqual(ran, ['photo', 'webp', '@card']);
   });
@@ -703,14 +707,14 @@ test('queue timing failures leave reads usable and dispatch recovers on the next
     logger: { info() {}, warn() {}, error() {} },
   });
   await assert.rejects(r.verify(), ResizeConfigError);
-  const { view, demand } = await r.readAndQueue(source(), ['card']);
+  const { view, results: demand } = await r.readAndQueue(source(), ['card']);
   assert.equal(view[0].status, 'missing');
   assert.equal(demand[0].status, 'unconfirmed');
   assert.equal(tasks.added.length, 0);
   timing = { maxAttempts: 3 };
   await r.verify();
   const next = await r.readAndQueue(source(), ['card']);
-  assert.equal(next.demand[0].status, 'accepted');
+  assert.equal(next.results[0].status, 'accepted');
   assert.equal(tasks.added.length, 1);
 });
 
@@ -732,6 +736,7 @@ describe('a Resizer on a router', () => {
     id: 'm1',
     original: { storageRef: { key: 'o' }, sourceRevision: 'a' },
     previews: [],
+    resizeGenerations: {},
   };
   const locksRequired = (e: unknown) =>
     e instanceof ResizeSetupError && e.code === 'RESIZE_LOCKS_REQUIRED';
@@ -745,7 +750,7 @@ describe('a Resizer on a router', () => {
     const routes = { default: memory, bulk: plain };
     const own = routed(new RoutingTaskQueue(routes));
     await own.verify();
-    const { demand } = await own.readAndQueue(cold, ['card']);
+    const { results: demand } = await own.readAndQueue(cold, ['card']);
     assert.equal(demand[0].status, 'accepted');
     assert.equal(memory.added.length, 1);
     const onPlain = routed(new RoutingTaskQueue(routes), {
@@ -819,7 +824,7 @@ describe('a Resizer on a router', () => {
       resetResizerForTests();
       const r = routed(router);
       await assert.rejects(() => r.verify(), leaseInvalid);
-      const { demand } = await r.readAndQueue(cold, ['card'], 'bulk');
+      const { results: demand } = await r.readAndQueue(cold, ['card'], 'bulk');
       assert.equal(demand[0].status, 'accepted');
       assert.equal(bulk.added.length, i + 1);
     }
@@ -892,7 +897,7 @@ describe('coordination', () => {
     });
     await r.ready();
     await assert.rejects(() => r.verify(), invalidCooldown);
-    const { view, demand } = await r.readAndQueue(media(), ['card']);
+    const { view, results: demand } = await r.readAndQueue(media(), ['card']);
     assert.equal(view[0].status, 'missing');
     assert.equal(demand[0].status, 'unconfirmed');
     assert.equal(tasks.added.length, 0);
@@ -1031,6 +1036,7 @@ describe('queueName', () => {
     id: 'm1',
     original: { storageRef: { key: 'o' }, sourceRevision: 'a' },
     previews: [],
+    resizeGenerations: {},
   };
 
   test('queueName defaults to default and names the queue of every task', async () => {

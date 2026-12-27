@@ -65,7 +65,9 @@ const OVERRIDE = '(or its resize.<NODE_ENV>.ts override)';
 
 const profiles = {
   card: {
-    geometry: { mode: 'cover', width: 10, height: 10 },
+    mode: 'cover',
+    width: 10,
+    height: 10,
     formats: ['webp'],
   },
 } as const;
@@ -727,7 +729,8 @@ test('explicit options win over the config file', async () => {
     locks,
   });
   assert.deepEqual(r.config.upload.formats, ['avif']);
-  assert.equal(r.config.encode, config.encode);
+  assert.deepEqual(r.config.encode, config.encode);
+  assert.notStrictEqual(r.config.encode, config.encode);
   assert.equal(r.logger, logger);
   assert.equal(r.media, media);
   assert.equal(r.locks, locks);
@@ -832,7 +835,7 @@ test("resize.ts's coordination reaches every Resizer; the option wins", async ()
         config: makeResizeConfig({
           storage: localStorage,
           coordination: { cooldownMs: 77 },
-        }),
+        }) as never,
       }),
     configError(
       'RESIZE_CONFIG_INVALID',
@@ -1069,8 +1072,8 @@ test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUE
         },
         logger: { info() {}, warn() {}, error() {} },
       });
-      const resizer = new FrameworkResizer({profiles:{card:{geometry:{mode:'inside',width:10},formats:['webp']}}});
-      const { demand } = await resizer.readAndQueue({ id:'m1', original:{storageRef:'key',sourceRevision:'a'}, previews:[] },['card'],'bulk');
+      const resizer = new FrameworkResizer({profiles:{card:{mode:'inside',width:10,formats:['webp']}}});
+      const { results: demand } = await resizer.readAndQueue({ id:'m1', original:{storageRef:'key',sourceRevision:'a'}, previews:[], resizeGenerations:{} },['card'],'bulk');
       console.log(JSON.stringify({
         demand,
         queue: resizer.tasks.constructor.name,
@@ -1323,7 +1326,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   const r = new FrameworkResizer({
     profiles: {
       ...profiles,
-      large: { geometry: { mode: 'inside', width: 20 }, formats: ['webp'] },
+      large: { mode: 'inside', width: 20, formats: ['webp'] },
     },
     storage: {
       download: async () => red,
@@ -1333,9 +1336,13 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
     media: store,
     tasks,
   });
-  const [created] = await r.ensure('m1', ['card'], { mode: 'inline' });
+  const [created] = (await r.ensure('m1', ['card'], { mode: 'inline' }))
+    .results;
   assert.equal(created.status, 'created');
-  const { view, demand } = await r.readAndQueue(media, ['card', 'large']);
+  const { view, results: demand } = await r.readAndQueue(media, [
+    'card',
+    'large',
+  ]);
   assert.deepEqual(
     view.map((v) => v.status),
     ['ready', 'missing'],
@@ -1637,7 +1644,7 @@ test('an unregistered storage driver in the `config` option throws at constructi
   assert.equal(new FrameworkResizer({ storage }).name, 'default');
 });
 
-test('a partial config file is merged over the package defaults; a complete one reaches the Resizer with the same objects', async () => {
+test('a partial config file is merged over the package defaults; complete settings are detached snapshots', async () => {
   const complete = makeResizeConfig({ storage: localStorage });
   installApp({
     resize: { mediaModelName: 'File', storage: localStorage },
@@ -1654,9 +1661,11 @@ test('a partial config file is merged over the package defaults; a complete one 
     name: 'complete',
     configName: 'resizeComplete',
   });
-  assert.equal(whole.config.upload, complete.upload);
-  assert.equal(whole.config.encode, complete.encode);
-  assert.equal(whole.config.limits, complete.limits);
+  assert.deepEqual(whole.config.upload, complete.upload);
+  assert.deepEqual(whole.config.encode, complete.encode);
+  assert.deepEqual(whole.config.limits, complete.limits);
+  assert.notStrictEqual(whole.config.encode, complete.encode);
+  assert.ok(Object.isFrozen(whole.config.encode));
   // `encode.formats` replaces as a whole: a per-call jpeg is not configured.
   const webp = new FrameworkResizer({
     name: 'webp',
