@@ -18,7 +18,7 @@ import type {
   SourceInfo,
 } from './contracts/decoder.ts';
 import type { ImageEngine } from './contracts/engine.ts';
-import type { ObserverName } from './contracts/hooks.ts';
+import type { HookName } from './contracts/hooks.ts';
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
@@ -44,6 +44,7 @@ import { requireMediaId } from './images.ts';
 import { errorCodeLabel, NoopMetrics } from './metrics.ts';
 import type { PipelineRegistry } from './pipelines.ts';
 import {
+  type CompiledVariant,
   decodeBox,
   framesToDecode,
   groupBySize,
@@ -57,7 +58,6 @@ import {
   type RowNotKept,
   rowsNotKept,
 } from './previewRecorder.ts';
-import type { CompiledVariant } from './profiles.ts';
 import {
   type EncodedVariant,
   encodeVariant,
@@ -540,11 +540,11 @@ function previewRow(
 }
 
 // The observer each task event fires.
-const OBSERVER: Record<TaskEvent, ObserverName> = {
+const OBSERVER = {
   completed: 'afterTaskComplete',
   failed: 'onTaskFailed',
   deadLettered: 'onTaskDeadLettered',
-};
+} as const satisfies Record<TaskEvent, HookName>;
 
 // ---------------------------------------------------------------------------
 // The shared core. Both modes receive authoritative compiled profile variants and call
@@ -556,7 +556,6 @@ interface RenderPendingArgs {
   mediaId: string;
   requested: readonly CompiledVariant[];
   pipeline: string;
-  ctx: Record<string, unknown>;
   signal?: AbortSignal;
   stop?: AbortSignal; // the worker's stop: the steps' `meta.signal`
   detached?: AbortSignal; // aborts at the stop deadline
@@ -669,7 +668,6 @@ export class Processor {
       mediaId,
       requested: variants,
       pipeline,
-      ctx: {},
       mode: 'inline',
     });
     const fresh =
@@ -774,8 +772,6 @@ export class Processor {
     } = {},
   ): Promise<ProcessTaskResult> {
     const { catalog, logger, media: mediaStore, name } = this.#deps;
-    // ctx does NOT cross the queue — the worker's pipeline steps depend on media/source.
-    const ctx: Record<string, unknown> = {};
 
     // Load the media doc. A deleted media row is a logged no-op success (the queue completes it),
     // but a live row whose persisted original is absent/malformed is a terminal media error. In
@@ -809,7 +805,6 @@ export class Processor {
       mediaId: task.mediaId,
       requested,
       pipeline: task.pipeline,
-      ctx,
       signal: opts.signal,
       stop: opts.stop,
       detached: opts.detached,
@@ -996,8 +991,7 @@ export class Processor {
   }
 
   /**
-   * Fire the observer of a task event (afterTaskComplete, onTaskFailed, onTaskDeadLettered) with
-   * ctx {}: ctx does not cross the queue. A completed task's observer gets no error.
+   * A completed task's observer gets no error.
    */
   async notify(
     event: TaskEvent,
@@ -1006,16 +1000,16 @@ export class Processor {
   ): Promise<void> {
     const { hooks } = this.#deps;
     if (event === 'completed') {
-      await hooks.runObservers(OBSERVER[event], task, {});
+      await hooks.runObservers(OBSERVER[event], task);
     } else {
-      await hooks.runObservers(OBSERVER[event], task, error, {});
+      await hooks.runObservers(OBSERVER[event], task, error);
     }
   }
 
   /**
    * After the fresh read that follows a persist (`fresh`: the media, null when it is gone, undefined
    * when the read failed): delete the candidates that no row and not the original names
-   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows (ctx {}). Resolves with the
+   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows. Resolves with the
    * refs whose delete failed, each logged. No delete starts once `detached` (the task's stop
    * deadline; inline ensure has none) has aborted.
    */
@@ -1065,7 +1059,7 @@ export class Processor {
       }
     }
     for (const row of pending.removed) {
-      await hooks.runObservers('onPreviewReplaced', row, {});
+      await hooks.runObservers('onPreviewReplaced', row);
     }
     return undeleted;
   }
@@ -1076,7 +1070,6 @@ export class Processor {
       mediaId,
       requested,
       pipeline: pipelineName,
-      ctx,
       signal,
       stop,
       detached,
@@ -1262,7 +1255,7 @@ export class Processor {
         limits,
         signal,
         source: info,
-        frames: framesToDecode(info, plans, limits),
+        frames: framesToDecode(plans),
       },
       mediaId,
     );
@@ -1277,7 +1270,7 @@ export class Processor {
       let stepping: Promise<Raster> | undefined = runBeforeSteps(
         raster,
         beforeSteps,
-        { media, source: info, ctx, signal: stop },
+        { media, source: info, signal: stop },
       );
       // While the steps run, runBeforeSteps holds the only reference to the decoded raster, so
       // it is freed as soon as the first step resolves.
@@ -1326,7 +1319,6 @@ export class Processor {
     raster = undefined;
     const encodeOptions = {
       steps,
-      ctx,
       encode: config.encode,
       limits,
       engine,
@@ -1475,7 +1467,7 @@ export class Processor {
         ),
       ];
       for (const preview of generated) {
-        await hooks.runObservers('onPreviewGenerated', preview, {});
+        await hooks.runObservers('onPreviewGenerated', preview);
       }
     }
 

@@ -59,62 +59,62 @@ describe('previewOrigin', () => {
 describe('encodeSignature', () => {
   test('encodeSignature vectors on the default config', () => {
     const c = makeImageConfig();
-    // The recipe itself, written out. A row signs the sharpen flag of its own fit mode (the default
+    // The recipe itself, written out. A row signs the sharpen flag of its own geometry mode (the default
     // config sharpens cover rows only), and an animated format signs its animation settings.
     assert.equal(
       sha16(
         '{"animated":null,"encode":{"chromaSubsampling":"4:2:0","mozjpeg":true,"quality":88},"flatten":"#ffffff","format":"jpeg","geometryPolicy":"step-independent-v1","resultDimension":5000,"sharpen":true,"version":null}',
       ),
-      encodeSignature(c, { format: 'jpeg', fit: false }),
+      encodeSignature(c, { format: 'jpeg', mode: 'cover' }),
     );
     assert.equal(
       sha16(
         '{"animated":{"animated":false,"animationFrames":64,"pixelBudget":50000000},"encode":{"effort":4,"quality":82},"flatten":null,"format":"webp","geometryPolicy":"step-independent-v1","resultDimension":5000,"sharpen":false,"version":null}',
       ),
-      encodeSignature(c, { format: 'webp', fit: true }),
+      encodeSignature(c, { format: 'webp', mode: 'inside' }),
     );
     assert.equal(
-      encodeSignature(c, { format: 'jpeg', fit: false }),
+      encodeSignature(c, { format: 'jpeg', mode: 'cover' }),
       '60c97c29e4219822',
     );
     assert.equal(
-      encodeSignature(c, { format: 'jpeg', fit: true }),
+      encodeSignature(c, { format: 'jpeg', mode: 'inside' }),
       '4d06239c429bd663',
     );
     assert.equal(
-      encodeSignature(c, { format: 'webp', fit: false }),
+      encodeSignature(c, { format: 'webp', mode: 'cover' }),
       '94243e9cc974c947',
     );
     assert.equal(
-      encodeSignature(c, { format: 'webp', fit: true }),
+      encodeSignature(c, { format: 'webp', mode: 'inside' }),
       '257d1111c62c4992',
     );
     assert.equal(
-      encodeSignature(c, { format: 'avif', fit: false }),
+      encodeSignature(c, { format: 'avif', mode: 'cover' }),
       '848f09ac699c8fbd',
     );
     assert.equal(
-      encodeSignature(c, { format: 'avif', fit: true }),
+      encodeSignature(c, { format: 'avif', mode: 'inside' }),
       '3b9d95579a8900da',
     );
     // gif has no encode entry: `encode` is {}.
     assert.equal(
-      encodeSignature(c, { format: 'gif', fit: false }),
+      encodeSignature(c, { format: 'gif', mode: 'cover' }),
       '8875b4b1e1834d75',
     );
     assert.equal(
-      encodeSignature(c, { format: 'gif', fit: true }),
+      encodeSignature(c, { format: 'gif', mode: 'inside' }),
       'f9d6aa0d791882ed',
     );
     assert.equal(
-      encodeSignature(c, { format: 'webp', fit: false, version: 'v2' }),
+      encodeSignature(c, { format: 'webp', mode: 'cover', version: 'v2' }),
       'a34f10bc8eba6e8d',
     );
   });
 
   test('encodeSignature changes only for the rows an input affects', () => {
-    const cover = (format: string) => ({ format, fit: false });
-    const fit = (format: string) => ({ format, fit: true });
+    const cover = (format: string) => ({ format, mode: 'cover' as const });
+    const inside = (format: string) => ({ format, mode: 'inside' as const });
 
     const quality70 = makeImageConfig({
       encode: { formats: { webp: { quality: 70 } } },
@@ -153,41 +153,47 @@ describe('encodeSignature', () => {
     // So does the animation frame cap.
     const frames = makeImageConfig({ limits: { animationFrames: 32 } });
     assert.equal(encodeSignature(frames, cover('jpeg')), '60c97c29e4219822');
-    assert.equal(encodeSignature(frames, fit('jpeg')), '4d06239c429bd663');
+    assert.equal(encodeSignature(frames, inside('jpeg')), '4d06239c429bd663');
     assert.equal(encodeSignature(frames, cover('avif')), '848f09ac699c8fbd');
     assert.equal(encodeSignature(frames, cover('webp')), '8962c1486f27cf91');
-    assert.equal(encodeSignature(frames, fit('webp')), 'aaf3fc2fdebd9e2d');
+    assert.equal(encodeSignature(frames, inside('webp')), 'aaf3fc2fdebd9e2d');
     assert.equal(encodeSignature(frames, cover('gif')), 'a2211094970fd40f');
 
-    // A row signs only the sharpen half of its own fit mode: `sharpen.fit` changes fit rows only,
+    // A row signs only the sharpen half of its own geometry mode: `sharpen.inside` changes inside rows only,
     // `sharpen.cover` cover rows only.
-    const sharpenFit = makeImageConfig({
-      encode: { sharpen: { cover: true, fit: true } },
+    const sharpenInside = makeImageConfig({
+      encode: { sharpen: { cover: true, inside: true } },
     });
     assert.equal(
-      encodeSignature(sharpenFit, cover('jpeg')),
+      encodeSignature(sharpenInside, cover('jpeg')),
       '60c97c29e4219822',
     );
-    assert.equal(encodeSignature(sharpenFit, fit('jpeg')), '60c97c29e4219822');
+    assert.equal(
+      encodeSignature(sharpenInside, inside('jpeg')),
+      '60c97c29e4219822',
+    );
     const sharpenCover = makeImageConfig({
-      encode: { sharpen: { cover: false, fit: false } },
+      encode: { sharpen: { cover: false, inside: false } },
     });
     assert.equal(
       encodeSignature(sharpenCover, cover('jpeg')),
       '4d06239c429bd663',
     );
     assert.equal(
-      encodeSignature(sharpenCover, fit('jpeg')),
+      encodeSignature(sharpenCover, inside('jpeg')),
       '4d06239c429bd663',
     );
-    // `sharpen: false` sharpens no row, as { cover: false, fit: false } does: they sign the same.
+    // `sharpen: false` sharpens no row, as { cover: false, inside: false } does: they sign the same.
     const noSharpen = makeImageConfig({ encode: { sharpen: false } });
     assert.equal(encodeSignature(noSharpen, cover('jpeg')), '4d06239c429bd663');
-    assert.equal(encodeSignature(noSharpen, fit('jpeg')), '4d06239c429bd663');
+    assert.equal(
+      encodeSignature(noSharpen, inside('jpeg')),
+      '4d06239c429bd663',
+    );
   });
 
   test('the pixel budget counts for animated formats only', () => {
-    const cover = (format: string) => ({ format, fit: false });
+    const cover = (format: string) => ({ format, mode: 'cover' as const });
     const base = makeImageConfig();
     // The budget is min(limits.sourcePixels, limits.inputPixels): 50 000 000 on the defaults,
     // where sourcePixels is the smaller one.
@@ -243,7 +249,7 @@ describe('encodeSignature', () => {
   });
 
   test('limits.sourceBytes is not signed', () => {
-    const cover = (format: string) => ({ format, fit: false });
+    const cover = (format: string) => ({ format, mode: 'cover' as const });
     const small = makeImageConfig({ limits: { sourceBytes: 1 } });
     for (const format of ['jpeg', 'webp']) {
       assert.equal(
@@ -254,7 +260,7 @@ describe('encodeSignature', () => {
   });
 
   test('limits.failOn is not signed: changing it regenerates nothing', () => {
-    const cover = (format: string) => ({ format, fit: false });
+    const cover = (format: string) => ({ format, mode: 'cover' as const });
     const lax = makeImageConfig({ limits: { failOn: 'none' } });
     const strict = makeImageConfig({ limits: { failOn: 'warning' } });
     for (const format of ['webp', 'jpeg']) {

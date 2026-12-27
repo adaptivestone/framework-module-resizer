@@ -32,11 +32,13 @@ const FAIL_ON_LEVELS: ReadonlySet<unknown> = new Set([
   'warning',
 ] satisfies ResizeFailOn[]);
 
-// Keys read by 0.2.x and ignored since. Framework merging keeps unknown keys, so an upgraded
+// Removed image settings. Framework merging keeps unknown keys, so an upgraded
 // host would otherwise lose these settings silently (e.g. webpAvifOnly: jpeg output returns).
 const REMOVED_KEYS: Record<string, string> = {
-  webpAvifOnly: 'formats',
+  webpAvifOnly: 'profiles.<name>.formats',
+  formats: 'profiles.<name>.formats',
   maxSize: 'profiles.<name>.geometry',
+  'encode.sharpen.fit': 'encode.sharpen.inside',
   'encode.quality': 'encode.formats.<format>.quality',
   'encode.effort': 'encode.formats.<format>.effort',
   'encode.mozjpeg': 'encode.formats.jpeg.mozjpeg',
@@ -50,6 +52,16 @@ const REMOVED_KEYS: Record<string, string> = {
     '`concurrency`, and runWorker({ sharp }) for Sharp tuning; framework hosts keep `worker` in src/config/resize.ts',
 };
 
+function hasSetting(value: unknown, path: string): boolean {
+  for (const key of path.split('.')) {
+    if (!isRecord(value) || !Object.hasOwn(value, key)) {
+      return false;
+    }
+    value = value[key];
+  }
+  return true;
+}
+
 /** Validate the complete framework-resolved config before it is consumed. */
 function validateRequiredResizeConfigFields(
   config: unknown,
@@ -59,9 +71,7 @@ function validateRequiredResizeConfigFields(
   }
   const root = config;
   for (const [path, replacement] of Object.entries(REMOVED_KEYS)) {
-    const [head, tail] = path.split('.');
-    const owner = tail === undefined ? root : root[head];
-    if (isRecord(owner) && Object.hasOwn(owner, tail ?? head)) {
+    if (hasSetting(root, path)) {
       invalid(
         `resize config: \`${path}\` is no longer supported — use \`${replacement}\``,
         'RESIZE_CONFIG_REMOVED_KEY',
@@ -110,19 +120,6 @@ function validateRequiredResizeConfigFields(
     );
   }
 
-  if (
-    !Array.isArray(root.formats) ||
-    root.formats.length === 0 ||
-    root.formats.some(
-      (format) => typeof format !== 'string' || format.trim().length === 0,
-    )
-  ) {
-    invalid(
-      'resize config: formats must contain non-empty output format ids',
-      'RESIZE_CONFIG_FORMATS_INVALID',
-    );
-  }
-
   if (typeof root.animated !== 'boolean') {
     invalid('resize config: animated must be boolean', 'RESIZE_CONFIG_INVALID');
   }
@@ -140,19 +137,6 @@ function validateRequiredResizeConfigFields(
       'RESIZE_CONFIG_INVALID',
     );
   }
-  // Every generated format needs its own encoder entry ({} keeps the engine's defaults). Sharp
-  // accepts aliases such as 'jpg', which would encode JPEG while skipping the 'jpeg' options and the
-  // flatten list, so transparent pixels would turn black.
-  const encoders = encode.formats;
-  const unconfigured = (root.formats as string[]).filter(
-    (format) => !Object.hasOwn(encoders, format),
-  );
-  if (unconfigured.length > 0) {
-    invalid(
-      `resize config: formats [${unconfigured.join(', ')}] have no encode.formats entry — use an id it already has, such as 'jpeg', or add one ({} keeps the engine's defaults); a 'jpg' entry also needs encode.flatten.formats to name it, or transparent pixels turn black`,
-      'RESIZE_CONFIG_FORMATS_INVALID',
-    );
-  }
   const flatten = encode.flatten;
   const sharpen = encode.sharpen;
   if (
@@ -166,7 +150,7 @@ function validateRequiredResizeConfigFields(
     (sharpen !== false &&
       (!isRecord(sharpen) ||
         typeof sharpen.cover !== 'boolean' ||
-        typeof sharpen.fit !== 'boolean'))
+        typeof sharpen.inside !== 'boolean'))
   ) {
     invalid(
       'resize config: encode.flatten and encode.sharpen are invalid',
@@ -295,16 +279,8 @@ export function validateQueueTiming(
   }
 }
 
-// The framework returns the same cached object on every getConfig call, and a Resizer keeps
-// its config object, so each object is validated once.
-const validatedConfigs = new WeakSet<object>();
-
 /** Validate a complete resize config. Pure: reads no framework state. */
 export function validateResizeConfig(config: unknown): ResizeConfig {
-  if (isRecord(config) && validatedConfigs.has(config)) {
-    return config as unknown as ResizeConfig;
-  }
   validateRequiredResizeConfigFields(config);
-  validatedConfigs.add(config);
   return config;
 }

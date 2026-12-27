@@ -49,16 +49,15 @@ export async function profileWorld(
       pipelines?: Record<string, Pipeline>;
     } = {},
   ) =>
-    createResizer({
+    createResizer(changes.config ?? opts.config ?? {}, {
       profiles,
       storage: files.storage,
       media,
       logger: opts.logger ?? silentLogger,
-      config: changes.config ?? opts.config,
       pipelines: changes.pipelines ?? opts.pipelines,
       engine: opts.engine,
       decoders: opts.decoders,
-      queue: opts.queue,
+      tasks: opts.queue,
       metrics: opts.metrics,
     });
   const images = await build();

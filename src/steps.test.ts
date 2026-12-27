@@ -44,7 +44,6 @@ test('steps receive stored media, source and compiled profile metadata', async (
               meta.source.width,
               meta.variant.profile,
               meta.variant.format,
-              meta.ctx,
               meta.signal,
             ]);
             return r;
@@ -55,8 +54,8 @@ test('steps receive stored media, source and compiled profile metadata', async (
   });
   await world.images.ensure('m', ['card'], { mode: 'inline' });
   assert.deepEqual(seen, [
-    ['m', 200, 'card', 'jpeg', {}, undefined],
-    ['m', 200, 'card', 'webp', {}, undefined],
+    ['m', 200, 'card', 'jpeg', undefined],
+    ['m', 200, 'card', 'webp', undefined],
   ]);
 });
 
@@ -267,7 +266,7 @@ test('a second Sharp chain in a step retains its processing timeout', async () =
   );
 });
 
-test('queued steps receive the worker stop signal and empty context', async () => {
+test('queued steps receive the worker stop signal', async () => {
   const entered = deferred(),
     release = deferred();
   const stop = new AbortController();
@@ -280,7 +279,7 @@ test('queued steps receive the worker stop signal and empty context', async () =
         steps: [
           async (r, meta) => {
             assert.equal(meta.signal, stop.signal);
-            assert.deepEqual(meta.ctx, {});
+            assert.equal('ctx' in meta, false);
             entered.resolve();
             await release.promise;
             assert.equal(meta.signal?.aborted, true);

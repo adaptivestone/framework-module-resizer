@@ -577,10 +577,10 @@ describe('MongoTaskQueue setup', () => {
     const { errors } = configureQueue(() => Ejected);
     const resizer = new Resizer({
       profiles: {
-        thumb: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
+        thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
       },
       storage: fakeStorage,
-      config: makeImageConfig({ formats: ['webp'] }),
+      config: makeImageConfig(),
       tasks,
       media: fakeMedia(),
       logger,
@@ -1956,7 +1956,7 @@ describe('the gate under concurrent reads (MongoDB)', () => {
         },
       },
       storage: fakeStorage,
-      config: makeImageConfig({ formats: ['webp'] }),
+      config: makeImageConfig(),
       tasks,
       media: docMedia(new Map([[fileId, media]])),
       logger,

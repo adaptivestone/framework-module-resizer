@@ -34,7 +34,6 @@ test('Framework profile demand is delivered unchanged through the public SQS han
     getConfig: () => ({
       ...defaultResizeConfig,
       concurrency: 1,
-      formats: ['jpeg'],
       mediaModelName: 'File',
     }),
     getModel: () => undefined,
@@ -54,8 +53,8 @@ test('Framework profile demand is delivered unchanged through the public SQS han
   };
   const images = new FrameworkResizer({
     profiles: {
-      small: { geometry: { mode: 'width', width: 16 }, formats: ['jpeg'] },
-      large: { geometry: { mode: 'width', width: 24 }, formats: ['jpeg'] },
+      small: { geometry: { mode: 'inside', width: 16 }, formats: ['jpeg'] },
+      large: { geometry: { mode: 'inside', width: 24 }, formats: ['jpeg'] },
     },
     storage: {
       download: async () => jpeg,

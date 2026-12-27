@@ -381,7 +381,7 @@ export async function prepareServing(
   if (!resizers.some((resizer) => resizer.tasks)) {
     logNeverThrow(
       logger,
-      `${voice.tag}: no Resizer has a task queue (eager-only wiring)`,
+      `${voice.tag}: no Resizer has a task queue (inline-only wiring)`,
     );
     return undefined;
   }

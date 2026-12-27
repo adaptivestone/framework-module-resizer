@@ -24,19 +24,20 @@ Declare named profiles once. Use the same catalog in the API and every worker.
 
 | Workflow | Call | Needs |
 |---|---|---|
-| Eager upload | `await images.ensure(id, names, { mode: 'inline' })` | Storage and a revisioned media store |
-| Background pre-warm | `await images.ensure(id, names, { mode: 'queue' })` | Also a queue and a worker |
-| Lazy generation | `await images.readAndQueue(file, names)` | Also a queue and a worker |
+| Inline generation | `await images.ensure(id, names, { mode: 'inline' })` | Storage and a revisioned media store |
+| Queue generation | `await images.ensure(id, names, { mode: 'queue' })` | Also a queue and a worker |
+| Read and queue | `await images.readAndQueue(file, names)` | Also a queue and a worker |
 | Read a snapshot | `images.read(file, names)` | The loaded media document |
 
-### Profiles in 0.6
+### Profiles
 
 ```ts
 import { createResizer, formatPictureUrls } from '@adaptivestone/framework-module-resize';
 
-// Pass initialized driver instances. Leave out queue for an inline-only application.
-const images = await createResizer({
-  storage, media, queue,
+// Pass initialized drivers. Omit tasks and locks for inline-only generation.
+// A queue without its own gate also needs a locks driver.
+const images = await createResizer({}, {
+  storage, media, tasks: queue, locks,
   profiles: {
     avatar: {
       geometry: { mode: 'cover', width: 256, height: 256, upscale: true },
@@ -79,13 +80,15 @@ Framework applications define the same `profiles` in `new FrameworkResizer(...)`
   a separate `demand` result. It waits only for bounded dispatch and confirmation. Keep the
   media projection complete with `resizeMediaPaths`. Neither command updates the caller's copy.
 - Select names in application code before calling the module. Names are inferred from the
-  catalog and checked at runtime. Duplicate names and formats collapse in first-request order.
-  Geometry modes are `width`, `height`, `inside` and `cover`. Enlargement defaults to off.
+  catalog and checked at runtime. Each profile lists its output formats, which need entries in
+  `encode.formats`. Duplicate names and formats collapse in first-request order.
+  `cover` requires both bounds and crops to the frame. `inside` accepts one or both bounds and
+  preserves the whole image. Enlargement defaults to off.
   See [geometry, animation and memory budgets](./docs/0.6-render.md).
 - A profile uses pipeline `default` unless specified. `steps` run on each resized raster.
-  Increment the pipeline version whenever a step changes the pixels. Steps receive an empty
-  request context for both inline and queued work. Invalidate the affected pipeline when
-  host metadata used in steps changes. Apply request-specific selection and URL formatting in the host.
+  Increment the pipeline version whenever a step changes the pixels. Invalidate the affected
+  pipeline when host metadata used in steps changes. Apply request-specific selection and URL
+  formatting in the host.
 - The logical size key is `@<profile>`. A separate recipe identifies the geometry, engine,
   encoding, frame policy and versioned pipeline. Workers rebuild geometry from their own
   catalog and reject incompatible recipes. Stale delivery defaults to `'never'`.
@@ -123,10 +126,10 @@ backend is only not served in that process (see
 SQS client does not return receive counts, so failing tasks would never be dead-lettered;
 `SqsTaskQueue` warns if that happens.
 
-## Quick start (framework, eager)
+## Quick start (framework, inline)
 
 ```bash
-npx --no -- resize-scaffold --eager   # src/resizer.ts + src/config/resize.ts
+npx --no -- resize-scaffold --inline   # src/resizer.ts + src/config/resize.ts
 ```
 
 Run it after the install. `--no` refuses to install a package of that name from the registry when
@@ -185,7 +188,7 @@ export default {
 
 Options win over the config: `new FrameworkResizer({ storage: new S3Storage({ …, client }) })`
 reuses your own S3 client, `queueName: 'bulk'` sends the Resizer's tasks to another queue of
-`queues`, `tasks: false` keeps a Resizer eager whatever the config says, and `drivers` registers
+`queues`, `tasks: false` disables background tasks whatever the config says, and `drivers` registers
 custom drivers by name (see [Drivers by name](#drivers-by-name)). A task queue passed as
 `tasks` skips only the choice of the Resizer's queue from `queues` (its queue is the `queueName`
 option, else the file's `queue`, else `'default'`, and `verify()` checks that the task queue serves
@@ -233,12 +236,13 @@ Use a 4:3 frame and `object-fit: cover` for these cards. Read actual dimensions 
 entry. Keep borders out of the source raster and pipeline steps. For a full-photo viewer,
 use `gallery` with `object-fit: contain`. A square avatar uses its own `cover` profile.
 
-**Background generation.** Run `npx --no -- resize-scaffold` (without `--eager`) to add the
+**Background generation.** Run `npx --no -- resize-scaffold` to add the
 `ResizeTask` model and the `ResizeWorker` command, then:
 
 1. In `src/config/resize.ts`, define the queue and name it: `queues: { default: { driver:
    'database' } }` (tasks wait in the `ResizeTask` model; or `{ driver: 'sqs', queueUrl }`) and
-   `queue: 'default'`. The scaffold without `--eager` writes both.
+   `queue: 'default'`. The default scaffold writes both when it creates the config. If it already
+   exists, add the missing sections and replace `queue: false` with `queue: 'default'`.
 2. Set `worker: { enabled: true }` in `src/config/resize.ts` (its other keys take their defaults).
 3. Create the indexes through your migration process, before the worker starts: the framework CLI
    that runs the worker turns Mongoose's `autoIndex` off, so the worker builds none and stops with
@@ -253,7 +257,7 @@ use `gallery` with `object-fit: contain`. A square avatar uses its own `cover` p
 
 The scaffolded command is `import '../resizer.ts'` plus a re-export of the module's command, so the
 worker has the same Resizers as the API. Keep that import, and run
-`npx --no -- resize-scaffold --check` in CI to catch drift (`--check --eager` for an eager app). Right
+`npx --no -- resize-scaffold --check` in CI to catch drift (`--check --inline` for an inline-only app). Right
 after an upgrade it reports every config and ejected model written before 0.3.0: see
 [`UPGRADING.md`](./UPGRADING.md#six-things-to-know-after-the-upgrade). The config file is never
 diffed. The model shim extends the default export of `…/framework/ResizeTaskModel.js`, which lets
@@ -272,17 +276,17 @@ import { createResizer, runWorker } from '@adaptivestone/framework-module-resize
 
 // File is your media model; its schema spreads resizeMediaSchemaFragment (…/drivers/mongo.js).
 export const resizer = await createResizer({
-  formats: ['webp', 'avif'], // image settings, merged over the package defaults
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   database: { driver: 'mongo', connection: mongoose.connection, mediaModel: File },
   queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl } (npm i @aws-sdk/client-sqs)
-}, { profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp', 'avif'] } } });
+}, { profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp', 'avif'] } } });
 
 // Worker process; abort the signal on SIGTERM to stop it
 await runWorker({ signal, resizers: [resizer], queue: 'default', sharp: { concurrency: 1, cache: false } });
 ```
 
-Await `createResizer(config, opts?)` for a verified, unregistered Resizer. This form takes profiles in `opts.profiles`. The config (`ResizerConfig`) holds the
+Await `createResizer(config, opts?)` for a verified, unregistered Resizer. Pass profiles in
+`opts.profiles`. The config (`ResizerConfig`) holds the
 image settings of the [Config reference](#config-reference), merged over the package defaults (a
 key you leave out takes its default; arrays and `encode.formats` replace), and the sections
 `storage` (`'local'` or `'s3'`, as in a framework config file), `database` (`'mongo'`: the media
@@ -290,7 +294,7 @@ store over `mediaModel`, and the lock store and the database queue on the packag
 and `ResizeTask` models, as `mongoParts` builds them), `queue` (the Resizer's queue name: a key of
 `queues`, or `false`), `queues` (each name with its driver and timing) and `coordination`. Options
 win over the config: `opts` takes every `new Resizer` option (`pipelines`, `hooks`, `decoders`,
-`engine`, `name`, `logger`, `metrics`, …), the parts `storage`, `media`, `locks` and `tasks` (`false`: eager
+`engine`, `name`, `logger`, `metrics`, …), the parts `storage`, `media`, `locks` and `tasks` (`false`: inline
 only), `coordination` and `queueName`, each of which replaces what the config would build, and `drivers`
 (see [Drivers by name](#drivers-by-name)). Only the drivers the config selects are loaded, so the
 AWS SDKs are needed only when a section names S3 or SQS (`RESIZE_PEER_MISSING`, naming the
@@ -308,8 +312,7 @@ Wired by hand, the same Resizer is:
 
 ```ts
 import mongoose from 'mongoose';
-import { Resizer, runWorker } from '@adaptivestone/framework-module-resize';
-import defaultResizeConfig from '@adaptivestone/framework-module-resize/config/resize.js';
+import { createResizer, runWorker } from '@adaptivestone/framework-module-resize';
 import { LocalFsStorage } from '@adaptivestone/framework-module-resize/drivers/fs.js';
 import { mongoParts } from '@adaptivestone/framework-module-resize/drivers/mongo.js';
 
@@ -318,9 +321,8 @@ import { mongoParts } from '@adaptivestone/framework-module-resize/drivers/mongo
 // spread the same parts into every Resizer.
 const parts = mongoParts(mongoose.connection, { mediaModel: File }); // File spreads resizeMediaSchemaFragment (…/drivers/mongo.js)
 
-export const resizer = new Resizer({
-  profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp', 'avif'] } },
-  config: { ...defaultResizeConfig, formats: ['webp', 'avif'] }, // optional; image settings only
+export const resizer = await createResizer({}, {
+  profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp', 'avif'] } },
   storage: new LocalFsStorage({ rootDir: './var/media', publicBaseUrl: '/media' }),
   ...parts, // to swap one part, set it after the spread: tasks: new SqsTaskQueue({ queueUrl })
 });
@@ -329,7 +331,10 @@ export const resizer = new Resizer({
 await runWorker({ signal, resizers: [resizer], queue: 'default', sharp: { concurrency: 1, cache: false } });
 ```
 
-An eager-only Resizer needs only `storage` and `media`: pass `media: new MongoMediaStore({ model:
+`new Resizer({ profiles, storage, media, ... })` also supports direct construction with
+initialized parts. Use `await resizer.verify()` to check it before serving requests.
+
+An inline-only Resizer needs only `storage` and `media`: pass `media: new MongoMediaStore({ model:
 File })` (also from `…/drivers/mongo.js`) instead of the parts, which also register the task and
 lock models. `locks` is required only beside a task queue without `gatesByTask` (`SqsTaskQueue`,
 most custom queues), which takes one gate lock per media, pipeline, queue and canonical payload it queues (see
@@ -413,15 +418,17 @@ partial config over the defaults for you). A config object is validated when the
 created; a config function (the framework adapter passes one) on first use (`ready()`) or
 `verify()`.
 
+Declare output formats in each profile. The old top-level `formats` key is removed. Input formats
+are configured with `upload.formats` and encoder settings with `encode.formats`.
+
 | Key | Default | Notes |
 |---|---|---|
-| `formats` | `['jpeg', 'webp', 'avif']` | Output format IDs for engine verification when no profiles are configured. Each profile declares its own formats |
 | `upload.maxBytes` | `26214400` (25 MiB) | Largest accepted original. `limits.sourceBytes` caps it too, so a larger value here accepts nothing more until that is raised as well; `verify()` logs a warning when it is above |
 | `upload.formats` | `['jpeg', 'png', 'webp', 'avif', 'gif', 'svg']` | Accepted originals, detected from the bytes; a decoder must identify the format (see [Decoders](#decoders)) |
 | `upload.verify` | `'none'` | `'decode'`: `uploadOriginal()` also decodes a raster original to a 16 px raster, at `limits.failOn`, before storing it. A damaged one is `RESIZE_ORIGINAL_DAMAGED`. It decodes the first frame only, so an animation damaged in a later frame can be stored, flipped bytes can pass, since a decode does not always find them, and a JPEG cut in its last rows can pass (measured at 1200×900, up to about 1% of its tail), and a larger render then dead-letters it. A vector source, such as SVG, is skipped. It costs about 0.1 s for a 24 MP JPEG and about 1 s for a 24 MP PNG on a Sharp thread, not on the event loop |
 | `animated` | `false` | `true`: WebP and GIF previews of an animated original keep its frames, for a pipeline without `beforeSteps` or `steps`; other formats, pipelines with steps, animations with an EXIF orientation, and multi-page documents without animation timing get the first frame. `actualWidth`/`actualHeight` are one frame's size |
-| `encode.formats` | jpeg `{ quality: 88, mozjpeg: true, chromaSubsampling: '4:2:0' }`, webp `{ quality: 82, effort: 4 }`, avif `{ quality: 64, effort: 4 }` | Passed to the engine's `encode` (`SharpEngine`: `toFormat(id, options)`). Sharp probes selected and changed encoders during `verify()`; invalid options fail at startup as `ResizeConfigError`. `{}` keeps the encoder's defaults, except `heif` and `heic`, which require compression, such as `heic: { compression: 'av1' }`. Every profile format participates in verification |
-| `encode.sharpen` | `{ cover: true, fit: false }` | Mild sharpening after downscaling, or `false` |
+| `encode.formats` | jpeg `{ quality: 88, mozjpeg: true, chromaSubsampling: '4:2:0' }`, webp `{ quality: 82, effort: 4 }`, avif `{ quality: 64, effort: 4 }` | Passed to the engine's `encode` (`SharpEngine`: `toFormat(id, options)`). Sharp probes selected profile encoders during `verify()`; invalid options fail at startup as `ResizeConfigError`. `{}` keeps the encoder's defaults, except `heif` and `heic`, which require compression, such as `heic: { compression: 'av1' }`. Every profile format participates in verification |
+| `encode.sharpen` | `{ cover: true, inside: false }` | Mild sharpening after resizing, by geometry mode, or `false` |
 | `encode.flatten` | `{ formats: ['jpeg'], background: '#ffffff' }` | Formats whose transparency is flattened |
 | `limits.inputPixels` | `268402689` | Sharp's input limit on the bytes a decoder reads (one frame of an animation); pixels the module renders itself are not limited by it |
 | `limits.sourcePixels` | `50000000` | Largest frame, rejected before decoding |
@@ -439,7 +446,7 @@ created; a config function (the framework adapter passes one) on first use (`rea
 `steps` on each sized raster. Change `version` whenever a step changes pixels. A pipeline can force
 `serveStale: false` even when a profile allows quality-only changes. See [Freshness](#freshness).
 
-A `beforeStep` is `(raster, { media, source, scale, ctx, signal }) => Raster` (or a promise of one).
+A `beforeStep` is `(raster, { media, source, scale, signal }) => Raster` (or a promise of one).
 It runs once per task, before any resize, on the decoded first frame as a `Raster`
 (`{ data, info }`: raw 8-bit sRGB pixels, upright, with `info.width`, `info.height` and
 `info.channels`), and resolves with one frame of pixels, which replaces the current raster. Steps
@@ -467,7 +474,7 @@ is not a one-frame `Raster` (a `Buffer`, a Sharp instance, a raster whose `data`
 match its `info`) fails with `ResizeSetupError` `RESIZE_PIPELINE_STEP_INVALID`, and so does
 `sharpToRaster` given a multi-page image.
 
-Each function in `steps` is `(raster, { variant, ctx, media, source, signal }) => Raster` (or a promise of
+Each function in `steps` is `(raster, { variant, media, source, signal }) => Raster` (or a promise of
 one). It runs per variant, after the resize and before the encode, on one frame of that size's
 pixels, and resolves with one frame. Read the preview's size from `raster.info` (`width`, `height`,
 `channels`). The raster is the step's own copy, so the step may write to it, and the formats of one
@@ -592,8 +599,8 @@ Resizer's own sections, which only `FrameworkResizer` reads:
   credentials come from the AWS SDK's default chain. Switching the driver in an environment file
   keeps the other keys of the merged section, so set `publicBaseUrl` there too. A custom storage
   driver passed in `drivers` adds its own section (see [Drivers by name](#drivers-by-name)).
-- `queue`: the name of the queue its tasks go to (a key of `queues`), or `false` for eager only.
-  Missing, it is `'default'` when `queues` has entries, and eager only when there are none. A name
+- `queue`: the name of the queue its tasks go to (a key of `queues`), or `false` for inline-only generation.
+  Missing, it is `'default'` when `queues` has entries, and no queue when there are none. A name
   that `queues` does not define, the implied `'default'` too, is `ResizeConfigError`
   `RESIZE_CONFIG_QUEUE_UNKNOWN` (a config error on first use and in `verify()`). Any other value
   that is neither a name nor `false` is `RESIZE_CONFIG_INVALID`, except a `queue: { … }` object,
@@ -746,7 +753,7 @@ revision and generation independently of the gate.
 Pass it as `new Resizer({ coordination: { gateTtlMs, cooldownMs } })` (or a function returning it)
 or `new FrameworkResizer({ coordination })`, or set the process-wide `coordination` section of
 `src/config/resize.ts`. Missing values take `defaultCoordination` from `…/config/resize.js` (the
-types are `CoordinationOptions`); an eager-only Resizer never reads it. Only the core validates
+types are `CoordinationOptions`); an inline-only Resizer never reads it. Only the core validates
 it, when the Resizer sets up its task queue: a section that is not an object, or a value that is
 not a positive safe integer (ms), is `ResizeConfigError` `RESIZE_CONFIG_COORDINATION_INVALID` (the
 message names the key, or the value when the whole section is wrong); `0` is rejected for both
@@ -764,7 +771,7 @@ A `Resizer` takes four parts:
 - `locks` (a `LockStore`): the gate locks of a task queue without `gatesByTask` (`SqsTaskQueue`,
   most custom queues), and required beside one (`RESIZE_LOCKS_REQUIRED` from `verify()`; beside a
   `RoutingTaskQueue`, only for the names on such a backend); neither `MongoTaskQueue` nor an
-  eager-only Resizer needs one;
+  inline-only Resizer needs one;
 - `tasks` (queued workflows, a `TaskQueue`): where tasks wait — `mongoParts(…).tasks`, an
   `SqsTaskQueue`, or a `RoutingTaskQueue` over several backends (below).
 
@@ -1137,7 +1144,7 @@ fails leaves demand on that route unconfirmed. Inspect `reason` and `retryable`.
 
 Every `FrameworkResizer` of a process shares one queue set, so each passes the same
 `drivers.queue` drivers, by name and by object: another driver, a map that is missing, or an extra
-name, on any `FrameworkResizer` (an eager-only one, or one with `tasks` in code, too) is
+name, on any `FrameworkResizer` (an inline-only one, or one with `tasks` in code, too) is
 `ResizeSetupError` `RESIZE_DRIVER_CONFLICT` from its constructor, and its name stays free. A host
 that passes no `drivers` anywhere is unaffected, and storage drivers may differ per Resizer.
 Two `createResizer` calls never share queues, so they are not compared.
@@ -1336,11 +1343,9 @@ An engine extends `ImageEngine`, or is any object of the same shape (the core ne
 `instanceof`):
 
 - `id` names the engine in messages.
-- `formats` lists the ids `encode` writes. `verify()` and worker start refuse an entry of `formats`,
-  and an `encode.formats` entry the host wrote or changed, that it does not list
-  (`RESIZE_ENGINE_FORMAT_UNSUPPORTED`). A package default outside `formats` that the host left alone
-  is not checked: on a build without HEIF, `formats: ['jpeg', 'webp']` passes, and a per-call
-  `formats: ['avif']` then fails at render, as on 0.3.0.
+- `formats` lists the IDs `encode` writes. Profile compilation checks each selected profile format
+  against this list and `encode.formats`. An unsupported profile format is
+  `RESIZE_ENGINE_FORMAT_UNSUPPORTED`. Unselected encoders are not probed.
 - `animatedFormats` lists the ids `encode` writes with every frame. Any other format gets the first
   frame. With `[]`, an animated source decodes one frame.
 - `resize(frame, { width, height, mode, sharpen, coverBox }, { limits, signal })` takes one frame and
@@ -1359,13 +1364,12 @@ An engine extends `ImageEngine`, or is any object of the same shape (the core ne
   an engine parses colour names too, or the host writes hex. It resolves with
   `{ data, format, contentType, width, height }`, where the size is that of the raster, one frame. The
   result's `format` is the preview's file extension, letters and digits only; the row keeps the id the
-  host configured. `encode` must refuse a format it does not write: only `verify()` compares
-  `formats`, so a png-only engine asked for avif otherwise writes a row `avif`, `image/png`, `.png`.
+  host configured. `encode` must refuse a format it does not write. Profile compilation compares
+  requested IDs with `formats`; the engine must still validate its own inputs.
 - `verify({ formats, encode, limits })` is optional, and runs in `resizer.verify()` and at worker
-  start, after the decoders'. It receives all selected profile formats and encoder entries the host
-  changed. Validate those options before any media is claimed. Sharp does a tiny encode per selected
+  start, after the decoders'. Its `EngineVerification` input holds the union of profile formats (empty without profiles). Validate those options before
+  any media is claimed. Sharp does a tiny encode per selected
   format and reports invalid options as `ResizeConfigError`; no storage call or pipeline step runs.
-  Existing hooks that ignore their argument remain compatible.
 
 Two rules the types cannot state. An engine must not write to its inputs, because the formats of one
 size share one raster. It must be re-entrant, because calls run concurrently, up to `concurrency`. A
@@ -1400,7 +1404,7 @@ Profile recipes include the engine ID. Bump the pipeline version when its implem
 changes under the same ID.
 
 `SharpEngine.formats` lists every id Sharp's `toFormat` accepts that this build can write, aliases
-included. An alias takes nothing from `jpeg`'s settings: `formats: ['jpg']` needs its own
+included. An alias takes nothing from `jpeg`'s settings: a profile using `jpg` needs its own
 `encode.formats.jpg`, and `encode.flatten.formats` must name it, or transparent pixels turn black.
 Naming it there changes its signature, so its stored previews regenerate.
 
@@ -1420,7 +1424,7 @@ Naming it there changes its signature, so its stored previews regenerate.
 | `…/package.json` | The package manifest (a JSON module, default export only; import it `with { type: 'json' }`), for tools that read the installed version |
 
 **The main entry** exports:
-- profile types `ProfileOptions`, `ResizeProfile`, `ProfileCatalog`, `ProfileGeometry`,
+- profile types `ResizeProfile`, `ProfileCatalog`, `ProfileGeometry`,
   `ProfileVariant`, `ProfileRead`, `ProfileResult` and `EnsureOptions`
 - persistence and queue types `MediaWriteExpectation`, `MediaCommit`,
   `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `DeferredDelete`,
@@ -1439,7 +1443,7 @@ Naming it there changes its signature, so its stored previews regenerate.
 - the decoder contract `SourceDecoder` and the decoder types `SourceInfo`, `Raster`, `RasterInfo`,
   `DecodeBox`, `RenderOptions`;
 - the engine contract `ImageEngine`, the default engine `SharpEngine`, and the engine types
-  `EngineCallOptions`, `ResizeRequest`, `EncodeRequest`, `EncodedImage`;
+  `EngineCallOptions`, `EngineVerification`, `ResizeRequest`, `EncodeRequest`, `EncodedImage`;
 - metrics: the contract `ResizeMetrics`, the sinks `LogMetrics` (its options `LogMetricsOptions`)
   and `NoopMetrics`, and the types `MetricLabels` and `MetricContext`;
 - the errors: `ResizeError`, `ResizeConfigError`, `ResizeSetupError`, `ResizeMediaError`,
@@ -1447,8 +1451,8 @@ Naming it there changes its signature, so its stored previews regenerate.
   `ResizeSecurityError`, and their options `ResizeErrorOptions`;
 - the helpers `formatPictureUrls`, `hasOriginal`,
   `rasterToSharp`, `sharpToRaster`;
-- the hook and pipeline types: `HookName`, `HookFn`, `HookSignatures`, `HookTaps`,
-  `ObserverName`, `Pipeline`, `BeforeStep`, `VariantStep`;
+- the hook and pipeline types: `HookName`, `HookSignatures`, `HookTaps`, `Pipeline`,
+  `BeforeStep`, `VariantStep`;
 - the driver-factory types (how a config section becomes a part): `DriverRegistry`,
   `DriverContext`, `StorageDriver`, `DatabaseDriver`, `DatabaseParts`, `QueueDriver`,
   `QueueDriverContext`, `QueueEntry`, `QueueSection`;
@@ -1519,7 +1523,7 @@ The Resizer puts a guard in front of its sink, and every call goes through it:
 | `resize.upload` | timing | ms of `uploadOriginal()` | `outcome`: `stored` or `rejected`; `format` (stored); `code` (rejected, for a module error) | — |
 | `resize.upload.bytes` | count | the stored original's bytes | `format` | — |
 | `resize.adopt` | timing | ms of `adoptOriginal()` | `outcome`: `adopted` or `rejected`; `format` (adopted); `code` (rejected, for a module error) | — |
-| `resize.variant` | timing | ms of one variant | `pipeline`, `format`, `mode`: `task` or `eager`, `outcome`: `stored`, `duplicate`, `rendered` or `failed`; `code` (failed) | `mediaId`, `identity`, `taskId` (task mode), `rawFormat` (`format: 'unconfigured'`) |
+| `resize.variant` | timing | ms of one variant | `pipeline`, `format`, `mode`: `task` or `inline`, `outcome`: `stored`, `duplicate`, `rendered` or `failed`; `code` (failed) | `mediaId`, `identity`, `taskId` (task mode), `rawFormat` (`format: 'unconfigured'`) |
 | `resize.variant.bytes` | count | the uploaded preview's bytes (stored, duplicate, rendered) | `pipeline`, `format` | — |
 | `resize.task` | timing | ms from the claim to the task's outcome | `queue`, `pipeline`, `outcome`: `completed`, `failed` or `dead`; `code` (failed or dead, for a module error) | `taskId`, `mediaId`, `attempts`, `variants`, `rendered` (on `completed`: the variants this delivery stored), `payloadQueue` (when the task names another queue) |
 | `resize.claim` | timing | ms the worker's loop waited for this task | `queue` | `taskId` |
@@ -2216,7 +2220,7 @@ can reject the method before any result exists.
 
 | `reason` | When | `retryable` |
 |---|---|---|
-| `RESIZE_ENQUEUE_NO_QUEUE` | The Resizer has no task queue (eager only) | `false` |
+| `RESIZE_ENQUEUE_NO_QUEUE` | The Resizer has no task queue (inline only) | `false` |
 | `RESIZE_QUEUE_NOT_SERVED` | The Resizer's task queue does not serve the call's `queue`: a name it has no queue for (in a framework app or a `createResizer` config, one that `queues` does not define; for `SqsTaskQueue`, one without a URL), or a name whose backend's optional SDK is not installed in this process (the message names the package). Nothing is queued: it is reported before any gate lock or `add()` | `false` |
 | `RESIZE_ENQUEUE_VARIANT_CONFLICT` |  Two payloads claim the same identity with different recipes or revisions. Reload current media and inspect worker versions. | `true` |
 | `RESIZE_TASK_IN_FLIGHT` | A task queue with `gatesByTask` (Mongo): a task of this Resizer, media, pipeline and queue is active, or a dead one is cooling down, and does not hold these variants | `true`: call again after it ends |
@@ -2236,13 +2240,13 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_APP_NOT_INITIALIZED` | — | A `FrameworkResizer` (or another part from `…/framework.js`) read the framework app before the `Server` was constructed — construct the Server before the first call (importing `src/resizer.ts` earlier is fine: it reads nothing until first use); in tests, install a fake app with `setAppInstance` from `@adaptivestone/framework/helpers/appInstance.js` |
 | `RESIZE_CONFIG` | `false` | The default code of a `ResizeConfigError` whose throw names none: a host or driver error. Fix the config. |
 | `RESIZE_CONFIG_COORDINATION_INVALID` | — | From `verify()` or at worker start (reads serve stored previews and queue nothing; queued `ensure()` reports it): `coordination` is not an object, or a value in it is not a positive safe integer (ms; `0` is rejected too, so the cooldown cannot be turned off) — fix the key the message names, or the whole section when the message shows its value (`coordination` in `src/config/resize.ts`, the only file it is read from since it is process-wide, or the `coordination` option) |
-| `RESIZE_CONFIG_FORMATS_INVALID` | — | `formats` in the config is not a list, is empty, holds an id that is blank or not a string, or holds an id with no `encode.formats` entry (`formats [...] have no encode.formats entry`): make it a non-empty list of ids the defaults hold, such as `jpeg`, or add `encode.formats.<id>` for another id (`{}` for the engine's defaults, except `heif` and `heic`: `heic: {}` fails `verify()` because compression is required, while `heic: { compression: 'av1' }` writes). A `jpg` id needs its own `encode.formats.jpg`, and `encode.flatten.formats` must name it or transparent pixels turn black; naming it there changes its signature, so its previews regenerate |
+| `RESIZE_CONFIG_FORMATS_INVALID` | — | A profile format has no `encode.formats` entry (`missing encode.formats entry`): use an ID the defaults hold, such as `jpeg`, or add `encode.formats.<id>` for another ID (`{}` for the engine's defaults, except `heif` and `heic`: `heic: {}` fails `verify()` because compression is required, while `heic: { compression: 'av1' }` writes). A `jpg` id needs its own `encode.formats.jpg`, and `encode.flatten.formats` must name it or transparent pixels turn black; naming it there changes its signature, so its previews regenerate |
 | `RESIZE_CONFIG_INVALID` | `false` | The config is malformed, and the message names the part: a config (or config file) that is not an object, a `storage` section without a driver name, an empty or whitespace-only `rootDir` or `privateRootDir` of local storage (also from `new LocalFsStorage()`, at construction: `''` would resolve to the working directory, and `'.'` says that on purpose; `publicBaseUrl: ''` stays valid), a `storage` or `queues` driver name the Resizer does not have (not `'local'` / `'s3'` or `'database'` / `'sqs'`, nor a name in its `drivers`; checked when the Resizer first reads that section, so for a config file on first use or in `verify()`, and a disabled worker never checks it: it logs a `warn`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1), a `database` section of `createResizer` without driver `'mongo'` (or a registered one), a `'mongo'` `database` section whose `connection` is not a Mongoose connection (`mongoose` itself is refused: pass `mongoose.connection`) or whose `mediaModel` has no `findById` and `findOneAndUpdate` functions, a `'database'` queue in a `createResizer` config without a `database` section, a `queues` map that is not an object of names, a `queues` entry with a blank name or without a `driver`, an SQS entry without `queueUrl`, two SQS entries with the same `queueUrl`, a `queue` that is neither a queue name nor `false`, a process-wide section (`queues`, `worker`, `coordination`) outside `src/config/resize.ts` (in another file, or in the `config` option), a `worker` section that is not an object or whose `enabled` (boolean), `sharpConcurrency` (positive integer) or `sharpCache` (boolean) has the wrong type (each key is optional and defaults), a `worker.stopGraceMs` (or `runWorker`'s `stopGraceMs`) that is not a non-negative integer of at most 2147483647, an unknown `worker` key (e.g. a misspelled `sharpConcurency`), an `engine` or `decoders` key in a config (each is an option, in code), or image settings of the wrong type (`upload.verify`, `animated`, `encode.formats`, `encode.flatten`, `encode.sharpen`, `limits`, `concurrency`; `limits.processingTimeoutSeconds` above 3600 too, the longest Sharp accepts), a `cleanup` that is not a boolean (as a config key, or as the option of `new Resizer`, `createResizer` or `new FrameworkResizer`, which throws at construction), a pipeline's `serveStale` that is not a boolean (at construction), or a `stopBeforeTimeoutMs` of `createSqsHandler()` below its least — fix what the message names. A config file fails on first use or `verify()`; a config object passed in code, at construction (a config function: at first use), except an unregistered `queues` or `database` driver name in it and what a driver checks in its own section (the `'mongo'` `connection` and `mediaModel`, say), which are reported on first use or `verify()` (an unregistered `storage` driver in it throws at construction) |
 | `RESIZE_CONFIG_MEDIA_MODEL_MISSING` | — | ``resize config: `mediaModelName` is required``: set it in the host `src/config/resize.ts` (or the `configName` file named in the message). It is thrown when the file is read, so every call fails, `uploadOriginal()` too |
 | `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` | — | `mediaModelName` does not match a registered host model. `FrameworkMediaStore` looks the model up on each use, so `verify()` (which a worker runs at start) and the first call that reads or writes the media model throw it, such as inline `ensure()` or `invalidate()`. `uploadOriginal()` does not use the model and still succeeds — fix the name in the config file the message names |
 | `RESIZE_CONFIG_QUEUE_INVALID` | — | A timing value is invalid. Check the named field on the affected queue and run `verify()` again. |
 | `RESIZE_CONFIG_QUEUE_LEASE_INVALID` | — | See `RESIZE_CONFIG_QUEUE_INVALID`. |
-| `RESIZE_CONFIG_QUEUE_UNKNOWN` | — | On first use or from `verify()`: the Resizer's queue name (its `queueName` option, or its file's `queue`, or the implied `'default'` when the file sets none) is not an entry of `queues` in `src/config/resize.ts` — add `queues.<name>` (e.g. `queues: { default: { driver: 'database' } }`), set `queue`/`queueName` to a defined name, or `queue: false` (`tasks: false` when the name came from the option) for eager only |
+| `RESIZE_CONFIG_QUEUE_UNKNOWN` | — | On first use or from `verify()`: the Resizer's queue name (its `queueName` option, or its file's `queue`, or the implied `'default'` when the file sets none) is not an entry of `queues` in `src/config/resize.ts` — add `queues.<name>` (e.g. `queues: { default: { driver: 'database' } }`), set `queue`/`queueName` to a defined name, or `queue: false` (`tasks: false` when the name came from the option) for inline-only generation |
 | `RESIZE_CONFIG_REMOVED_KEY` | — | A removed key or an old shape is still in a config (a config file, an environment override, a config passed to `new Resizer`) or in an option (a task queue's `timing`, the `S3Storage` option `publicUrl`, `runResizeWorker({ configName })`), or the worker got its removed `--config` flag: move it to the path the message names. The list is in [Removed keys](./UPGRADING.md#removed-keys). |
 | `RESIZE_CONFIG_STORAGE_MISSING` | — | Add `storage: { driver: 'local', … }` (or `'s3'`, or a driver passed in `drivers`) to the config named in the message (a config file, or the config passed to `createResizer()`), or pass `storage` to `new FrameworkResizer()` or `createResizer()` |
 | `RESIZE_CONFIG_UPLOAD_FORMATS_INVALID` | — | See `RESIZE_CONFIG_UPLOAD_INVALID`. |
@@ -2251,10 +2255,10 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_DECODER_INVALID` | `true` | A `decoders` entry is not a decoder (at construction: it needs a non-empty `formats` list and `inspect` and `render` functions), or a decoder broke the contract (its `inspect` result, or a raster whose `data` length does not match its `info`) — fix the decoder |
 | `RESIZE_DECODER_MISSING` | `true` | On a task or from inline `ensure()` (retried): no decoder in this process lists the stored `original.format` and none reads the bytes — pass the decoder in `decoders` in every process (API and worker), or fix an `original.format` that holds an alias of bytes no decoder reads |
 | `RESIZE_DELIVERY_UNSUPPORTED` | — | See the table in [Push delivery (preview)](#troubleshooting). |
-| `RESIZE_DRIVER_CONFLICT` | — | From `new FrameworkResizer()`: every `FrameworkResizer` of the process shares one task queue set, so each must pass the same `drivers.queue` map (the same names, the same driver objects): this one passes another driver, an extra name, or no map where an earlier one passed one (or the reverse). Eager-only Resizers and Resizers with `tasks` in code are compared too; the Resizer's name stays free — pass every `FrameworkResizer` the same `drivers.queue` (e.g. one shared object). A host that passes no `drivers` anywhere is unaffected, and storage drivers may differ per Resizer |
+| `RESIZE_DRIVER_CONFLICT` | — | From `new FrameworkResizer()`: every `FrameworkResizer` of the process shares one task queue set, so each must pass the same `drivers.queue` map (the same names, the same driver objects): this one passes another driver, an extra name, or no map where an earlier one passed one (or the reverse). Resizers without a queue and Resizers with `tasks` in code are compared too; the Resizer's name stays free — pass every `FrameworkResizer` the same `drivers.queue` (e.g. one shared object). A host that passes no `drivers` anywhere is unaffected, and storage drivers may differ per Resizer |
 | `RESIZE_DRIVER_INVALID` | — | At construction (the Resizer's name stays free): the `drivers` option is not an object, has a kind other than `storage`, `database` or `queue`, or an entry has no `fromConfig` function (a queue driver's `backendOf` and `validate` must be functions when given) — the message names `drivers.<kind>.<name>`. On first use: a driver's `fromConfig` returned something that is not the part (a storage needs `upload`, `download`, `publicUrl`; a media store `loadMedia`, `commit`, `commit`; a task queue the five required methods and every name of its entries), or a `RoutingTaskQueue` builder resolved something that is not a task queue — fix the driver |
 | `RESIZE_DUPLICATE_RESIZER` | — | From a constructor, `a Resizer named '…' already exists`: each name is constructed once per process — import the single construction site; elsewhere `getResizer(name)`. A test runner that evaluates `src/resizer.ts` twice: see [Tests that evaluate `src/resizer.ts` twice](#tests-that-evaluate-srcresizerts-twice). At worker start, "the `resizers` list names '…' twice": two different Resizers in `runWorker({ resizers })` share a name, so tasks could reach only one — give each its own name |
-| `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | From `verify()` or at worker start: a format in `formats`, or an `encode.formats` entry the host wrote or changed, is not in `engine.formats` (a package default outside `formats` that the host left alone is not checked) — remove it, use an id the message lists (ids are matched exactly: `jpg`, not `JPG`), or, for a custom engine, list it in `formats`. An API process that calls `verify()` needs the worker's `engine` too |
+| `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | When a profile format is not in `engine.formats`, including at `verify()` or worker start — use an ID in `engine.formats` exactly as listed, or, for a custom engine, add it to that list. An API process that calls `verify()` needs the worker's `engine` too |
 | `RESIZE_ENGINE_INVALID` | `true` | The `engine` option is not an image engine (at construction: it needs `id`, `formats`, `animatedFormats`, `resize` and `encode`), or an engine broke the contract (a resize result of another size, an animation frame with another channel count, an encode result without `data`, `contentType` or a size, with empty `data`, a `contentType` that is not `image/…`, a size other than its raster's, or a `format` that is not a file extension) — fix the engine |
 | `RESIZE_ENQUEUE_CONFIRM_FAILED` | — | See [Dispatch issues](#dispatch-issues). |
 | `RESIZE_ENQUEUE_LOCK_CONTENDED` | — | In Dispatch issues, on a task queue without `gatesByTask` (SQS): the gate lock of this Resizer, media, pipeline and queue is held — a task of theirs is queued, running or waiting for a retry, a dead one's `coordination.cooldownMs` runs, or an add that threw or was not confirmed keeps the lock for one lease (at most `coordination.gateTtlMs`). SQS cannot report which variants that task holds, so none is accepted — call queued `ensure()` again after the task ends (a read after it ends queues them too) |
@@ -2271,7 +2275,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_FS_REF_INVALID` | `false` | See `RESIZE_S3_BUCKET_NOT_ALLOWED`. |
 | `RESIZE_FS_VISIBILITY_INVALID` | `false` | `LocalFsStorage.upload` got a `visibility` other than `'public'` or `'private'`: pass one of those. |
 | `RESIZE_GENERATE_FAILED` | `true` | Default code for a rendering error with no more specific code. Inspect the cause and the individual entries from `ensure`. |
-| `RESIZE_LOCKS_REQUIRED` | — | From `verify()` or at worker start (reads serve stored previews and queue nothing; queued `ensure()` reports it): a Resizer whose task queue has no `gatesByTask` (e.g. `SqsTaskQueue`) has no `locks`, and it takes one gate lock per media, pipeline, queue and canonical payload — spread `mongoParts(connection, { mediaModel })` (its `locks`) or pass a `LockStore`, or drop `tasks` for an eager-only Resizer. `MongoTaskQueue` needs no `locks`; a `FrameworkResizer` builds `FrameworkLockStore` itself beside a task queue without `gatesByTask` (the SQS driver, or a custom queue without the flag). On a `RoutingTaskQueue` the need is per queue name: `verify()` rejects only when the Resizer's own queue is on a backend without `gatesByTask`, the worker only for such a queue it consumes, and a call on such a name queues nothing (the queued `ensure()` issue `RESIZE_ENQUEUE_LOCK_FAILED` with `causeCode: 'RESIZE_LOCKS_REQUIRED'`) |
+| `RESIZE_LOCKS_REQUIRED` | — | From `verify()` or at worker start (reads serve stored previews and queue nothing; queued `ensure()` reports it): a Resizer whose task queue has no `gatesByTask` (e.g. `SqsTaskQueue`) has no `locks`, and it takes one gate lock per media, pipeline, queue and canonical payload — spread `mongoParts(connection, { mediaModel })` (its `locks`) or pass a `LockStore`, or drop `tasks` for an inline-only Resizer. `MongoTaskQueue` needs no `locks`; a `FrameworkResizer` builds `FrameworkLockStore` itself beside a task queue without `gatesByTask` (the SQS driver, or a custom queue without the flag). On a `RoutingTaskQueue` the need is per queue name: `verify()` rejects only when the Resizer's own queue is on a backend without `gatesByTask`, the worker only for such a queue it consumes, and a call on such a name queues nothing (the queued `ensure()` issue `RESIZE_ENQUEUE_LOCK_FAILED` with `causeCode: 'RESIZE_LOCKS_REQUIRED'`) |
 | `RESIZE_MEDIA` | `true` | The default code of a `ResizeMediaError` whose throw names none. It comes from a host's or a custom driver's code: read its message. |
 | `RESIZE_MEDIA_COMMIT_MISSING` | — | Every media store needs `loadMedia`, `commit` and `invalidatePreviews`. The `revoke` and `drainCleanup` methods also require `pendingCleanup` and `acknowledgeCleanup`. Use the current Mongo driver or implement the [storage contract](./docs/0.6-storage.md). |
 | `RESIZE_MEDIA_COMMIT_RESULT_INVALID` | `false` | The store returned a malformed commit result or omitted a committed row. Return the full batch and the removed rows. |
@@ -2383,7 +2387,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | previews never appear | the worker process isn't running, or `worker.enabled` is `false` in that process (it logs the `warn` `resize worker disabled — this process consumes no tasks; …`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1) |
 | `resize worker: no Resizer has a task queue (eager-only wiring)` | this process consumes nothing: the same mistake as a disabled worker, with the same result (an `error` line, and the command resolves `false`) — set `queue` and `queues`, or do not run a worker |
 | a deleted preview is still served by the CDN | every public object `S3Storage` uploads is cached for a year by default (`immutable`; see `cacheControl` under `S3Storage` in [Drivers](#drivers)): purge the CDN path (browsers that already have it may keep it until it expires) |
-| first read of a new size is slow to fill | lazy mode working as designed — call queued `ensure()` at upload if it matters |
+| first read of a new size is slow to fill | `readAndQueue()` queues missing previews. Call queued `ensure()` at upload to request them earlier |
 
 
 ## Development

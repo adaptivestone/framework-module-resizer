@@ -38,8 +38,8 @@ const bytes = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  small: { geometry: { mode: 'width', width: 8 }, formats: ['webp'] },
-  large: { geometry: { mode: 'width', width: 16 }, formats: ['webp'] },
+  small: { geometry: { mode: 'inside', width: 8 }, formats: ['webp'] },
+  large: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] },
 } as const satisfies ProfileCatalog;
 const timing = { idlePollMs: 5, leaseMs: 5000 };
 let server: MongoMemoryServer;
@@ -97,7 +97,6 @@ function install(
     getConfig: (name: string) =>
       configs[name] ??
       makeResizeConfig({
-        formats: ['webp'],
         worker: { enabled: true },
         queues: {
           default: { driver: 'database', ...timing },

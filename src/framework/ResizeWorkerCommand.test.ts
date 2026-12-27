@@ -54,7 +54,7 @@ describe('ResizeWorker CLI contract', () => {
     });
   }
 
-  test('run() resolves false for eager-only wiring', async () => {
+  test('run() resolves false for inline-only wiring', async () => {
     setAppInstance({
       getConfig: () => makeResizeConfig({ worker: { enabled: true } }),
       getModel: () => ({}),

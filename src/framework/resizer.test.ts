@@ -106,7 +106,7 @@ afterEach(() => {
   resetAppInstance();
 });
 
-test('fills config, logger, events and the media store from the app; an eager-only Resizer has no lock store', async () => {
+test('fills config, logger, events and the media store from the app; an inline-only Resizer has no lock store', async () => {
   const { asked, logger, events } = installApp();
   const seen: unknown[] = [];
   const emitted: unknown[][] = [];
@@ -119,10 +119,10 @@ test('fills config, logger, events and the media store from the app; an eager-on
   const r = new FrameworkResizer({ storage });
   r.logger.info('hello');
   assert.deepEqual(seen, ['hello']); // the app logger, resolved at call time
-  assert.deepEqual(r.config.formats, ['jpeg', 'webp', 'avif']);
+  assert.deepEqual(r.config.upload.formats, defaultResizeConfig.upload.formats);
   assert.ok(r.media instanceof FrameworkMediaStore);
   await r.ready();
-  assert.equal(r.tasks, undefined); // no `queues`: eager only
+  assert.equal(r.tasks, undefined); // no `queues`: inline only
   assert.equal(r.locks, undefined);
   await r.media.loadMedia('m1');
   assert.deepEqual(asked, ['File']);
@@ -137,7 +137,7 @@ test('fills config, logger, events and the media store from the app; an eager-on
     attempts: 1,
   };
   await processorOf(r).notify('completed', done);
-  assert.deepEqual(emitted, [['resize:afterTaskComplete', done, {}]]);
+  assert.deepEqual(emitted, [['resize:afterTaskComplete', done]]);
 });
 
 test('the default sink of a FrameworkResizer writes no debug lines', () => {
@@ -683,7 +683,7 @@ test("a config file's cleanup reaches the Resizer config", async () => {
 test('configName selects the config file, including its media model', async () => {
   const { asked } = installApp({
     resizeListings: makeResizeConfig({
-      formats: ['webp'],
+      upload: { formats: ['webp'] },
       mediaModelName: 'Photo',
     }),
   });
@@ -693,8 +693,11 @@ test('configName selects the config file, including its media model', async () =
     storage,
   });
   const media = new FrameworkResizer({ storage });
-  assert.deepEqual(listings.config.formats, ['webp']);
-  assert.deepEqual(media.config.formats, ['jpeg', 'webp', 'avif']);
+  assert.deepEqual(listings.config.upload.formats, ['webp']);
+  assert.deepEqual(
+    media.config.upload.formats,
+    defaultResizeConfig.upload.formats,
+  );
   await listings.media.loadMedia('m1');
   await media.media.loadMedia('m2');
   assert.deepEqual(asked, ['Photo', 'File']);
@@ -713,7 +716,7 @@ test('explicit options win over the config file', async () => {
   const media = fakeMedia();
   const locks = memoryLocks();
   const tasks = new MemoryTaskQueue();
-  const config = makeResizeConfig({ formats: ['avif'] });
+  const config = makeResizeConfig({ upload: { formats: ['avif'] } });
   const r = new FrameworkResizer({
     storage,
     tasks,
@@ -723,7 +726,7 @@ test('explicit options win over the config file', async () => {
     media,
     locks,
   });
-  assert.deepEqual(r.config.formats, ['avif']);
+  assert.deepEqual(r.config.upload.formats, ['avif']);
   assert.equal(r.config.encode, config.encode);
   assert.equal(r.logger, logger);
   assert.equal(r.media, media);
@@ -732,7 +735,7 @@ test('explicit options win over the config file', async () => {
   assert.equal(r.tasks, tasks);
 });
 
-test('tasks: false is eager only, even when resize.ts defines queues', async () => {
+test('tasks: false is inline only, even when resize.ts defines queues', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1066,7 +1069,7 @@ test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUE
         },
         logger: { info() {}, warn() {}, error() {} },
       });
-      const resizer = new FrameworkResizer({profiles:{card:{geometry:{mode:'width',width:10},formats:['webp']}}});
+      const resizer = new FrameworkResizer({profiles:{card:{geometry:{mode:'inside',width:10},formats:['webp']}}});
       const { demand } = await resizer.readAndQueue({ id:'m1', original:{storageRef:'key',sourceRevision:'a'}, previews:[] },['card'],'bulk');
       console.log(JSON.stringify({
         demand,
@@ -1138,7 +1141,7 @@ test("a file without queue uses 'default'; without a 'default' entry that is RES
     () => listings.ready(),
     configError(
       'RESIZE_CONFIG_QUEUE_UNKNOWN',
-      "resize config: Resizer 'listings' queues to 'nope', which `queues` in src/config/resize.ts does not define — add queues.nope, set `queue` to a defined name, or queue: false for eager only",
+      "resize config: Resizer 'listings' queues to 'nope', which `queues` in src/config/resize.ts does not define — add queues.nope, set `queue` to a defined name, or queue: false for inline only",
     ),
   );
   // A name from the `queueName` option: the fix names the option (it wins over the file).
@@ -1150,7 +1153,7 @@ test("a file without queue uses 'default'; without a 'default' entry that is RES
     () => byOption.ready(),
     configError(
       'RESIZE_CONFIG_QUEUE_UNKNOWN',
-      "resize config: Resizer 'byOption' queues to 'nope', which `queues` in src/config/resize.ts does not define — add queues.nope, set `queueName` to a defined name, or pass tasks: false for eager only",
+      "resize config: Resizer 'byOption' queues to 'nope', which `queues` in src/config/resize.ts does not define — add queues.nope, set `queueName` to a defined name, or pass tasks: false for inline only",
     ),
   );
   resetResizerForTests();
@@ -1168,7 +1171,7 @@ test("a file without queue uses 'default'; without a 'default' entry that is RES
     () => implied.verify(),
     configError(
       'RESIZE_CONFIG_QUEUE_UNKNOWN',
-      `resize config: Resizer 'default' queues to 'default' (the default when src/config/resize.ts ${OVERRIDE} sets no \`queue\`), which \`queues\` in src/config/resize.ts does not define — add queues.default, set \`queue\` to a defined name, or queue: false for eager only`,
+      `resize config: Resizer 'default' queues to 'default' (the default when src/config/resize.ts ${OVERRIDE} sets no \`queue\`), which \`queues\` in src/config/resize.ts does not define — add queues.default, set \`queue\` to a defined name, or queue: false for inline only`,
     ),
   );
   await assert.rejects(
@@ -1198,7 +1201,7 @@ test('a queues entry set to undefined (an environment file removing it) is not d
   );
 });
 
-test('without queues a Resizer is eager only; queue: false is eager only beside queues', async () => {
+test('without queues a Resizer is inline only; queue: false is inline only beside queues', async () => {
   installApp({ resize: makeResizeConfig({ storage: localStorage }) });
   const none = new FrameworkResizer();
   await none.verify();
@@ -1320,7 +1323,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   const r = new FrameworkResizer({
     profiles: {
       ...profiles,
-      large: { geometry: { mode: 'width', width: 20 }, formats: ['webp'] },
+      large: { geometry: { mode: 'inside', width: 20 }, formats: ['webp'] },
     },
     storage: {
       download: async () => red,
@@ -1642,7 +1645,6 @@ test('a partial config file is merged over the package defaults; a complete one 
     resizeWebp: {
       mediaModelName: 'File',
       storage: localStorage,
-      formats: ['webp'],
       encode: { formats: { webp: {} } },
     },
   });
@@ -1652,7 +1654,7 @@ test('a partial config file is merged over the package defaults; a complete one 
     name: 'complete',
     configName: 'resizeComplete',
   });
-  assert.equal(whole.config.formats, complete.formats);
+  assert.equal(whole.config.upload, complete.upload);
   assert.equal(whole.config.encode, complete.encode);
   assert.equal(whole.config.limits, complete.limits);
   // `encode.formats` replaces as a whole: a per-call jpeg is not configured.
@@ -1666,7 +1668,7 @@ test('a partial config file is merged over the package defaults; a complete one 
     webp.config.encode.sharpen,
     defaultResizeConfig.encode.sharpen,
   );
-  await assert.rejects(webp.ready(), { code: 'RESIZE_CONFIG_INVALID' });
+  await assert.rejects(webp.ready(), { code: 'RESIZE_CONFIG_FORMATS_INVALID' });
 });
 
 test('resizer.media is readable before first use, as before', async () => {

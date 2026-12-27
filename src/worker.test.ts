@@ -36,7 +36,7 @@ const source = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  thumb: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
+  thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
   large: {
     geometry: { mode: 'inside', width: 30, height: 30 },
     formats: ['webp'],
@@ -63,7 +63,7 @@ async function world(options: Partial<ResizerOptions> = {}, file?: MediaLike) {
   let uploads = 0;
   const resizer = new Resizer({
     profiles,
-    config: makeImageConfig({ formats: ['webp'] }),
+    config: makeImageConfig(),
     logger,
     storage: {
       download: async () => source,
@@ -256,7 +256,6 @@ test('a source above the decoded pixel limit is dead-lettered without uploading'
   const s = await world({
     tasks,
     config: makeImageConfig({
-      formats: ['webp'],
       limits: { sourcePixels: 100 },
     }),
   });
@@ -304,10 +303,10 @@ test('a final variant failure preserves a successful sibling profile', async () 
     tasks,
     engine,
     profiles: {
-      web: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
-      jpeg: { geometry: { mode: 'width', width: 10 }, formats: ['jpeg'] },
+      web: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
+      jpeg: { geometry: { mode: 'inside', width: 10 }, formats: ['jpeg'] },
     },
-    config: makeImageConfig({ formats: ['webp', 'jpeg'] }),
+    config: makeImageConfig(),
   });
   await s.resizer.ensure('m1', ['web', 'jpeg'], { mode: 'queue' });
   await rendered(s.resizer, tasks);
@@ -426,7 +425,7 @@ test('listing one instance twice starts only one consumer', async () => {
   );
 });
 
-test('eager-only Resizers have no work to consume', async () => {
+test('inline-only Resizers have no work to consume', async () => {
   const s = await world({ tasks: undefined });
   // world supplies a task queue unless the property is explicitly overridden.
   const eager = new Resizer({

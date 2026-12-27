@@ -17,13 +17,13 @@ import sharp, {
   type OutputInfo,
   type OutputOptions,
 } from 'sharp';
+import { Catalog } from '../src/catalog.ts';
 import defaultResizeConfig from '../src/config/resize.ts';
 import { SharpEngine } from '../src/engines/sharp.ts';
 import { runBounded } from '../src/helpers/concurrency.ts';
 import { Resizer, type ResizeStorage } from '../src/index.ts';
 import { PipelineRegistry } from '../src/pipelines.ts';
 import { planRules, planVariants, type SizePlan } from '../src/plan.ts';
-import { Profiles } from '../src/profiles.ts';
 import { docMedia } from '../src/testHelpers/fakes.ts';
 import type {
   MediaLike,
@@ -37,7 +37,7 @@ const SOURCE_WIDTH = 6000;
 const SOURCE_HEIGHT = 4000;
 const SIZES = [
   { mode: 'inside', width: 2000, height: 1200 },
-  { mode: 'width', width: 620 },
+  { mode: 'inside', width: 620 },
   { mode: 'cover', width: 300, height: 300 },
 ] as const;
 function definitions(
@@ -54,7 +54,7 @@ function definitions(
 
 function compiled(formats: PreviewFormat[]) {
   const spec = definitions(formats);
-  return new Profiles(
+  return new Catalog(
     spec,
     config,
     new PipelineRegistry({ default: {} }),
@@ -149,8 +149,7 @@ async function oldPerVariant(
   });
   let bytes = 0;
   await runBounded(variants, concurrency, undefined, async (v) => {
-    const width = 'width' in v.geometry ? v.geometry.width : undefined;
-    const height = 'height' in v.geometry ? v.geometry.height : undefined;
+    const { width, height } = v.geometry;
     const inside = v.geometry.mode === 'inside';
     let img = base
       .clone()
@@ -164,7 +163,7 @@ async function oldPerVariant(
       )
       .toColorspace('srgb');
     const s = config.encode.sharpen;
-    if (s && (inside ? s.fit : s.cover)) {
+    if (s !== false && s[v.geometry.mode]) {
       img = img.sharpen();
     }
     const data = await img

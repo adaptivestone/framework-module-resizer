@@ -194,7 +194,7 @@ ${AGENTS_END}
 interface FileSpec {
   target: string; // host-relative path
   template: string; // template file name (in ./templates)
-  transform?: (content: string) => string; // optional post-read edit
+  transform?: (content: string) => string | Promise<string>; // optional post-read edit
 }
 
 /** Templates resolve relative to THIS file → works in src (tests) and dist (postBuild copy). */
@@ -216,19 +216,18 @@ async function fileExists(abs: string): Promise<boolean> {
 }
 
 /**
- * The files a run emits, given the flags. Eager mode drops the model + command shims and the
- * config's `queue`, `queues` and `worker`; the construction site is the same in both modes (the
+ * The files a run emits, given the flags. Inline mode drops the model + command shims and the
+ * config's `queues` and `worker`, setting `queue: false`; the construction site is the same in both modes (the
  * config holds the drivers).
  */
-function planFiles(opts: { eject: boolean; eager: boolean }): FileSpec[] {
+function planFiles(opts: { eject: boolean; inline: boolean }): FileSpec[] {
   const resizer: FileSpec = { target: RESIZER, template: 'resizer.ts.tpl' };
   const config: FileSpec = {
     target: CONFIG,
-    template: opts.eager
-      ? 'resize.config.eager.ts.tpl'
-      : 'resize.config.ts.tpl',
+    template: 'resize.config.ts.tpl',
+    transform: (content) => renderConfig(content, opts.inline),
   };
-  if (opts.eager) {
+  if (opts.inline) {
     return [resizer, config];
   }
   const model: FileSpec = {
@@ -242,6 +241,22 @@ function planFiles(opts: { eject: boolean; eager: boolean }): FileSpec[] {
     template: 'ResizeWorker.command.ts.tpl',
   };
   return [resizer, model, command, config];
+}
+
+/** Render the shared config with or without its queue and worker sections. */
+async function renderConfig(content: string, inline: boolean): Promise<string> {
+  if (
+    !content.includes('{{workerImport}}') ||
+    !content.includes('{{queueConfig}}')
+  ) {
+    throw new Error('the config template is missing its queue placeholders');
+  }
+  const queueConfig = inline
+    ? "  // Generate previews with ensure(..., { mode: 'inline' }).\n  queue: false,\n"
+    : await readTemplate('resize.config.queue.ts.tpl');
+  return content
+    .replace('{{workerImport}}', inline ? '' : '  defaultWorkerOptions,\n')
+    .replace('{{queueConfig}}', queueConfig);
 }
 
 // One column wider than the longest status, `exists (skipped)`, so a space always follows it.
@@ -262,7 +277,7 @@ async function writeFiles(
     }
     let content = await readTemplate(spec.template);
     if (spec.transform) {
-      content = spec.transform(content);
+      content = await spec.transform(content);
     }
     await mkdir(dirname(dest), { recursive: true });
     await writeFile(dest, content);
@@ -279,14 +294,14 @@ interface CheckItem {
 }
 
 /** Check mode (CI-gatable): verify the shims exist + reference the module. NEVER writes. */
-async function checkFiles(root: string, eager: boolean): Promise<number> {
+async function checkFiles(root: string, inline: boolean): Promise<number> {
   const items: CheckItem[] = [
     {
       target: RESIZER,
       validate: (c) => RESIZER_MARKERS.some((marker) => c.includes(marker)),
     },
   ];
-  if (!eager) {
+  if (!inline) {
     items.push(
       {
         target: MODEL,
@@ -419,7 +434,7 @@ const NEXT_COMMON = `  1. src/config/resize.ts: set mediaModelName to your media
      (guide: "Serve local files"). Serve only that folder, never var/ itself.
      Set RESIZE_PUBLIC_BASE_URL in every deployed environment: unset, previews get localhost URLs.`;
 
-const NEXT_EAGER = `
+const NEXT_INLINE = `
 Done. Next:
 ${NEXT_COMMON}
   4. Import src/resizer.ts where you need the Resizer, and call await resizer.ensure(String(file.id), ['thumb'], { mode: 'inline' }) after saving the original.`;
@@ -427,8 +442,9 @@ ${NEXT_COMMON}
 const QUEUE_WRITTEN = `\`queues\` in src/config/resize.ts defines the 'default' queue: driver 'database' needs no Lock
      model; a queue on driver 'sqs' needs the framework's Lock indexes instead.`;
 
-// A config this run kept can be an eager one, which holds no queue.
-const QUEUE_KEPT = `src/config/resize.ts was kept: if it has no \`queues\`, add queues: { default: { driver: 'database' } } and queue: 'default'.
+// A config this run kept may have no queue.
+const QUEUE_KEPT = `src/config/resize.ts was kept: if it has no \`queues\`, add queues: { default: { driver: 'database' } }.
+     Set queue: 'default' in place of queue: false, or add the key if absent.
      Driver 'database' needs no Lock model; a queue on driver 'sqs' needs the framework's Lock indexes instead.`;
 
 const nextQueued = (configWritten: boolean): string => `
@@ -459,7 +475,7 @@ Options:
                are not in the old shape: no top-level \`queue\` object; only full-line //
                comments are skipped); exit 1 on missing/drift (no writes)
   --eject      write the FULL editable model instead of the shim (custom fields/indexes)
-  --eager      eager-mode hosts: emit only src/resizer.ts + src/config/resize.ts (local storage, no queue)
+  --inline     emit only src/resizer.ts + src/config/resize.ts (no queue or worker)
   --force      overwrite existing files (default: never overwrite)
   --agents <m> host pointer to the shipped AGENTS.md: agents (default: append to the host
                AGENTS.md, create if missing), claude (CLAUDE.md), print (stdout only), skip.
@@ -479,7 +495,7 @@ export async function runScaffold(
   let values: {
     check?: boolean;
     eject?: boolean;
-    eager?: boolean;
+    inline?: boolean;
     force?: boolean;
     out?: string;
     help?: boolean;
@@ -492,7 +508,7 @@ export async function runScaffold(
       options: {
         check: { type: 'boolean', default: false },
         eject: { type: 'boolean', default: false },
-        eager: { type: 'boolean', default: false },
+        inline: { type: 'boolean', default: false },
         force: { type: 'boolean', default: false },
         out: { type: 'string' },
         help: { type: 'boolean', default: false },
@@ -501,13 +517,23 @@ export async function runScaffold(
     }));
   } catch (err) {
     console.log(USAGE);
-    console.error(`\nresize-scaffold: ${(err as Error).message}`);
+    const message = argv.includes('--eager')
+      ? '--eager was renamed to --inline'
+      : (err as Error).message;
+    console.error(`\nresize-scaffold: ${message}`);
     return 1;
   }
 
   if (values.help) {
     console.log(USAGE);
     return 0;
+  }
+
+  if (values.inline && values.eject) {
+    console.error(
+      '\nresize-scaffold: --inline and --eject cannot be used together',
+    );
+    return 1;
   }
 
   const agents = values.agents as string;
@@ -523,12 +549,12 @@ export async function runScaffold(
   const root = values.out ? resolve(cwd, values.out) : cwd;
 
   if (values.check) {
-    return checkFiles(root, Boolean(values.eager));
+    return checkFiles(root, Boolean(values.inline));
   }
 
   const specs = planFiles({
     eject: Boolean(values.eject),
-    eager: Boolean(values.eager),
+    inline: Boolean(values.inline),
   });
   // Asked before writeFiles, which would make the config exist either way.
   const writesConfig =
@@ -551,7 +577,7 @@ export async function runScaffold(
     );
     return 1;
   }
-  console.log(values.eager ? NEXT_EAGER : nextQueued(writesConfig));
+  console.log(values.inline ? NEXT_INLINE : nextQueued(writesConfig));
   return 0;
 }
 

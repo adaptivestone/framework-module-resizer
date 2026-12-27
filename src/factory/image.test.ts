@@ -13,7 +13,7 @@ test("a complete config comes back deep-equal, with the host's own objects", () 
   assert.deepEqual(merged, config);
   // Nothing needed a default, so the host's object itself comes back.
   assert.strictEqual(merged, config);
-  assert.strictEqual(merged.formats, config.formats);
+  assert.strictEqual(merged.upload, config.upload);
   assert.strictEqual(merged.encode, config.encode);
   assert.strictEqual(merged.limits, config.limits);
 });
@@ -36,10 +36,13 @@ test('encode.formats is replaced as a whole', () => {
 });
 
 test('objects merge key by key; arrays replace; undefined takes the default', () => {
-  const formatsOnly = merge({ formats: ['webp'] });
-  assert.deepEqual(formatsOnly.formats, ['webp']);
-  assert.deepEqual(formatsOnly.limits, defaultResizeConfig.limits);
-  assert.deepEqual(formatsOnly, { ...defaultResizeConfig, formats: ['webp'] });
+  const uploadOnly = merge({ upload: { formats: ['webp'] } });
+  assert.deepEqual(uploadOnly.upload.formats, ['webp']);
+  assert.deepEqual(uploadOnly.limits, defaultResizeConfig.limits);
+  assert.deepEqual(uploadOnly, {
+    ...defaultResizeConfig,
+    upload: { ...defaultResizeConfig.upload, formats: ['webp'] },
+  });
 
   const limits = merge({ limits: { sourcePixels: 1 } }).limits;
   assert.deepEqual(limits, { ...defaultResizeConfig.limits, sourcePixels: 1 });
@@ -59,7 +62,7 @@ test('objects merge key by key; arrays replace; undefined takes the default', ()
 
 test('the result shares no object with the defaults', () => {
   const before = structuredClone(defaultResizeConfig);
-  const merged = merge({ formats: ['webp'] });
+  const merged = merge({ upload: { formats: ['webp'] } });
   merged.limits.sourcePixels = 1;
   merged.encode.formats.jpeg.quality = 1;
   merged.upload.formats.push('tiff');

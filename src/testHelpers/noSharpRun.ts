@@ -31,7 +31,6 @@ import type { DecoderSet } from '../decoderSet.ts';
 import { HookBus } from '../hooks.ts';
 import { PipelineRegistry } from '../pipelines.ts';
 import { Processor, type ProcessorDeps } from '../processor.ts';
-import { Profiles } from '../profiles.ts';
 import type { MediaLike, Preview, ResizeLogger } from '../types.d.ts';
 import { FakePngDecoder } from './fakeDecoder.ts';
 import { decodePng, encodePng, FakeEngine } from './fakeEngine.ts';
@@ -95,14 +94,14 @@ function processorOn(
   };
   const store = docMedia(new Map([['m1', media]]));
   const engine = new FakeEngine();
-  const config = makeImageConfig({ formats: ['jpeg', 'webp'], ...opts.config });
+  const config = makeImageConfig(opts.config);
   const decoder = opts.decoder ?? new FakePngDecoder();
   const registry = new PipelineRegistry(pipelines);
   const pipeline = Object.keys(pipelines)[0];
   const formats = ['jpeg', 'webp'];
-  const profiles = new Profiles(
+  const profiles = new Catalog(
     {
-      small: { pipeline, formats, geometry: { mode: 'width', width: 32 } },
+      small: { pipeline, formats, geometry: { mode: 'inside', width: 32 } },
       thumb: {
         pipeline,
         formats,
@@ -116,7 +115,7 @@ function processorOn(
       short: {
         pipeline,
         formats: ['webp'],
-        geometry: { mode: 'height', height: 24 },
+        geometry: { mode: 'inside', height: 24 },
       },
       natural: {
         pipeline,
@@ -126,7 +125,7 @@ function processorOn(
       large: {
         pipeline,
         formats: ['webp'],
-        geometry: { mode: 'width', width: 128, upscale: true },
+        geometry: { mode: 'inside', width: 128, upscale: true },
       },
       video: {
         pipeline,
@@ -144,7 +143,7 @@ function processorOn(
     engine,
   );
   const deps: ProcessorDeps = {
-    catalog: new Catalog({ profiles }),
+    catalog: profiles,
     media: store,
     storage,
     decoders: {
@@ -242,7 +241,7 @@ const resizes = (engine: FakeEngine) =>
   assert.ok(
     engine.calls.some((c) => c.op === 'encode' && c.background === '#ffffff'),
   );
-  // { fit: true } on a 64×48 source is its own size with no sharpen: no resize at all.
+  // An inside box larger than the 64×48 source keeps its size: no resize or sharpen.
   assert.equal(resizes(engine).length, 2);
   assert.equal(engine.calls.filter((c) => c.op === 'encode').length, 6);
 }

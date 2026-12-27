@@ -414,7 +414,7 @@ describe('NoopMetrics', () => {
     const logger = recordingLogger();
     const resizer = new Resizer({
       profiles: {
-        card: { formats: ['webp'], geometry: { mode: 'width', width: 20 } },
+        card: { formats: ['webp'], geometry: { mode: 'inside', width: 20 } },
       },
       storage: {
         download: async () => Buffer.alloc(0),

@@ -167,7 +167,6 @@ function variantPlan(size: SizePlan, format: string): VariantPlan {
 function encodeOptions(steps: VariantStep[] = []): EncodeOptions {
   return {
     steps,
-    ctx: {},
     encode: config.encode,
     limits,
     engine,
@@ -400,7 +399,7 @@ test('a variantStep owns its memory on a small preview: no slice of the shared p
   assert.equal(neighbour.toString(), 'neighbour');
 });
 
-test('a variantStep sees the variant, media, source and ctx', async () => {
+test('a variant step sees profile data, media and source without internal recipe keys', async () => {
   let meta: Parameters<VariantStep>[1] | undefined;
   const opts = encodeOptions([
     (raster, m) => {
@@ -410,10 +409,11 @@ test('a variantStep sees the variant, media, source and ctx', async () => {
   ]);
   const plan = variantPlan(sizePlan(20, 10), 'webp');
   await encodeVariant(solid(20, 10, [1, 2, 3]), plan, opts);
-  assert.equal(meta?.variant, plan.variant);
+  const { profile, format, geometry } = plan.variant;
+  assert.deepEqual(meta?.variant, { profile, format, geometry });
   assert.equal(meta?.media, opts.media);
   assert.equal(meta?.source, opts.source);
-  assert.equal(meta?.ctx, opts.ctx);
+  assert.ok(meta && !('ctx' in meta));
 });
 
 test('transparency a variantStep adds is flattened on a flattened format', async () => {
@@ -470,7 +470,6 @@ test('a step that resolves with a Sharp instance is told to return its pixels', 
     runBeforeSteps(solid(20, 10, [1, 2, 3]), [lazy], {
       media: { id: 'm1' },
       source: encodeOptions().source,
-      ctx: {},
     }),
     expected('beforeStep'),
   );
@@ -529,7 +528,6 @@ test("Sharp's own { data, info } from a step is read as straight alpha, on both 
     {
       media: { id: 'm1' },
       source: encodeOptions().source,
-      ctx: {},
     },
   );
   // Sharp's flag says premultiplied on these straight bytes: what the core must not believe.
@@ -553,7 +551,6 @@ test("a step that spreads Sharp's info over its own premultiplied bytes is read 
   const out = await runBeforeSteps(solid(20, 10, [1, 2, 3, 255]), [spreads], {
     media: { id: 'm1' },
     source: encodeOptions().source,
-    ctx: {},
   });
   // Not divided: the flag on such a result is not believed, so a step must not build one this way.
   assert.deepEqual(pixelAt(out, 0, 0), [100, 50, 25, 128]);
@@ -568,7 +565,6 @@ test('the flag on a raster a step built itself is still believed', async () => {
   const out = await runBeforeSteps(solid(20, 10, [1, 2, 3, 255]), [marked], {
     media: { id: 'm1' },
     source: encodeOptions().source,
-    ctx: {},
   });
   assertNear(pixelAt(out, 0, 0), [199, 100, 50, 128]);
 });
@@ -647,7 +643,6 @@ test('the step metas carry the stop signal: it aborts at the stop, not when the 
     {
       media: { id: 'm1' },
       source: encodeOptions().source,
-      ctx: {},
       signal: stop.signal,
     },
   );
@@ -684,7 +679,7 @@ test('without a stop signal a step meta has none', async () => {
         return r;
       },
     ],
-    { media: { id: 'm1' }, source: encodeOptions().source, ctx: {} },
+    { media: { id: 'm1' }, source: encodeOptions().source },
   );
   await encodeVariant(
     solid(20, 10, [1, 2, 3]),
@@ -833,7 +828,6 @@ test('a step that resolves with a Buffer is told to return its pixels, not an im
       runBeforeSteps(solid(20, 10, [1, 2, 3]), [step], {
         media: { id: 'm1' },
         source: encodeOptions().source,
-        ctx: {},
       }),
       expected('beforeStep'),
     );
@@ -914,7 +908,6 @@ function stepMeta(source: Partial<SourceInfo> = {}) {
       height: 30,
       ...source,
     },
-    ctx: {},
   };
 }
 

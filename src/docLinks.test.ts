@@ -5,6 +5,7 @@
 // (see RELEASE.md).
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import { test } from 'node:test';
 import { docAnchors, withoutFences } from './testHelpers/docAnchors.ts';
 
@@ -44,11 +45,19 @@ const sourcesOf = (path: string): string[] => {
   return [source.replace(/(?:\.d\.ts|\.js)$/, '.ts'), source];
 };
 
-const relativeLinks = (file: string) => [
-  ...withoutFences(read(file)).matchAll(
-    /\]\((?!https?:|mailto:)(?:\.?\/)?([^)#\s]*)(?:#([^)\s]+))?\)/g,
-  ),
-];
+const relativeLinks = (file: string) =>
+  [
+    ...withoutFences(read(file)).matchAll(
+      /\]\((?!https?:|mailto:)(?:\.?\/)?([^)#\s]*)(?:#([^)\s]+))?\)/g,
+    ),
+  ].map(
+    ([match, path, anchor]) =>
+      [
+        match,
+        path ? posix.join(posix.dirname(file), path) : '',
+        anchor,
+      ] as const,
+  );
 
 test('the slug rule gives the anchors the documents already rely on', () => {
   const readme = docAnchors(read('README.md'));

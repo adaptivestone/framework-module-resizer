@@ -12,15 +12,18 @@ const logger = { info: print, warn: print, error: print };
 const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 5 } });
 const docs = new Map<string, MediaLike>();
 const files = memoryStorage();
-const images = await createResizer({
-  profiles: {
-    thumb: { geometry: { mode: 'width', width: 10 }, formats: ['webp'] },
+const images = await createResizer(
+  {},
+  {
+    profiles: {
+      thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['webp'] },
+    },
+    storage: files.storage,
+    media: docMedia(docs),
+    tasks,
+    logger,
   },
-  storage: files.storage,
-  media: docMedia(docs),
-  queue: tasks,
-  logger,
-});
+);
 const body = await sharp({
   create: { width: 20, height: 20, channels: 3, background: 'red' },
 })

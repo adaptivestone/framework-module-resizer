@@ -251,7 +251,18 @@ test('a pushed serving keeps the start checks: an engine that cannot write a con
   };
   await assert.rejects(
     prepareServing({
-      resizers: [make({ tasks: new PlainTaskQueue(), engine })],
+      resizers: [
+        make({
+          tasks: new PlainTaskQueue(),
+          engine,
+          profiles: {
+            card: {
+              geometry: { mode: 'inside', width: 160 },
+              formats: ['webp'],
+            },
+          },
+        }),
+      ],
       pushed: true,
       logger: silentLogger,
     }),
@@ -348,8 +359,10 @@ const WORDINGS: Wording[] = [
   {
     what: 'no task queue at all',
     run: (opts) => prepareServing({ ...opts, resizers: [make({})] }),
-    worker: ['resize worker: no Resizer has a task queue (eager-only wiring)'],
-    handler: ['resize lambda: no Resizer has a task queue (eager-only wiring)'],
+    worker: ['resize worker: no Resizer has a task queue (inline-only wiring)'],
+    handler: [
+      'resize lambda: no Resizer has a task queue (inline-only wiring)',
+    ],
   },
   {
     what: 'a name no task queue serves',

@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { HookBus } from './hooks.ts';
+import type { LeasedTask, Preview } from './index.ts';
 import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
+
+const task: LeasedTask = {
+  taskId: '1',
+  resizer: 'photos',
+  mediaId: 'm',
+  queue: 'default',
+  pipeline: 'default',
+  attempts: 1,
+  previews: [],
+};
+const preview: Preview = {
+  storageRef: 'thumb',
+  sizeKey: '@thumb',
+  format: 'webp',
+  contentType: 'image/webp',
+};
 
 // A recording logger (logger.error pushes to `errors`) and event bus (emit pushes to `emitted`,
 // or throws when emitThrows).
@@ -49,9 +66,9 @@ describe('taps', () => {
     // The seeded array is copied: changing it later does not add a tap.
     seeded.push(tap('late'));
     bus.add('onPreviewGenerated', tap('c'));
-    await bus.runObservers('onPreviewGenerated', [], {});
+    await bus.runObservers('onPreviewGenerated', preview);
     assert.deepEqual(calls, ['a', 'b', 'c']);
-    await bus.runObservers('onPreviewReplaced', [], {});
+    await bus.runObservers('onPreviewReplaced', preview);
     assert.deepEqual(calls, ['a', 'b', 'c', 'single']);
   });
 });
@@ -68,7 +85,7 @@ describe('runObservers', () => {
     bus.add('afterTaskComplete', () => {
       order.push(2);
     });
-    await bus.runObservers('afterTaskComplete', {}, {});
+    await bus.runObservers('afterTaskComplete', task);
     assert.deepEqual(order, [1, 2]);
   });
 
@@ -82,7 +99,7 @@ describe('runObservers', () => {
     bus.add('onTaskFailed', () => {
       seen.push('second');
     });
-    await bus.runObservers('onTaskFailed', {}, new Error('x'), {});
+    await bus.runObservers('onTaskFailed', task, new Error('x'));
     assert.deepEqual(seen, ['second']);
     assert.equal(errors.length, 1);
     assert.match(String(errors[0][0]), /onTaskFailed/);
@@ -95,13 +112,9 @@ describe('runObservers', () => {
     bus.add('onPreviewGenerated', () => {
       emittedLenWhenTapRan = emitted.length;
     });
-    await bus.runObservers('onPreviewGenerated', 'preview-arg', {});
+    await bus.runObservers('onPreviewGenerated', preview);
     assert.equal(emittedLenWhenTapRan, 1); // the emit already happened before the tap
-    assert.deepEqual(emitted[0], [
-      'resize:onPreviewGenerated',
-      'preview-arg',
-      {},
-    ]);
+    assert.deepEqual(emitted[0], ['resize:onPreviewGenerated', preview]);
   });
 
   test('a missing event bus is fine — taps still run', async () => {
@@ -111,7 +124,7 @@ describe('runObservers', () => {
     bus.add('afterTaskComplete', () => {
       seen.push('ran');
     });
-    await bus.runObservers('afterTaskComplete', {}, {});
+    await bus.runObservers('afterTaskComplete', task);
     assert.deepEqual(seen, ['ran']);
   });
 
@@ -122,7 +135,7 @@ describe('runObservers', () => {
     bus.add('onTaskDeadLettered', () => {
       seen.push('ran');
     });
-    await bus.runObservers('onTaskDeadLettered', {}, new Error('x'), {});
+    await bus.runObservers('onTaskDeadLettered', task, new Error('x'));
     assert.deepEqual(seen, ['ran']);
     assert.equal(errors.length, 1);
     assert.match(String(errors[0][0]), /onTaskDeadLettered/);

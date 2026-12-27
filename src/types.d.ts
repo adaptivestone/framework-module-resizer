@@ -4,7 +4,7 @@
 // runtime imports. Source-coupled types live in src/contracts/: the driver contracts
 // (ResizeStorage, MediaStore, LockStore, TaskQueue) and the pipeline and hook types that
 // reference them or sharp (Pipeline, BeforeStep, VariantStep, HookName, HookSignatures,
-// HookTaps, HookFn). ResizerOptions stays beside the Resizer in resizer.ts.
+// HookTaps). ResizerOptions stays beside the Resizer in resizer.ts.
 
 // Recursive partial for environment-specific config overrides. Arrays stay whole because
 // the framework replaces them while merging resize.ts with resize.<NODE_ENV>.ts. Objects are
@@ -144,15 +144,12 @@ export interface MediaInput {
   previews?: readonly { [K in keyof Preview]?: Preview[K] | null }[] | null;
 }
 
-export type ProfileGeometry =
-  | {
-      mode: 'inside' | 'cover';
-      width: number;
-      height: number;
-      upscale?: boolean;
-    }
-  | { mode: 'width'; width: number; upscale?: boolean }
-  | { mode: 'height'; height: number; upscale?: boolean };
+/** cover crops to a rectangle. inside preserves the whole image within one or both bounds. */
+export type ProfileGeometry = { upscale?: boolean } & (
+  | { mode: 'cover'; width: number; height: number }
+  | { mode: 'inside'; width: number; height?: number }
+  | { mode: 'inside'; width?: number; height: number }
+);
 
 export interface ResizeProfile {
   geometry: ProfileGeometry;
@@ -194,23 +191,21 @@ export type ProfileResult<Name extends string = string> = {
     }
 );
 
-interface ProfileTarget {
+/** Only profile data is exposed to a pixel step. Storage and queue keys stay internal. */
+export interface ProfileVariant {
+  readonly profile: string;
+  readonly format: PreviewFormat;
+  readonly geometry: Readonly<ProfileGeometry>;
+}
+
+/** A task names a compiled profile. The worker supplies geometry from its catalog. */
+export interface MissingPreview {
   profile: string;
   sizeKey: string;
   format: PreviewFormat;
   recipe: string;
-}
-
-/** A task names a compiled profile. The worker supplies geometry from its catalog. */
-export interface MissingPreview extends ProfileTarget {
   sourceRevision: string;
   generation: string;
-}
-
-/** The profile metadata available to a pipeline step. */
-export interface ProfileVariant extends ProfileTarget {
-  profileStamp: string;
-  geometry: ProfileGeometry;
 }
 
 export interface EnqueueReceipt {
@@ -269,14 +264,13 @@ export interface ResizeLimits {
   inputPixels: number; // default 268402689 — sharp limitInputPixels (decoder bomb guard)
   sourcePixels: number; // default 50_000_000 — rejected BEFORE decode (width*height*frames)
   sourceBytes: number; // default 268_435_456 — largest original a worker or adoptOriginal() reads into memory
-  resultDimension: number; // default 5000 — clamp on the cover branch
+  resultDimension: number; // default 5000 — cap on each output dimension
   animationFrames: number; // default 64 — cap decoded frames (animation-bomb guard)
   processingTimeoutSeconds: number; // default 30, at most 3600 — timeout per decode, resize and encode operation, also on a variantStep's rasterToSharp chain from a raster the module handed over or made from one through sharpToRaster (one read back from a .clone() has none)
   failOn: ResizeFailOn; // default 'error' — a source refused at this level is RESIZE_SOURCE_DAMAGED; not signed
 }
 
 export interface ResizeConfig {
-  formats: PreviewFormat[]; // engine verification defaults when no profiles are supplied, e.g. ['jpeg','webp','avif']
   upload: {
     maxBytes: number;
     formats: OriginalFormat[];
@@ -288,7 +282,7 @@ export interface ResizeConfig {
   // with additional codecs can configure them without a module code change.
   encode: {
     formats: Record<string, Record<string, unknown>>;
-    sharpen: { cover: boolean; fit: boolean } | false;
+    sharpen: Record<ProfileGeometry['mode'], boolean> | false;
     flatten: { formats: string[]; background: string };
   };
 
@@ -320,7 +314,7 @@ export interface QueueTimingOptions {
 // How a Resizer with a task queue coordinates its queued work, in ms
 // (`new Resizer({ coordination })`, or `coordination` in a framework host's src/config/resize.ts). Missing
 // values take the defaults (defaultCoordination); only the core validates them, when the Resizer
-// sets up its task queue. An eager-only Resizer never reads them.
+// sets up its task queue. An inline-only Resizer never reads them.
 export interface CoordinationOptions {
   // default 600000 — how long the gate lock of a queued task holds its media, pipeline and queue
   // until a worker starts the task and extends it per lease (on a task queue without its own gate,
@@ -450,8 +444,8 @@ export interface ResizerSections<D extends DriverRegistryShape = {}> {
   storage?: StorageConfig | StorageSectionOf<D>;
   database?: MongoDatabaseConfig | DatabaseSectionOf<D>;
   /**
-   * The queue name of this Resizer's tasks (a key of `queues`), or false for eager only. Missing:
-   * 'default' when `queues` has entries, else eager only.
+   * The queue name of this Resizer's tasks (a key of `queues`), or false for inline only. Missing:
+   * 'default' when `queues` has entries, else inline only.
    */
   queue?: string | false;
   /** Every queue, by name. */
@@ -471,8 +465,8 @@ export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
   mediaModelName: string; // host media model, e.g. 'File' or 'Media'
   storage?: StorageConfig | StorageSectionOf<D>; // required unless the code passes `storage`
   /**
-   * The queue name of this Resizer's tasks (a key of `queues`), or false for eager only. Missing:
-   * 'default' when `queues` has entries, else eager only.
+   * The queue name of this Resizer's tasks (a key of `queues`), or false for inline only. Missing:
+   * 'default' when `queues` has entries, else inline only.
    */
   queue?: string | false;
   /** Process-wide: every queue, by name. */

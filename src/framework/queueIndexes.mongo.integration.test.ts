@@ -297,7 +297,7 @@ test('profile ensure refuses an ambiguous receipt from a corrupted active Mongo 
     };
     const resizer = new FrameworkResizer({
       profiles: {
-        thumb: { geometry: { mode: 'width', width: 30 }, formats: ['webp'] },
+        thumb: { geometry: { mode: 'inside', width: 30 }, formats: ['webp'] },
       },
       media: docMedia(new Map([[mediaId, file]])),
       storage,

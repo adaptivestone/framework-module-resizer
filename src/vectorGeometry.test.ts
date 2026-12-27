@@ -31,7 +31,7 @@ async function render(geometry: ProfileGeometry, names: string[]) {
     profiles: {
       A: { geometry, formats: ['webp'] },
       B: {
-        geometry: { mode: 'width', width: 400, upscale: true },
+        geometry: { mode: 'inside', width: 400, upscale: true },
         formats: ['webp'],
       },
     },
@@ -72,10 +72,10 @@ async function render(geometry: ProfileGeometry, names: string[]) {
 }
 
 for (const [name, geometry, expected] of [
-  ['width without enlargement', { mode: 'width', width: 200 }, [50, 100]],
+  ['width without enlargement', { mode: 'inside', width: 200 }, [50, 100]],
   [
     'width with enlargement',
-    { mode: 'width', width: 200, upscale: true },
+    { mode: 'inside', width: 200, upscale: true },
     [200, 400],
   ],
   [

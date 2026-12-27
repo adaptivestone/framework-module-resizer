@@ -5,8 +5,7 @@
 // `storage` and `queue` from this file; another Resizer reads the same sections from its own file.
 import {
   defaultFrameworkResizeConfig,
-  defaultWorkerOptions,
-  type FrameworkResizeConfig,
+{{workerImport}}  type FrameworkResizeConfig,
 } from '@adaptivestone/framework-module-resize/framework.js';
 
 export default {
@@ -25,26 +24,7 @@ export default {
   //   storage: { driver: 's3', bucketPublic: '…', bucketPrivate: '…', publicBaseUrl: 'https://…' },
   storage: { driver: 'local', rootDir: './var/media', privateRootDir: './var/media-private',
     publicBaseUrl: process.env['RESIZE_PUBLIC_BASE_URL'] || 'http://localhost:3300/media' },
-  // The queue this Resizer's tasks go to: a name from `queues` below; false = eager only.
-  queue: 'default',
-
-  // process-wide sections, read only from this file (every Resizer and the worker use them)
-
-  // Every queue, by name, with its own timing (leaseMs, maxAttempts, …; the rest default). The
-  // 'database' driver keeps tasks in the scaffolded ResizeTask model. Create its indexes (the
-  // gate index among them) through your migration process; the module never creates them.
-  queues: { default: { driver: 'database' } },
-  // or { driver: 'sqs', queueUrl: '…' } (npm i @aws-sdk/client-sqs), one SQS queue per name;
-  // beside SQS, the framework Lock model holds a gate lock per Resizer, media, pipeline and queue.
-  // A queue may use another backend than its neighbours, for example
-  //   bulk: { driver: 'sqs', queueUrl: '…' } beside the database `default`
-  // (needs @aws-sdk/client-sqs; without it `bulk` is not served in that process). One worker can
-  // consume several queues: npm run cli ResizeWorker -- --queue=default --queue=bulk
-  // The coordination defaults (see README "Coordination"):
-  // coordination: { gateTtlMs: 600_000, cooldownMs: 600_000 },
-  // enabled: true lets `npm run cli ResizeWorker` run; start it as its own process.
-  worker: { ...defaultWorkerOptions, enabled: false },
-} satisfies FrameworkResizeConfig;
+{{queueConfig}}} satisfies FrameworkResizeConfig;
 // resize.<NODE_ENV>.ts holds only what it changes, so it ends with
 // `satisfies Partial<FrameworkResizeConfig>` when it leaves out only top-level keys, or with
 // `satisfies PartialFrameworkResizeConfig` (a type from the same framework.js) when it leaves out

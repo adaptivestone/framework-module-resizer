@@ -6,6 +6,7 @@ import type { SourceInfo } from './contracts/decoder.ts';
 import type { VariantStep } from './contracts/pipeline.ts';
 import { getPreviewIdentity } from './images.ts';
 import {
+  type CompiledVariant,
   decodeBox,
   framesToDecode,
   groupBySize,
@@ -14,7 +15,7 @@ import {
   planVariants,
 } from './plan.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
-import type { DeepPartial, ProfileVariant, ResizeConfig } from './types.d.ts';
+import type { DeepPartial, ResizeConfig } from './types.d.ts';
 
 const scope = { resizer: 'default', pipeline: 'default' };
 
@@ -33,12 +34,12 @@ function info(
   return { format: 'png', contentType: 'image/png', width, height, ...extra };
 }
 
-/** A requested cover size: both sides, or one of them. */
+/** A cover rectangle or a one-sided inside bound. */
 function size(
   width: number | undefined,
   height: number | undefined,
   format = 'jpeg',
-): ProfileVariant {
+): CompiledVariant {
   const sizeKey =
     width !== undefined && height !== undefined
       ? `${Math.round(width)}x${Math.round(height)}`
@@ -52,15 +53,15 @@ function size(
     profileStamp: 'stamp',
     geometry:
       width === undefined
-        ? { mode: 'height', height: height as number, upscale: true }
+        ? { mode: 'inside', height: height as number, upscale: true }
         : height === undefined
-          ? { mode: 'width', width, upscale: true }
+          ? { mode: 'inside', width, upscale: true }
           : { mode: 'cover', width, height, upscale: true },
     format,
   };
 }
 
-const gallery = (format = 'jpeg'): ProfileVariant => ({
+const gallery = (format = 'jpeg'): CompiledVariant => ({
   profile: 'gallery',
   sizeKey: '@gallery',
   recipe: 'recipe',
@@ -70,7 +71,7 @@ const gallery = (format = 'jpeg'): ProfileVariant => ({
 });
 
 /** The one size plan of a single request. */
-function one(src: SourceInfo, request: ProfileVariant, r = rules()) {
+function one(src: SourceInfo, request: CompiledVariant, r = rules()) {
   const [plan] = planVariants(src, [request], r);
   const { width, height, mode, sharpen } = plan.size;
   return { width, height, mode, sharpen };
@@ -106,11 +107,11 @@ test('explicit geometry defaults to no enlargement and is independent of pipelin
     { width: 100, height: 80, mode: 'fill', sharpen: false },
   );
   assert.deepEqual(
-    one(src, { ...request, geometry: { mode: 'width', width: 50 } }),
-    { width: 50, height: 40, mode: 'fill', sharpen: true },
+    one(src, { ...request, geometry: { mode: 'inside', width: 50 } }),
+    { width: 50, height: 40, mode: 'fill', sharpen: false },
   );
   assert.deepEqual(
-    one(src, { ...request, geometry: { mode: 'height', height: 160 } }),
+    one(src, { ...request, geometry: { mode: 'inside', height: 160 } }),
     { width: 100, height: 80, mode: 'fill', sharpen: false },
   );
 });
@@ -137,7 +138,7 @@ test('each animated size has the same frame budget alone and beside larger sizes
     [3, 2, 1],
   );
   assert.equal(together[0].size.key, alone[0].size.key);
-  assert.equal(framesToDecode(src, together, r.limits), 3);
+  assert.equal(framesToDecode(together), 3);
 });
 
 test('portrait and landscape photos fill a card while the gallery preserves the full photo', () => {
@@ -168,7 +169,7 @@ test('a single side keeps aspect ratio when the derived side would exceed the li
     width: 250,
     height: 1000,
     mode: 'fill',
-    sharpen: true,
+    sharpen: false,
   });
 });
 
@@ -196,6 +197,13 @@ test('a size animates only for an animated source, with animate on, and only for
   assert.equal(webp.size.key, jpeg.size.key);
   assert.equal(webp.size.animated, true);
   assert.equal(jpeg.size.animated, true);
+  const reversed = planVariants(
+    animatedSource,
+    [jpeg.variant, webp.variant],
+    on,
+  );
+  assert.strictEqual(reversed[0].size, reversed[1].size);
+  assert.deepEqual(reversed[0].size, webp.size);
 
   const [alone] = planVariants(
     animatedSource,
@@ -274,47 +282,47 @@ test('the box follows the capped sizes, not the requested ones', () => {
 });
 
 test('frames are 1 unless a plan animates, then bounded by pages, animationFrames and the pixel budget', () => {
-  const on = rules({ animated: true });
   const limits = {
     ...makeImageConfig().limits,
     animationFrames: 64,
     sourcePixels: 10 * 100 * 100,
   };
+  const on = rules({ animated: true, limits });
   const many = info(100, 100, { pages: 100, animated: true });
   const animatedPlans = planVariants(many, [size(10, 10, 'webp')], on);
   assert.equal(animatedPlans[0].size.animated, true);
-  assert.equal(framesToDecode(many, animatedPlans, limits), 10);
+  assert.equal(framesToDecode(animatedPlans), 10);
 
   const few = info(100, 100, { pages: 3, animated: true });
   assert.equal(
-    framesToDecode(few, planVariants(few, [size(10, 10, 'webp')], on), limits),
+    framesToDecode(planVariants(few, [size(10, 10, 'webp')], on)),
     3,
   );
 
   const stillPlans = planVariants(many, [size(10, 10, 'jpeg')], on);
   assert.equal(stillPlans[0].size.animated, false);
-  assert.equal(framesToDecode(many, stillPlans, limits), 1);
+  assert.equal(framesToDecode(stillPlans), 1);
 });
 
 test('the frame budget is divided by the larger of the source and the largest animated size', () => {
-  const on = rules({ animated: true });
   const limits = {
     ...makeImageConfig().limits,
     animationFrames: 64,
     sourcePixels: 50_000_000,
     inputPixels: 50_000_000,
   };
+  const on = rules({ animated: true, limits });
   const src = info(100, 100, { pages: 64, animated: true });
   // A width-only size enlarges: 3000×3000 per frame.
   const large = planVariants(src, [size(3000, undefined, 'webp')], on);
   assert.equal(large[0].size.animated, true);
   assert.equal(large[0].size.width, 3000);
   assert.equal(large[0].size.height, 3000);
-  assert.equal(framesToDecode(src, large, limits), 5);
+  assert.equal(framesToDecode(large), 5);
 
   // A size no larger than the source: the source's own pixels count, capped by animationFrames.
   const small = planVariants(src, [size(100, 100, 'webp')], on);
-  assert.equal(framesToDecode(src, small, limits), 64);
+  assert.equal(framesToDecode(small), 64);
 
   // A still size of the same task does not count: only animated sizes hold a stack.
   const mixed = planVariants(
@@ -323,24 +331,21 @@ test('the frame budget is divided by the larger of the source and the largest an
     on,
   );
   assert.equal(mixed[1].size.animated, false);
-  assert.equal(framesToDecode(src, mixed, limits), 64);
+  assert.equal(framesToDecode(mixed), 64);
 });
 
 test('frames are capped by animationFrames and by the inputPixels side of the budget', () => {
-  const on = rules({ animated: true });
   const src = info(100, 100, { pages: 100, animated: true });
-  const plans = planVariants(src, [size(10, 10, 'webp')], on);
-  const base = makeImageConfig().limits;
-  assert.equal(framesToDecode(src, plans, { ...base, animationFrames: 7 }), 7);
-  assert.equal(
-    framesToDecode(src, plans, {
-      ...base,
-      animationFrames: 64,
-      sourcePixels: 50_000_000,
-      inputPixels: 4 * 100 * 100,
-    }),
-    4,
-  );
+  const frames = (limits: Partial<ResizeConfig['limits']>) =>
+    framesToDecode(
+      planVariants(
+        src,
+        [size(10, 10, 'webp')],
+        rules({ animated: true, limits }),
+      ),
+    );
+  assert.equal(frames({ animationFrames: 7 }), 7);
+  assert.equal(frames({ inputPixels: 4 * 100 * 100 }), 4);
 });
 
 test('the decode box rounds a float product down to the exact side', () => {
@@ -402,4 +407,33 @@ test("groupBySize puts each size's variants together, sizes in first-appearance 
     plans.map((p) => p.variant.sizeKey),
     ['@60w', '@50w', '@60h', '@40w', '@50h'],
   );
+});
+
+test('single and double bounds share inside sharpening, rounding and enlargement rules', () => {
+  const src = info(100, 80);
+  const sharpen = rules({
+    encode: { sharpen: { inside: true, cover: false } },
+  });
+  for (const geometry of [
+    { mode: 'inside', width: 50 },
+    { mode: 'inside', height: 40 },
+    { mode: 'inside', width: 50, height: 40 },
+  ] as const) {
+    const request = { ...gallery(), geometry };
+    assert.deepEqual(one(src, request), {
+      width: 50,
+      height: 40,
+      mode: 'fill',
+      sharpen: false,
+    });
+    assert.equal(one(src, request, sharpen).sharpen, true);
+    assert.equal(one(info(25, 20), request, sharpen).sharpen, false);
+    assert.deepEqual(
+      one(info(25, 20), {
+        ...request,
+        geometry: { ...geometry, upscale: true },
+      }),
+      { width: 50, height: 40, mode: 'fill', sharpen: false },
+    );
+  }
 });
