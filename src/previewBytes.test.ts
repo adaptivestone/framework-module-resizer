@@ -1,5 +1,5 @@
-// The files a render writes. Each case spells out, with Sharp itself, the chain that wrote the files
-// of 0.3.0, and compares its bytes with what inline profile ensure uploads. Both sides run in one process on
+// The files a render writes. Each case spells out, with Sharp itself, the expected resize and encode chain
+// for each profile, and compares its bytes with what inline profile ensure uploads. Both sides run in one process on
 // one Sharp, so a Sharp upgrade moves them together: bytes that differ mean the module's chain
 // changed. An `assert.equal` on a size pins Sharp's own rounding, so an upgrade can fail those alone.
 import assert from 'node:assert/strict';
@@ -20,7 +20,6 @@ sharp.concurrency(1); // AVIF bytes depend on the thread count; a test file has 
 
 const config = makeImageConfig({
   animated: true,
-  formats: ['jpeg', 'webp', 'png', 'avif'],
   encode: {
     formats: {
       jpeg: { quality: 88, mozjpeg: true, chromaSubsampling: '4:2:0' },
@@ -198,7 +197,7 @@ const fill = (width: number, height: number): Geometry => ({
   width,
   height,
   fit: 'fill',
-  sharpen: true,
+  sharpen: false,
 });
 const cover = (width: number, height: number): Geometry => ({
   width,
@@ -212,8 +211,8 @@ test('no steps, a JPEG: width, height, cover and fit sizes', async () => {
   const files = await uploaded(
     bytes,
     {
-      '320w': { mode: 'width', width: 320 },
-      '199h': { mode: 'height', height: 199 },
+      '320w': { mode: 'inside', width: 320 },
+      '199h': { mode: 'inside', height: 199 },
       '200x200': { mode: 'cover', width: 200, height: 200 },
       fit: { mode: 'inside', ...{ width: 2000, height: 1200 } },
     },
@@ -245,7 +244,7 @@ test('no steps, one small size: the decoder shrinks to its box', async () => {
   const bytes = await image(1024, 683, 3).jpeg({ quality: 90 }).toBuffer();
   const files = await uploaded(
     bytes,
-    { '620w': { mode: 'width', width: 620 } },
+    { '620w': { mode: 'inside', width: 620 } },
     STILL,
   );
   await assertSame(
@@ -285,7 +284,7 @@ test('no steps, an EXIF-rotated JPEG comes out upright', async () => {
     .toBuffer();
   const files = await uploaded(
     bytes,
-    { '45w': { mode: 'width', width: 45 } },
+    { '45w': { mode: 'inside', width: 45 } },
     STILL,
   );
   const base = await decoded(bytes, { width: 45, height: 60 });
@@ -303,7 +302,7 @@ test('no steps, a transparent PNG: JPEG is flattened, the others keep alpha', as
   const files = await uploaded(
     bytes,
     {
-      '320w': { mode: 'width', width: 320 },
+      '320w': { mode: 'inside', width: 320 },
       '200x200': { mode: 'cover', width: 200, height: 200 },
       fit: { mode: 'inside', ...{ width: 2000, height: 1200 } },
     },
@@ -329,7 +328,7 @@ test('no steps, a grey PNG comes out as colour', async () => {
   const bytes = await image(640, 480, 1).png().toBuffer();
   const files = await uploaded(
     bytes,
-    { '320w': { mode: 'width', width: 320 } },
+    { '320w': { mode: 'inside', width: 320 } },
     STILL,
   );
   await assertSame(
@@ -372,11 +371,11 @@ test('no steps, an animation: WebP and GIF keep the frames, JPEG gets the first'
   })
     .gif({ delay: [100, 200, 300], loop: 3 })
     .toBuffer();
-  const files = await uploaded(bytes, { '32w': { mode: 'width', width: 32 } }, [
-    'webp',
-    'gif',
-    'jpeg',
-  ]);
+  const files = await uploaded(
+    bytes,
+    { '32w': { mode: 'inside', width: 32 } },
+    ['webp', 'gif', 'jpeg'],
+  );
   const base = await decoded(bytes, { width: 32, height: 24 }, 3);
   const { width, height, channels } = base.info;
   const frameBytes = width * height * channels;
@@ -444,7 +443,7 @@ test('no steps, a large photo: inside scales down to its profile box, not sharpe
     bytes,
     {
       fit: { mode: 'inside', ...{ width: 2000, height: 1200 } },
-      '2400w': { mode: 'width', width: 2400 },
+      '2400w': { mode: 'inside', width: 2400 },
     },
     STILL,
   );
@@ -452,7 +451,7 @@ test('no steps, a large photo: inside scales down to its profile box, not sharpe
   await assertSame(
     files,
     'fit',
-    await resizedAsBefore(base, { ...fill(1800, 1200), sharpen: false }),
+    await resizedAsBefore(base, fill(1800, 1200)),
     STILL,
   );
 });
@@ -462,7 +461,7 @@ test('no steps, a small source: a width-only size and a one-side box enlarge', a
   const files = await uploaded(
     bytes,
     {
-      '200w': { mode: 'width', width: 200, upscale: true },
+      '200w': { mode: 'inside', width: 200, upscale: true },
       '80x80': { mode: 'cover', width: 80, height: 80, upscale: true },
     },
     STILL,
@@ -487,7 +486,7 @@ test('beforeSteps: the reduction to the box scales both axes by one factor', asy
   const wide = await image(1024, 683, 3).jpeg({ quality: 90 }).toBuffer();
   let files = await uploaded(
     wide,
-    { '620w': { mode: 'width', width: 620 } },
+    { '620w': { mode: 'inside', width: 620 } },
     STILL,
     identity,
   );
@@ -532,7 +531,7 @@ test("beforeSteps: a side Sharp's outside fit rounds its own way keeps Sharp's s
   const portrait = await image(60, 80, 3).jpeg({ quality: 90 }).toBuffer();
   const files = await uploaded(
     portrait,
-    { '19w': { mode: 'width', width: 19 } },
+    { '19w': { mode: 'inside', width: 19 } },
     STILL,
     identity,
   );

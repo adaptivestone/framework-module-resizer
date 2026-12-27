@@ -6,7 +6,7 @@ import { ResizeConfigError } from '../errors.ts';
 /** The chosen queue: its name, and the `queues` entry to build the task queue for. */
 export interface Lane<E> {
   queueName: string;
-  // undefined: no task queue from the config (eager only, or the task queue was given in code)
+  // undefined: no task queue from the config (inline only, or the task queue was given in code)
   entry: E | undefined;
 }
 
@@ -25,7 +25,7 @@ export interface ChooseLaneOptions<E> {
  * object is the old shape (RESIZE_CONFIG_REMOVED_KEY); any other value that is neither a queue
  * name nor false is RESIZE_CONFIG_INVALID. With a task queue in code (`fromCode`), the lane is not
  * looked up in `queues`: the name is the option, the config's name, or 'default'. Otherwise false
- * is eager only; no name is 'default' when `queues` has entries, and eager only when it has none;
+ * is inline only; no name is 'default' when `queues` has entries, and inline only when it has none;
  * a name it does not define is RESIZE_CONFIG_QUEUE_UNKNOWN.
  */
 export function chooseLane<E>(opts: ChooseLaneOptions<E>): Lane<E> {
@@ -53,8 +53,8 @@ export function chooseLane<E>(opts: ChooseLaneOptions<E>): Lane<E> {
     // The option wins over the config, so a name from it is fixed in the code.
     const fix =
       option === undefined
-        ? 'set `queue` to a defined name, or queue: false for eager only'
-        : 'set `queueName` to a defined name, or pass tasks: false for eager only';
+        ? 'set `queue` to a defined name, or queue: false for inline only'
+        : 'set `queueName` to a defined name, or pass tasks: false for inline only';
     throw new ResizeConfigError(
       `resize config: Resizer '${resizer}' queues to '${queueName}'${implied}, which \`queues\` in ${queuesIn} does not define — add queues.${queueName}, ${fix}`,
       { code: 'RESIZE_CONFIG_QUEUE_UNKNOWN' },
@@ -72,7 +72,7 @@ export function queueObjectRemoved(
   queuesIn: string,
 ): ResizeConfigError {
   return new ResizeConfigError(
-    `resize config: \`queue\` in ${where} is now a queue name — define the queue once in ${queuesIn} as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for eager only)`,
+    `resize config: \`queue\` in ${where} is now a queue name — define the queue once in ${queuesIn} as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for inline only)`,
     { code: 'RESIZE_CONFIG_REMOVED_KEY' },
   );
 }
@@ -97,7 +97,7 @@ export function checkedQueue(
     return value;
   }
   throw new ResizeConfigError(
-    `resize config: \`queue\` in ${where} must be a queue name (a key of \`queues\` in ${queuesIn}) or false for eager only`,
+    `resize config: \`queue\` in ${where} must be a queue name (a key of \`queues\` in ${queuesIn}) or false for inline only`,
     { code: 'RESIZE_CONFIG_INVALID' },
   );
 }

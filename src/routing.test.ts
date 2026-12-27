@@ -200,7 +200,7 @@ test("a builder route's timing is the router's option before and after the build
         formats: ['webp'],
       },
     },
-    config: makeImageConfig({ formats: ['webp'] }),
+    config: makeImageConfig(),
     logger: silent,
     queueName: 'bulk',
     storage: {
@@ -260,7 +260,7 @@ test("a route's getTiming runs once for a name read by the Dispatcher and by the
         formats: ['webp'],
       },
     },
-    config: makeImageConfig({ formats: ['webp'] }),
+    config: makeImageConfig(),
     logger: silent,
     storage: {
       download: async () => Buffer.alloc(0),

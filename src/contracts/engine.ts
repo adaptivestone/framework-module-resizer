@@ -3,6 +3,13 @@
 import type { ResizeConfig, ResizeLimits } from '../types.d.ts';
 import type { DecodeBox, Raster } from './decoder.ts';
 
+export interface EngineVerification {
+  /** Unique formats selected by the catalog, in declaration order. Empty without profiles. */
+  formats: string[];
+  encode: ResizeConfig['encode'];
+  limits: ResizeLimits;
+}
+
 export interface EngineCallOptions {
   limits: ResizeLimits; // the core sets no timer: the engine applies `processingTimeoutSeconds` itself
   signal?: AbortSignal; // the task's; absent during inline generation; an engine that cannot cancel ignores it, and one that stops on it stores no late row (see the README)
@@ -43,7 +50,7 @@ export interface EncodedImage {
  */
 export abstract class ImageEngine {
   abstract readonly id: string; // names the engine in messages
-  abstract readonly formats: readonly string[]; // what encode writes; only verify() compares the config with it
+  abstract readonly formats: readonly string[]; // what encode writes; checked when compiling profiles
   abstract readonly animatedFormats: readonly string[]; // what encode writes with every frame
   /**
    * One frame in; one frame out at exactly the size asked for (with `coverBox`: within a pixel of it,
@@ -66,8 +73,5 @@ export abstract class ImageEngine {
     req: EncodeRequest,
     opts: EngineCallOptions,
   ): Promise<EncodedImage>;
-  /** Validate the selected encoder settings before any media is processed. */
-  verify?(
-    config: Pick<ResizeConfig, 'formats' | 'encode' | 'limits'>,
-  ): void | Promise<void>;
+  verify?(config: EngineVerification): void | Promise<void>;
 }

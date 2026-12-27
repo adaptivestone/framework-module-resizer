@@ -33,7 +33,7 @@ async function inChild(
     const fakes = await import(${href('../testHelpers/fakes.ts')});
     const { workUntil } = await import(${href('../testHelpers/work.ts')});
     const silent = fakes.silentLogger;
-    const profiles = { thumb: { geometry: { mode: 'width', width: 16 }, formats: ['webp'] } };
+    const profiles = { thumb: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] } };
     const png = await sharp({ create: { width: 64, height: 48, channels: 3, background: '#3366cc' } }).png().toBuffer();
     const errorOf = async (promise) => { try { await promise; return null; } catch (error) { return { code: error.code, message: error.message }; } };
     ${body}

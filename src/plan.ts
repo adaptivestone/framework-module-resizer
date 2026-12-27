@@ -3,7 +3,6 @@
 // values: no Sharp, no port, no I/O. The Processor turns the plan into pixels.
 import type { DecodeBox, SourceInfo } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
-import { ResizeSetupError } from './errors.ts';
 import { getPreviewIdentity } from './images.ts';
 import type {
   PreviewScope,
@@ -16,8 +15,7 @@ import type {
 /** The settings the plan reads, taken once from the config and the pipeline. */
 export interface PlanRules {
   scope: PreviewScope;
-  resultDimension: number;
-  sharpen: { cover: boolean; fit: boolean } | false;
+  sharpen: ResizeConfig['encode']['sharpen'];
   /** config.animated, and the pipeline has neither beforeSteps nor steps. */
   animate: boolean;
   /** What the engine writes with every frame; any other format is rendered from the first frame. */
@@ -27,7 +25,7 @@ export interface PlanRules {
 
 /** One exact output geometry; variants with one key share one render. */
 export interface SizePlan {
-  /** The geometry, e.g. '620x413:fill:s:'. */
+  /** The geometry, e.g. '620x413:fill:s'. */
   key: string;
   /** Exact output size of one frame, integers ≥ 1. */
   width: number;
@@ -40,8 +38,14 @@ export interface SizePlan {
   frames?: number;
 }
 
+export interface CompiledVariant extends ProfileVariant {
+  sizeKey: string;
+  profileStamp: string;
+  recipe: string;
+}
+
 export interface VariantPlan {
-  variant: ProfileVariant;
+  variant: CompiledVariant;
   identity: string;
   size: SizePlan;
 }
@@ -59,8 +63,7 @@ export function planRules(
   const { sharpen } = config.encode;
   return {
     scope: { resizer: scope.resizer, pipeline: scope.pipeline },
-    resultDimension: config.limits.resultDimension,
-    sharpen: sharpen ? { cover: sharpen.cover, fit: sharpen.fit } : false,
+    sharpen: sharpen && { ...sharpen },
     animate: config.animated && !hasBeforeSteps && !hasSteps,
     animatedFormats,
     limits: config.limits,
@@ -76,10 +79,8 @@ function profileGeometry(
   rules: PlanRules,
 ): Geometry {
   const { width: w, height: h } = info;
-  const cap = rules.resultDimension;
-  const sharpen =
-    rules.sharpen !== false &&
-    (g.mode === 'inside' ? rules.sharpen.fit : rules.sharpen.cover);
+  const cap = rules.limits.resultDimension;
+  const sharpen = rules.sharpen !== false && rules.sharpen[g.mode];
   const upscale = g.upscale === true;
   if (g.mode === 'cover') {
     let width = Math.min(g.width, cap);
@@ -95,10 +96,8 @@ function profileGeometry(
     };
   }
   const scale = Math.min(
-    g.mode === 'height' ? g.height / h : g.width / w,
-    g.mode === 'inside' ? g.height / h : Infinity,
-    cap / w,
-    cap / h,
+    Math.min(g.width ?? cap, cap) / w,
+    Math.min(g.height ?? cap, cap) / h,
     upscale ? Infinity : 1,
   );
   return {
@@ -119,38 +118,28 @@ const geometryKey = (g: Geometry): string =>
  */
 export function planVariants(
   info: SourceInfo,
-  requests: readonly ProfileVariant[],
+  requests: readonly CompiledVariant[],
   rules: PlanRules,
 ): VariantPlan[] {
-  const geometries = requests.map(({ geometry }) => {
-    if (!geometry) {
-      throw new ResizeSetupError('resize: a compiled profile is required', {
-        code: 'RESIZE_SIZE_INVALID',
-        retryable: false,
-      });
-    }
-    return profileGeometry(info, geometry, rules);
-  });
-  const animatedKeys = new Set<string>();
-  if (rules.animate && info.animated) {
-    requests.forEach((v, i) => {
-      if (rules.animatedFormats.includes(v.format)) {
-        animatedKeys.add(geometryKey(geometries[i]));
-      }
-    });
-  }
+  // All variants refer to the same SizePlan for a geometry. The first animated
+  // format upgrades that shared plan even when a still format was requested first.
   const sizes = new Map<string, SizePlan>();
-  return requests.map((variant, i) => {
-    const g = geometries[i];
-    const gKey = geometryKey(g);
-    let size = sizes.get(gKey);
-    if (size === undefined) {
-      const animated = animatedKeys.has(gKey);
-      size = { ...g, key: `${gKey}:${animated ? 'a' : ''}`, animated };
-      if (animated) {
-        size.frames = framesForSize(info, size, rules.limits);
-      }
-      sizes.set(gKey, size);
+  return requests.map((variant) => {
+    const geometry = profileGeometry(info, variant.geometry, rules);
+    const key = geometryKey(geometry);
+    let size = sizes.get(key);
+    if (!size) {
+      size = { ...geometry, key, animated: false };
+      sizes.set(key, size);
+    }
+    if (
+      !size.animated &&
+      rules.animate &&
+      info.animated &&
+      rules.animatedFormats.includes(variant.format)
+    ) {
+      size.animated = true;
+      size.frames = framesForSize(info, size, rules.limits);
     }
     return {
       variant,
@@ -215,18 +204,8 @@ export function decodeBox(
  * limits.animationFrames and to what fits the pixel budget of that output. Decode the maximum
  * of these independent counts, then renderSize clips each output stack and its timing.
  */
-export function framesToDecode(
-  info: SourceInfo,
-  plans: readonly VariantPlan[],
-  limits: ResizeLimits,
-): number {
-  let frames = 1;
-  for (const { size } of plans) {
-    if (size.animated) {
-      frames = Math.max(frames, framesForSize(info, size, limits));
-    }
-  }
-  return frames;
+export function framesToDecode(plans: readonly VariantPlan[]): number {
+  return plans.reduce((max, { size }) => Math.max(max, size.frames ?? 1), 1);
 }
 
 /** Each output is stable regardless of the other sizes requested in the same task. */

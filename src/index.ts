@@ -37,15 +37,14 @@ export {
   type EncodedImage,
   type EncodeRequest,
   type EngineCallOptions,
+  type EngineVerification,
   ImageEngine,
   type ResizeRequest,
 } from './contracts/engine.ts';
 export type {
-  HookFn,
   HookName,
   HookSignatures,
   HookTaps,
-  ObserverName,
 } from './contracts/hooks.ts';
 export { type LockOperationOptions, LockStore } from './contracts/locks.ts';
 export {
@@ -110,7 +109,6 @@ export {
 export {
   type CreateResizerOptions,
   createResizer,
-  type ProfileOptions,
 } from './factory/createResizer.ts';
 export type { ResizerConfig } from './factory/types.ts';
 // --- public URL formatting and size catalog helpers ---

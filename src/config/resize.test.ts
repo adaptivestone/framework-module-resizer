@@ -59,7 +59,7 @@ const configError =
 describe('getResizeConfig', () => {
   test('ships the canonical host defaults without assuming a media model', () => {
     assert.equal('mediaModelName' in defaultResizeConfig, false);
-    assert.deepEqual(defaultResizeConfig.formats, ['jpeg', 'webp', 'avif']);
+    assert.equal('formats' in defaultResizeConfig, false);
     assert.deepEqual(defaultResizeConfig.upload.formats, [
       'jpeg',
       'png',
@@ -69,7 +69,7 @@ describe('getResizeConfig', () => {
       'svg',
     ]);
     // The core config holds image settings only. Storage and the queue are the host's choice:
-    // no defaults (no queue = eager only).
+    // no defaults (no queue = inline only).
     assert.equal('queue' in defaultResizeConfig, false);
     assert.equal('worker' in defaultResizeConfig, false);
     assert.equal(defaultResizeConfig.concurrency, 4);
@@ -77,7 +77,7 @@ describe('getResizeConfig', () => {
 
   test('returns a complete framework config as it is: the merge over the package defaults keeps its objects', () => {
     const config = makeResizeConfig({
-      formats: ['webp'],
+      upload: { formats: ['webp'] },
       storage: { driver: 'local', rootDir: './m', publicBaseUrl: '/m' },
       queue: 'default',
       queues: { default: { driver: 'database', maxAttempts: 3 } },
@@ -85,10 +85,10 @@ describe('getResizeConfig', () => {
     install(config);
     const resolved = getResizeConfig();
     assert.strictEqual(getResizeConfig(), resolved);
-    assert.strictEqual(resolved.image.formats, config.formats);
+    assert.strictEqual(resolved.image.upload, config.upload);
     assert.strictEqual(resolved.storage, config.storage);
     assert.equal(resolved.queue, 'default');
-    assert.deepEqual(resolved.image.formats, ['webp']);
+    assert.deepEqual(resolved.image.upload.formats, ['webp']);
     const processConfig = getProcessConfig();
     assert.strictEqual(getProcessConfig(), processConfig);
     const entry = processConfig.queues.get('default');
@@ -127,24 +127,23 @@ describe('getResizeConfig', () => {
 
   test('validateResizeConfig checks a config without a framework app', () => {
     resetAppInstance();
-    const config = makeImageConfig({ formats: ['webp'] });
+    const config = makeImageConfig();
     assert.strictEqual(validateResizeConfig(config), config);
     assert.throws(
       () => validateResizeConfig({ ...config, formats: [] }),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_FORMATS_INVALID',
+      configError('RESIZE_CONFIG_REMOVED_KEY', '`formats`'),
     );
   });
 
   test('accepts arbitrary non-empty Sharp format ids from config', () => {
     const config = makeResizeConfig({
-      formats: ['tiff'],
       upload: { formats: ['tiff', 'heif'] },
       encode: { formats: { tiff: { compression: 'lzw' } } },
     });
     install(config);
-    assert.deepEqual(getResizeConfig().image.formats, ['tiff']);
+    assert.deepEqual(getResizeConfig().image.encode.formats.tiff, {
+      compression: 'lzw',
+    });
     assert.deepEqual(getResizeConfig().image.upload.formats, ['tiff', 'heif']);
   });
 
@@ -156,8 +155,6 @@ describe('getResizeConfig', () => {
   test('rejects missing mediaModelName, empty format lists, and blank ids', () => {
     const cases: unknown[] = [
       makeResizeConfig({ mediaModelName: '' }),
-      makeResizeConfig({ formats: [] }),
-      makeResizeConfig({ formats: [''] }),
       makeResizeConfig({ upload: { formats: [] } }),
       makeResizeConfig({ upload: { formats: ['  '] } }),
     ];
@@ -184,6 +181,7 @@ describe('getResizeConfig', () => {
     const base = makeResizeConfig();
     const cases: Array<[unknown, string]> = [
       [{ ...base, webpAvifOnly: true }, '`webpAvifOnly`'],
+      [{ ...base, formats: ['webp'] }, '`formats`'],
       [
         { ...base, encode: { ...base.encode, quality: { avif: 50 } } },
         '`encode.quality`',
@@ -223,23 +221,11 @@ describe('getResizeConfig', () => {
     }
   });
 
-  test('requires an encode.formats entry for every generated format', () => {
-    // 'jpg' is a Sharp alias: it would encode JPEG without the 'jpeg' options or flatten.
-    install(makeResizeConfig({ formats: ['jpg', 'webp'] }));
-    assert.throws(
-      () => getResizeConfig(),
-      (error: unknown) =>
-        error instanceof ResizeConfigError &&
-        error.code === 'RESIZE_CONFIG_FORMATS_INVALID' &&
-        error.message.includes('[jpg]'),
-    );
-
-    const config = makeResizeConfig({
-      formats: ['png'],
-      encode: { formats: { png: {} } },
-    });
+  test('accepts encoder options for formats no profile currently selects', () => {
+    const config = makeResizeConfig();
+    config.encode.formats = { png: {} };
     install(config);
-    assert.deepEqual(getResizeConfig().image.formats, ['png']);
+    assert.deepEqual(getResizeConfig().image.encode.formats, { png: {} });
   });
 
   test('throws clearly when the framework app is not initialized', () => {
@@ -401,7 +387,7 @@ describe('config split: core validation vs framework loading', () => {
     assert.equal(getResizeConfig().storage, undefined);
     assert.equal(getResizeConfig().queue, undefined);
     const processConfig = getProcessConfig();
-    assert.equal(processConfig.queues.size, 0); // no queues: eager only
+    assert.equal(processConfig.queues.size, 0); // no queues: inline only
     assert.deepEqual(processConfig.worker, defaultWorkerOptions);
     assert.equal(processConfig.coordination, undefined);
   });
@@ -601,7 +587,7 @@ describe('config split: core validation vs framework loading', () => {
   test('a queue object, in any file, is RESIZE_CONFIG_REMOVED_KEY pointing at queues in src/config/resize.ts', () => {
     const oldShape = { ...makeResizeConfig(), queue: { driver: 'database' } };
     const newShape =
-      "is now a queue name — define the queue once in src/config/resize.ts as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for eager only)";
+      "is now a queue name — define the queue once in src/config/resize.ts as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for inline only)";
     for (const [source, file] of [
       [RESIZE_TS, `src/config/resize.ts ${OVERRIDE}`],
       [LISTINGS_TS, `${LISTINGS_FILE}`],
@@ -687,7 +673,7 @@ describe('config split: core validation vs framework loading', () => {
     );
   });
 
-  test('queue: false is eager only', () => {
+  test('queue: false is inline only', () => {
     install(makeResizeConfig({ queue: false }));
     assert.equal(getResizeConfig().queue, false);
   });
@@ -722,12 +708,17 @@ describe('config split: core validation vs framework loading', () => {
     setAppInstance({
       getConfig: (name: string) =>
         name === 'resizeListings'
-          ? makeResizeConfig({ formats: ['webp'], mediaModelName: 'Photo' })
+          ? makeResizeConfig({
+              upload: { formats: ['webp'] },
+              mediaModelName: 'Photo',
+            })
           : makeResizeConfig(),
       getModel: () => ({}),
       logger: { info() {}, warn() {}, error() {} },
     } as never);
-    assert.deepEqual(getResizeConfig('resizeListings').image.formats, ['webp']);
+    assert.deepEqual(getResizeConfig('resizeListings').image.upload.formats, [
+      'webp',
+    ]);
     assert.equal(getResizeConfig('resizeListings').mediaModelName, 'Photo');
     assert.equal(getResizeConfig().mediaModelName, 'File');
   });

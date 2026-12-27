@@ -258,7 +258,7 @@ test('display orientation drives profile geometry and previews omit EXIF', async
   const world = await profileWorld({
     body: oriented,
     profiles: {
-      portrait: { geometry: { mode: 'width', width: 40 }, formats: ['jpeg'] },
+      portrait: { geometry: { mode: 'inside', width: 40 }, formats: ['jpeg'] },
     },
   });
   assert.deepEqual(
@@ -472,7 +472,7 @@ test('a forged transport geometry cannot change a compiled profile', async () =>
   await world.images.ensure('m', ['preview'], { mode: 'queue' });
   const task = await queue.claim('default', 60000);
   assert.ok(task);
-  Object.assign(task.previews[0], { geometry: { mode: 'width', width: 1 } });
+  Object.assign(task.previews[0], { geometry: { mode: 'inside', width: 1 } });
   await processorOf(world.images).processTask(task);
   assert.equal(world.doc.previews?.[0].actualWidth, 32);
 });
@@ -560,7 +560,7 @@ test('frame budgets are independent for named outputs', async () => {
       [10, 25, 30].map((width) => [
         `w${width}`,
         {
-          geometry: { mode: 'width', width, upscale: true },
+          geometry: { mode: 'inside', width, upscale: true },
           formats: ['webp'],
         },
       ]),
@@ -588,7 +588,7 @@ test('SVG profiles render at the required density and beforeSteps receive source
     body: svg,
     profiles: {
       banner: {
-        geometry: { mode: 'width', width: 100, upscale: true },
+        geometry: { mode: 'inside', width: 100, upscale: true },
         formats: ['webp'],
       },
     },
@@ -622,7 +622,7 @@ test('thin fractional SVGs retain their aspect ratio within the result-side cap'
     body: svg,
     profiles: {
       strip: {
-        geometry: { mode: 'height', height: 10, upscale: true },
+        geometry: { mode: 'inside', height: 10, upscale: true },
         formats: ['webp'],
       },
     },

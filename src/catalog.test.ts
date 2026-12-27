@@ -4,12 +4,11 @@ import { Catalog } from './catalog.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { expectedOrigin } from './freshness.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { Profiles } from './profiles.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { MissingPreview, Preview } from './types.d.ts';
 
 const scope = { resizer: 'default', pipeline: 'default' };
-const profiles = new Profiles(
+const catalog = new Catalog(
   {
     card: {
       geometry: { mode: 'cover', width: 360, height: 270 },
@@ -20,8 +19,7 @@ const profiles = new Profiles(
   new PipelineRegistry(),
   new SharpEngine(),
 );
-const catalog = new Catalog({ profiles });
-const [variant] = profiles.select(['card'])[0].variants;
+const [variant] = catalog.select(['card'])[0].variants;
 const original = {
   storageRef: 'asset',
   sourceRevision: 's1',
@@ -135,4 +133,49 @@ test('only the renderer can supply measured dimensions when the stored original 
     catalog.freshIdentities(media, scope, original),
     new Set([id]),
   );
+});
+
+// Recorded from the published 0.6.1 catalog. Neither saved rows nor queued jobs store a geometry.
+test('unchanged 0.6.1 cover and inside profiles reuse rows and accept queued recipes', () => {
+  for (const [mode, profileStamp, recipe] of [
+    ['cover', 'a63bfe5b9049b4e7', '285371178ae9d4a9'],
+    ['inside', '7c7eabe91c08adc0', 'f2455bde073842e6'],
+  ] as const) {
+    const next = new Catalog(
+      {
+        card: {
+          geometry: { mode, width: 360, height: 270 },
+          formats: ['webp'],
+        },
+      },
+      makeImageConfig(),
+      new PipelineRegistry(),
+      new SharpEngine(),
+    );
+    const saved = { ...row, profileStamp, encodeSig: recipe };
+    const media = { original, previews: [saved] };
+    assert.equal(next.splitStored(media, scope).fresh.get(id), saved);
+    const { requested } = next.taskVariants(media, scope, [
+      { ...request, recipe },
+    ]);
+    assert.equal(requested[0].geometry.mode, mode);
+  }
+});
+
+test('one-sided inside profiles reject jobs made with the old sharpening rules', () => {
+  for (const [bounds, recipe] of [
+    [{ width: 360 }, 'f9416a3895dd4407'],
+    [{ height: 270 }, '4799e13f0e265183'],
+  ] as const) {
+    const next = new Catalog(
+      { card: { geometry: { mode: 'inside', ...bounds }, formats: ['webp'] } },
+      makeImageConfig(),
+      new PipelineRegistry(),
+      new SharpEngine(),
+    );
+    assert.throws(
+      () => next.taskVariants({ original }, scope, [{ ...request, recipe }]),
+      { code: 'RESIZE_SIZE_INVALID' },
+    );
+  }
 });

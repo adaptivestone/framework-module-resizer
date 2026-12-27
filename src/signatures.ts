@@ -4,7 +4,7 @@
 // recipes are versioned: 0.6 deliberately makes older renderings stale with geometry/frame policy
 // markers. Ordering object keys recursively is part of the recipe too.
 import { createHash } from 'node:crypto';
-import type { ResizeConfig, StorageRef } from './types.d.ts';
+import type { ProfileGeometry, ResizeConfig, StorageRef } from './types.d.ts';
 
 /**
  * The locator's JSON form, under the `storageRef` key the origin recipe serializes it under
@@ -66,20 +66,27 @@ export function previewOrigin(
   );
 }
 
+interface SignatureInput {
+  format: string;
+  mode: ProfileGeometry['mode'];
+  version?: string;
+  animated?: boolean;
+}
+
 /**
  * The settings a preview of `row.format` was encoded with. Each input is signed only for the rows
  * it changes: the flatten background for flattened formats, the sharpen
- * flag of the row's own fit mode (`sharpen.fit` for fit rows, `sharpen.cover` for the others),
+ * flag of the profile's own geometry mode,
  * and, for animated formats, `animated` with `limits.animationFrames` and the pixel budget
  * `min(limits.sourcePixels, limits.inputPixels)`, which also caps the frames rendered. An input
  * that does not apply is signed as null, never left out.
  */
 export function encodeSignature(
   config: ResizeConfig,
-  row: { format: string; fit: boolean; version?: string; animated?: boolean },
+  row: SignatureInput,
   codec = config.encode.formats[row.format] ?? {},
 ): string {
-  const { format, fit, version } = row;
+  const { format, mode, version } = row;
   // The flag that decides whether this row is sharpened: `sharpen: false` sharpens no row.
   const { sharpen } = config.encode;
   return shortHash(
@@ -87,7 +94,7 @@ export function encodeSignature(
       format,
       geometryPolicy: 'step-independent-v1',
       encode: codec,
-      sharpen: sharpen !== false && (fit ? sharpen.fit : sharpen.cover),
+      sharpen: sharpen !== false && sharpen[mode],
       flatten: config.encode.flatten.formats.includes(format)
         ? config.encode.flatten.background
         : null,
@@ -116,7 +123,7 @@ export function encodeSignature(
 /** Compatibility for stale delivery permits a change in encoder quality alone. */
 export function qualityIndependentSignature(
   config: ResizeConfig,
-  row: { format: string; fit: boolean; version?: string; animated?: boolean },
+  row: SignatureInput,
 ): string {
   const { quality: _quality, ...codec } =
     config.encode.formats[row.format] ?? {};

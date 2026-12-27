@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
-import type { ImageEngine } from './contracts/engine.ts';
-import { createEngine, verifyEngine } from './engineCheck.ts';
+import type { EngineVerification, ImageEngine } from './contracts/engine.ts';
+import { createEngine } from './engineCheck.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { ResizeConfigError } from './errors.ts';
 import { refKey } from './testHelpers/fakes.ts';
 import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
-import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 
 const engineOf = (over: Partial<ImageEngine> = {}): ImageEngine => ({
   id: 'host',
@@ -40,11 +39,11 @@ test('engine shape is validated independently of class identity', () => {
 });
 
 test('custom engine startup receives every selected profile encoder and validated limits', async () => {
-  let received: Parameters<NonNullable<ImageEngine['verify']>>[0] | undefined;
+  let received: EngineVerification | undefined;
   await profileWorld({
     profiles: {
       card: {
-        geometry: { mode: 'width', width: 20 },
+        geometry: { mode: 'inside', width: 20 },
         formats: ['jpeg', 'webp'],
       },
     },
@@ -73,7 +72,19 @@ test('a host startup failure passes through and a missing codec is diagnosed bef
   );
   await assert.rejects(
     profileWorld({ engine: engineOf({ formats: ['jpeg'] }) }),
-    { code: 'RESIZE_CONFIG_INVALID' },
+    { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
+  );
+});
+
+test('a profile format must have an encoder entry', async () => {
+  await assert.rejects(
+    profileWorld({
+      profiles: {
+        card: { geometry: { mode: 'inside', width: 20 }, formats: ['jpeg'] },
+      },
+      config: { encode: { formats: { webp: {} } } },
+    }),
+    { code: 'RESIZE_CONFIG_FORMATS_INVALID' },
   );
 });
 
@@ -86,7 +97,7 @@ for (const [format, options] of [
     await assert.rejects(
       profileWorld({
         profiles: {
-          card: { geometry: { mode: 'width', width: 20 }, formats: [format] },
+          card: { geometry: { mode: 'inside', width: 20 }, formats: [format] },
         },
         config: { encode: { formats: { [format]: options } } },
       }),
@@ -98,21 +109,41 @@ for (const [format, options] of [
   });
 }
 
-test('unused untouched package defaults do not require optional codecs', async () => {
-  class WebpOnly extends SharpEngine {
-    readonly formats = ['webp'];
-  }
-  await profileWorld({ engine: new WebpOnly() });
+test('only selected profile formats are passed to engine verification', async () => {
+  const checks: string[][] = [];
+  await profileWorld({
+    profiles: {
+      card: { geometry: { mode: 'inside', width: 20 }, formats: ['webp'] },
+    },
+    engine: engineOf({
+      formats: ['webp'],
+      verify: ({ formats }) => {
+        checks.push([...formats]);
+      },
+    }),
+    config: { encode: { formats: { webp: {}, avif: { quality: 2 } } } },
+  });
+  assert.deepEqual(checks, [['webp']]);
+});
+
+test('an upload-only instance probes no encoders and a jpg typo suggests a safe default', async () => {
+  const checks: string[][] = [];
+  await profileWorld({
+    profiles: {},
+    engine: engineOf({
+      verify: ({ formats }) => {
+        checks.push(formats);
+      },
+    }),
+  });
+  assert.deepEqual(checks, [[]]);
   await assert.rejects(
-    verifyEngine(
-      new WebpOnly(),
-      makeImageConfig({
-        formats: ['webp'],
-        encode: { formats: { avif: { quality: 2 } } },
-      }),
-      'test',
-    ),
-    { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
+    profileWorld({
+      profiles: {
+        card: { geometry: { mode: 'inside', width: 50 }, formats: ['jpg'] },
+      },
+    }),
+    /jpeg.*encode.flatten.formats/,
   );
 });
 
@@ -131,7 +162,7 @@ test('JPEG aliases use their own encoder and flatten settings', async () => {
     const world = await profileWorld({
       body,
       profiles: {
-        card: { geometry: { mode: 'width', width: 20 }, formats: ['jpg'] },
+        card: { geometry: { mode: 'inside', width: 20 }, formats: ['jpg'] },
       },
       config: {
         encode: {

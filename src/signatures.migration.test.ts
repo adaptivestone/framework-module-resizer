@@ -2,10 +2,10 @@
 // application pipeline version did not change.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Catalog } from './catalog.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { isFreshRow } from './freshness.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { Profiles } from './profiles.ts';
 import {
   canonicalJson,
   encodeSignature,
@@ -27,7 +27,7 @@ function previousRecipe(
       format,
       ...(geometryPolicy ? { geometryPolicy: 'step-independent-v1' } : {}),
       encode: config.encode.formats[format] ?? {},
-      sharpen: sharpen !== false && (fit ? sharpen.fit : sharpen.cover),
+      sharpen: sharpen !== false && (fit ? sharpen.inside : sharpen.cover),
       flatten: config.encode.flatten.formats.includes(format)
         ? config.encode.flatten.background
         : null,
@@ -65,7 +65,7 @@ test('old step-dependent raw geometry rows are stale without changing the pipeli
   assert.equal(
     isFreshRow(stored('jpeg', old), {
       origin,
-      encodeSig: encodeSignature(config, { format: 'jpeg', fit: false }),
+      encodeSig: encodeSignature(config, { format: 'jpeg', mode: 'cover' }),
     }),
     false,
   );
@@ -77,7 +77,7 @@ test('old shared-frame animation rows are stale even with the new geometry polic
   assert.equal(
     isFreshRow(stored('webp', old), {
       origin,
-      encodeSig: encodeSignature(config, { format: 'webp', fit: false }),
+      encodeSig: encodeSignature(config, { format: 'webp', mode: 'cover' }),
     }),
     false,
   );
@@ -95,7 +95,7 @@ test('profile stamps and recipes include the new geometry policy', () => {
     height: 300,
     upscale: false,
   };
-  const profiles = new Profiles(
+  const profiles = new Catalog(
     { avatar: { geometry, formats: ['jpeg'] } },
     config,
     pipelines,

@@ -353,16 +353,19 @@ test('public revoke drains current and retained URLs with the unbounded safe-int
     },
   );
   const { storage, deleted } = memoryStorage({ withDelete: true });
-  const resizer = await createResizer({
-    name: scope.resizer,
-    storage,
-    media: store,
-    logger: silentLogger,
-    profiles: {
-      thumb: { geometry: { mode: 'width', width: 10 }, formats: ['jpeg'] },
+  const resizer = await createResizer(
+    {},
+    {
+      name: scope.resizer,
+      storage,
+      media: store,
+      logger: silentLogger,
+      profiles: {
+        thumb: { geometry: { mode: 'inside', width: 10 }, formats: ['jpeg'] },
+      },
+      pipelines: { default: {} },
     },
-    pipelines: { default: {} },
-  });
+  );
   const result = await resizer.revoke({
     mediaId: id,
     pipeline: scope.pipeline,

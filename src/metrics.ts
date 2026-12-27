@@ -27,16 +27,7 @@ export interface LogMetricsOptions {
 const DEFAULT_SUMMARY_INTERVAL_MS = 60_000;
 
 // The read outcomes in the order the summary lists them; an outcome not listed here follows them.
-const READ_OUTCOMES = [
-  'ready',
-  'enqueued',
-  'in-flight',
-  'suppressed',
-  'eager-only',
-  'no-original',
-  'unknown-pipeline',
-  'failed',
-];
+const READ_OUTCOMES = ['ready', 'suppressed', 'failed'];
 
 // The variant outcomes that are summed; `failed` gets a line of its own.
 const SUMMED_VARIANT_OUTCOMES = new Set(['stored', 'duplicate', 'rendered']);

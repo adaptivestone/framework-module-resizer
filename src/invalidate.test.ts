@@ -30,12 +30,15 @@ async function fixture() {
   };
   const media = docMedia(new Map([['m', doc]]));
   const { storage, deleted } = memoryStorage({ withDelete: true });
-  const images = await createResizer({
-    storage,
-    media,
-    logger: silentLogger,
-    profiles: {},
-  });
+  const images = await createResizer(
+    {},
+    {
+      storage,
+      media,
+      logger: silentLogger,
+      profiles: {},
+    },
+  );
   return { doc, media, images, deleted };
 }
 

@@ -20,8 +20,8 @@ const bytes = await sharp({
   .png()
   .toBuffer();
 const profiles = {
-  small: { geometry: { mode: 'width', width: 8 }, formats: ['webp'] },
-  large: { geometry: { mode: 'width', width: 16 }, formats: ['webp'] },
+  small: { geometry: { mode: 'inside', width: 8 }, formats: ['webp'] },
+  large: { geometry: { mode: 'inside', width: 16 }, formats: ['webp'] },
 } as const satisfies ProfileCatalog;
 afterEach(resetResizerForTests);
 async function world(

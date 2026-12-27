@@ -68,9 +68,12 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
 }, async () => {
   // The queue scaffold: its config imports both defaults from …/framework.js and writes the full
   // worker section, which the environment file below switches on field by field.
-  await loadScaffold([], "{ formats: ['webp'], worker: { enabled: true } }");
+  await loadScaffold(
+    [],
+    '{ upload: { maxBytes: 1234 }, worker: { enabled: true } }',
+  );
   const resolved = getResizeConfig();
-  assert.deepEqual(resolved.image.formats, ['webp']);
+  assert.equal(resolved.image.upload.maxBytes, 1234);
   assert.deepEqual(resolved.image.upload.formats, [
     'jpeg',
     'png',
@@ -91,12 +94,12 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
   assert.equal(processConfig.queues.get('default')?.section.driver, 'database');
 });
 
-test('an eager scaffold switches the worker on from an environment file that sets only worker.enabled', {
+test('an inline scaffold switches the worker on from an environment file that sets only worker.enabled', {
   skip,
 }, async () => {
-  // The eager config has no worker section: the override's one key merges into nothing, and
+  // The inline config has no worker section: the override's one key merges into nothing, and
   // the missing keys come from defaultWorkerOptions.
-  await loadScaffold(['--eager'], '{ worker: { enabled: true } }');
+  await loadScaffold(['--inline'], '{ worker: { enabled: true } }');
   const processConfig = getProcessConfig();
   assert.deepEqual(processConfig.worker, {
     enabled: true,
@@ -104,5 +107,5 @@ test('an eager scaffold switches the worker on from an environment file that set
     sharpCache: false,
   });
   assert.equal(processConfig.queues.size, 0);
-  assert.equal(getResizeConfig().queue, undefined);
+  assert.equal(getResizeConfig().queue, false);
 });

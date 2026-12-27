@@ -1,3 +1,25 @@
+# 0.7.0
+
+Breaking release. See [upgrading from 0.6.1](./UPGRADING.md#from-061-to-070).
+
+**Breaking changes**
+
+- Use `cover` for a cropped rectangle and `inside` for one or two bounds. Remove the
+  separate width and height modes. All inside sizes use `encode.sharpen.inside`.
+  One-sided previews now default to no sharpening. Drain their old tasks before upgrading.
+- Declare outputs once per profile. Remove top-level `formats` and verify only selected
+  codecs. Keep `upload.formats` and `encode.formats` for input and encoder settings.
+- Use one factory signature, `createResizer(config, options)`. The CLI flag for hosts
+  without a queue is now `--inline`.
+- Drop the empty context on steps and hooks and the redundant `ProfileOptions`, `HookFn`
+  and `ObserverName` exports. Steps receive profile, format and geometry. Upload and
+  adoption results now type all original metadata as required.
+
+**Internal**
+
+- Compile one catalog for reads, inline processing and workers. Plan each animation's
+  frame budget once. Existing two-sided 0.6.1 recipes, queues and indexes remain valid.
+
 # 0.6.1
 
 **Fixes**

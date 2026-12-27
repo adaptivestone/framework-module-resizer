@@ -98,7 +98,7 @@ describe('Resizer constructor — driver wiring', () => {
     const eager = new FrameworkResizer(baseOpts());
     assert.ok(eager.media instanceof FrameworkMediaStore);
     await eager.ready();
-    assert.equal(eager.locks, undefined); // no `queue` section: eager only
+    assert.equal(eager.locks, undefined); // no `queue` section: inline only
     resetResizerForTests();
     const tasks = new MemoryTaskQueue();
     const gating = new FrameworkResizer({ ...baseOpts(), tasks });
@@ -130,7 +130,7 @@ describe('Resizer constructor — driver wiring', () => {
     assert.equal(r.locks, locks);
   });
 
-  test('task queue is undefined when the config has no queue (eager-only host)', async () => {
+  test('task queue is undefined when the config has no queue (inline-only host)', async () => {
     const r = new FrameworkResizer(baseOpts());
     await r.ready();
     assert.equal(r.tasks, undefined);
@@ -185,11 +185,11 @@ describe('Resizer constructor — driver wiring', () => {
     resetAppInstance();
     const r = new FrameworkResizer(baseOpts());
     setAppInstance({
-      getConfig: () => makeResizeConfig({ formats: ['webp'] }),
+      getConfig: () => makeResizeConfig({ upload: { formats: ['webp'] } }),
       getModel: () => ({}),
       logger: { info() {}, warn() {}, error() {} },
     } as never);
-    assert.deepEqual(r.config.formats, ['webp']);
+    assert.deepEqual(r.config.upload.formats, ['webp']);
   });
 
   test('the default media store loads from the Resizer’s own media model', async () => {
@@ -304,7 +304,7 @@ describe('drivers given as functions', () => {
       media,
     });
     assert.equal(r.media, media);
-    assert.equal(r.locks, undefined); // not given: eager only, nothing to wait for
+    assert.equal(r.locks, undefined); // not given: inline only, nothing to wait for
     assert.equal(r.tasks, undefined);
     assert.throws(() => r.storage, /has not loaded `storage`/);
   });
@@ -672,7 +672,7 @@ describe('ports', () => {
     assert.deepEqual(errors, []);
   });
 
-  test('an eager-only Resizer needs no locks, and has no db', async () => {
+  test('an inline-only Resizer needs no locks, and has no db', async () => {
     const r = new Resizer({ storage, media: fakeMedia() });
     await r.ready();
     assert.equal(r.locks, undefined);
@@ -721,7 +721,7 @@ describe('a Resizer on a router', () => {
   ) =>
     new Resizer({
       profiles,
-      config: makeImageConfig({ formats: ['webp'] }),
+      config: makeImageConfig(),
       logger: { info() {}, warn() {}, error() {} },
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -876,7 +876,7 @@ describe('coordination', () => {
     const tasks = new MemoryTaskQueue();
     const r = new Resizer({
       profiles,
-      config: makeImageConfig({ formats: ['webp'] }),
+      config: makeImageConfig(),
       logger: {
         info() {},
         warn() {},
@@ -915,7 +915,7 @@ describe('coordination', () => {
     assert.equal(taskCoordinationOf(r).gateTtlMs, 60_000);
   });
 
-  test('coordination given as a function is read once, when the task queue is set up; an eager-only Resizer never reads it', async () => {
+  test('coordination given as a function is read once, when the task queue is set up; an inline-only Resizer never reads it', async () => {
     let reads = 0;
     const r = new Resizer({
       profiles,
@@ -939,7 +939,7 @@ describe('coordination', () => {
     assert.equal(reads, 1);
     assert.equal(taskCoordinationOf(r).cooldownMs, 30_000);
 
-    // Invalid, but never read: an eager-only Resizer has no task queue to coordinate.
+    // Invalid, but never read: an inline-only Resizer has no task queue to coordinate.
     let eagerReads = 0;
     const eager = new Resizer({
       profiles,
@@ -1020,7 +1020,7 @@ describe('queueName', () => {
   const queued = (opts: Partial<ResizerOptions> = {}) =>
     new Resizer({
       profiles,
-      config: makeImageConfig({ formats: ['webp'] }),
+      config: makeImageConfig(),
       logger: silent,
       storage: fakeStorage(),
       media: fakeMedia(),
@@ -1155,15 +1155,15 @@ describe('Resizer registry', () => {
   test('each Resizer keeps its own config', () => {
     const a = new FrameworkResizer({
       ...baseOpts(),
-      config: makeResizeConfig({ formats: ['webp'] }),
+      config: makeResizeConfig({ upload: { formats: ['webp'] } }),
     });
     const b = new FrameworkResizer({
       ...baseOpts(),
       name: 'b',
-      config: makeResizeConfig({ formats: ['jpeg'] }),
+      config: makeResizeConfig({ upload: { formats: ['jpeg'] } }),
     });
-    assert.deepEqual(a.config.formats, ['webp']);
-    assert.deepEqual(b.config.formats, ['jpeg']);
+    assert.deepEqual(a.config.upload.formats, ['webp']);
+    assert.deepEqual(b.config.upload.formats, ['jpeg']);
   });
 
   test('getResizer() names the missing Resizer', () => {
@@ -1242,7 +1242,14 @@ describe('Resizer registry', () => {
     const r = new Resizer(core);
     assert.equal(r.logger, console);
     assert.equal(r.tasks, undefined);
-    assert.deepEqual(r.config.formats, ['jpeg', 'webp', 'avif']);
+    assert.deepEqual(r.config.upload.formats, [
+      'jpeg',
+      'png',
+      'webp',
+      'avif',
+      'gif',
+      'svg',
+    ]);
   });
 
   test('resetResizerForTests() forgets every Resizer', () => {

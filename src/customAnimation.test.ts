@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import { Catalog } from './catalog.ts';
 import type { Raster } from './contracts/decoder.ts';
 import type { EncodeRequest, EngineCallOptions } from './contracts/engine.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { Profiles } from './profiles.ts';
 import { FakeEngine } from './testHelpers/fakeEngine.ts';
 import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
@@ -54,18 +54,17 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   const engine = new AnimatedAvifEngine();
   const profiles = {
     animation: {
-      geometry: { mode: 'width', width: 2 },
+      geometry: { mode: 'inside', width: 2 },
       formats: ['avif'],
       stale: 'same-source-and-pipeline',
     },
     still: {
-      geometry: { mode: 'width', width: 2 },
+      geometry: { mode: 'inside', width: 2 },
       formats: ['jpeg'],
     },
   } as const satisfies ProfileCatalog;
   const config: DeepPartial<ResizeConfig> = {
     animated: true,
-    formats: ['avif', 'jpeg'],
     limits: { animationFrames: 10, sourcePixels: 10_000, inputPixels: 10_000 },
   };
   const world = await profileWorld({
@@ -121,16 +120,16 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   );
 });
 
-test('the built-in engine retains the existing profile recipes', () => {
+test('the built-in engine signs inside profiles consistently across animation settings', () => {
   const expected = [
-    ['84e18d7b8ac5e2cc', '1557322850d4274d', '3daf05f721f34063'],
-    ['84e18d7b8ac5e2cc', '04207a68a62f691f', '3daf05f721f34063'],
+    ['085f7c07e963c548', '32922519b5e4d49d', '4945737f5a4db6ee'],
+    ['085f7c07e963c548', 'e0b1cbfa32951802', '4945737f5a4db6ee'],
   ];
   for (const [index, animated] of [false, true].entries()) {
-    const catalog = new Profiles(
+    const catalog = new Catalog(
       {
         thumb: {
-          geometry: { mode: 'width', width: 200 },
+          geometry: { mode: 'inside', width: 200 },
           formats: ['jpeg', 'webp', 'avif'],
         },
       },

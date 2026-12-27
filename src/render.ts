@@ -155,7 +155,6 @@ export function firstFrame(raster: Raster): Raster {
 export interface BeforeStepMeta {
   media: MediaLike;
   source: SourceInfo;
-  ctx: Record<string, unknown>;
   signal?: AbortSignal; // the worker's stop: each beforeStep's `meta.signal`, not the task's signal
 }
 
@@ -474,7 +473,6 @@ export class SizedRasters {
 
 export interface EncodeOptions {
   steps: readonly VariantStep[];
-  ctx: Record<string, unknown>;
   encode: ResizeConfig['encode'];
   limits: ResizeLimits;
   engine: ImageEngine;
@@ -502,13 +500,14 @@ async function runSteps(
   const data = Buffer.allocUnsafeSlow(sized.data.length);
   sized.data.copy(data);
   let raster: Raster = { data, info: { ...sized.info } };
+  const { profile, format, geometry } = plan.variant;
+  const variant = Object.freeze({ profile, format, geometry });
   for (const step of opts.steps) {
     limitStepRaster(raster, opts.limits.processingTimeoutSeconds);
     raster = straightAlpha(
       stepResult(
         await step(raster, {
-          variant: plan.variant,
-          ctx: opts.ctx,
+          variant,
           media: opts.media,
           source: opts.source,
           signal: opts.stop,

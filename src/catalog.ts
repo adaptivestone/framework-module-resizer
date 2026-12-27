@@ -1,16 +1,82 @@
-// A stored row or a queued request can only identify a profile. The compiled catalog
-// supplies every rendering parameter, including dimensions and pipeline version.
-import { ResizeSetupError } from './errors.ts';
+// Compile once at startup. Only this catalog can turn a profile name into a
+// render request. In particular a queue payload cannot supply its own geometry.
+import type { ImageEngine } from './contracts/engine.ts';
+import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { expectedOrigin, isFreshRow } from './freshness.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { getPreviewIdentity, storedPreviewRows } from './images.ts';
-import type { CompiledVariant, Profiles } from './profiles.ts';
+import type { PipelineRegistry } from './pipelines.ts';
+import type { CompiledVariant } from './plan.ts';
+import {
+  canonicalJson,
+  encodeSignature,
+  qualityIndependentSignature,
+  shortHash,
+} from './signatures.ts';
 import type {
   MediaLike,
   MissingPreview,
   Preview,
   PreviewScope,
+  ProfileCatalog,
+  ProfileGeometry,
+  ResizeConfig,
 } from './types.d.ts';
+
+export interface CompiledProfile {
+  name: string;
+  pipeline: string;
+  allowStale: boolean;
+  variants: readonly CompiledVariant[];
+}
+
+function invalid(name: string, reason: string): never {
+  throw new ResizeConfigError(`resize profile '${name}': ${reason}`, {
+    code: 'RESIZE_CONFIG_INVALID',
+  });
+}
+
+function geometryOf(
+  name: string,
+  input: ProfileGeometry,
+  cap: number,
+): ProfileGeometry {
+  if (input?.mode !== 'cover' && input?.mode !== 'inside') {
+    invalid(
+      name,
+      "use 'cover' with both sides or 'inside' with one or both sides. One-sided profiles now use encode.sharpen.inside",
+    );
+  }
+  const { mode, width, height, upscale = false } = input;
+  if (typeof upscale !== 'boolean') {
+    invalid(name, 'upscale must be a boolean');
+  }
+  const dimension = (side: string, value?: number) => {
+    if (
+      value === undefined ||
+      !Number.isSafeInteger(value) ||
+      value < 1 ||
+      value > cap
+    ) {
+      invalid(name, `${side} must be an integer from 1 to ${cap}`);
+    }
+    return value;
+  };
+  if (mode === 'inside') {
+    if (height === undefined) {
+      return { mode, width: dimension('width', width), upscale };
+    }
+    if (width === undefined) {
+      return { mode, height: dimension('height', height), upscale };
+    }
+  }
+  return {
+    mode,
+    width: dimension('width', width),
+    height: dimension('height', height),
+    upscale,
+  };
+}
 
 function invalidTaskProfile(sizeKey: string | undefined) {
   return new ResizeSetupError(
@@ -20,10 +86,135 @@ function invalidTaskProfile(sizeKey: string | undefined) {
 }
 
 export class Catalog {
-  readonly profiles?: Profiles;
+  readonly #profiles = new Map<string, CompiledProfile>();
+  readonly #formats = new Set<string>();
+  get formats(): string[] {
+    return [...this.#formats];
+  }
 
-  constructor({ profiles }: { profiles?: Profiles }) {
-    this.profiles = profiles;
+  constructor(
+    input: ProfileCatalog,
+    config: ResizeConfig,
+    pipelines: PipelineRegistry,
+    engine: ImageEngine,
+  ) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      invalid('catalog', 'expected a profile map');
+    }
+    for (const [name, spec] of Object.entries(input)) {
+      if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+        invalid(name, 'use letters, digits, underscores or hyphens');
+      }
+      if (!spec || !Array.isArray(spec.formats) || !spec.formats.length) {
+        invalid(name, 'expected a non-empty list of formats');
+      }
+      const pipeline = spec.pipeline ?? 'default';
+      if (!pipelines.has(pipeline)) {
+        invalid(name, `unknown pipeline '${pipeline}'`);
+      }
+      if (
+        spec.stale !== undefined &&
+        spec.stale !== 'never' &&
+        spec.stale !== 'same-source-and-pipeline'
+      ) {
+        invalid(name, 'invalid stale policy');
+      }
+      const steps = pipelines.get(pipeline);
+      const geometry = Object.freeze(
+        geometryOf(name, spec.geometry, config.limits.resultDimension),
+      );
+      const variants: CompiledVariant[] = [];
+      for (const format of new Set(spec.formats)) {
+        if (
+          typeof format !== 'string' ||
+          !format.trim() ||
+          !Object.hasOwn(config.encode.formats, format)
+        ) {
+          throw new ResizeConfigError(
+            `resize profile '${name}': missing encode.formats entry for '${String(format)}'${format === 'jpg' ? ". Use 'jpeg' or also add 'jpg' to encode.flatten.formats" : ''}`,
+            { code: 'RESIZE_CONFIG_FORMATS_INVALID' },
+          );
+        }
+        if (!engine.formats.includes(format)) {
+          throw new ResizeSetupError(
+            `resize profile '${name}': engine '${engine.id}' does not write '${format}'`,
+            { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
+          );
+        }
+        this.#formats.add(format);
+        const animated =
+          engine.animatedFormats.includes(format) && config.animated;
+        // Quality is the only setting allowed to differ for a stale response.
+        const stamp = shortHash(
+          canonicalJson({
+            geometry,
+            pipeline,
+            version: steps.version,
+            engine: engine.id,
+            animated,
+            before: steps.beforeSteps?.length ?? 0,
+            after: steps.steps?.length ?? 0,
+            settings: qualityIndependentSignature(config, {
+              format,
+              mode: geometry.mode,
+              animated,
+            }),
+          }),
+        );
+        variants.push(
+          Object.freeze({
+            profile: name,
+            sizeKey: `@${name}`,
+            format,
+            geometry,
+            profileStamp: stamp,
+            recipe: encodeSignature(config, {
+              format,
+              mode: geometry.mode,
+              version: stamp,
+              animated,
+            }),
+          }),
+        );
+      }
+      this.#profiles.set(name, {
+        name,
+        pipeline,
+        allowStale:
+          spec.stale === 'same-source-and-pipeline' &&
+          steps.serveStale !== false,
+        variants,
+      });
+    }
+  }
+
+  select(names: readonly string[]): CompiledProfile[] {
+    if (!Array.isArray(names)) {
+      invalid('catalog', 'expected a list of profile names');
+    }
+    return [...new Set(names)].map((name) => {
+      const profile = this.#profiles.get(name);
+      if (!profile) {
+        throw new ResizeSetupError(`resize: unknown profile '${name}'`, {
+          code: 'RESIZE_SIZE_INVALID',
+          retryable: false,
+        });
+      }
+      return profile;
+    });
+  }
+
+  #find(
+    pipeline: string,
+    sizeKey: string,
+    format: string,
+  ): CompiledVariant | undefined {
+    const profile = this.#profiles.get(sizeKey.slice(1));
+    return profile?.pipeline === pipeline
+      ? profile.variants.find(
+          (v) => v.format === format && v.sizeKey === sizeKey,
+        )
+      : undefined;
   }
 
   identity(
@@ -56,11 +247,7 @@ export class Catalog {
     }
     const generation = generationOf(media, scope);
     for (const row of storedPreviewRows(media, scope)) {
-      const variant = this.profiles?.find(
-        scope.pipeline,
-        row.sizeKey,
-        row.format,
-      );
+      const variant = this.#find(scope.pipeline, row.sizeKey, row.format);
       if (
         !variant ||
         row.sourceRevision !== revision ||
@@ -110,7 +297,7 @@ export class Catalog {
       }
       const compiled =
         typeof variant?.sizeKey === 'string'
-          ? this.profiles?.find(scope.pipeline, variant.sizeKey, variant.format)
+          ? this.#find(scope.pipeline, variant.sizeKey, variant.format)
           : undefined;
       if (
         !compiled ||

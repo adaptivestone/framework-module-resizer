@@ -39,18 +39,20 @@ async function world(queue?: MemoryTaskQueue) {
   const files = memoryStorage({ withDelete: true });
   const media = docMedia(docs);
   const build = (quality = 80, version = '1') =>
-    createResizer({
-      profiles,
-      logger,
-      storage: files.storage,
-      media,
-      queue,
-      config: { encode: { formats: { webp: { quality }, jpeg: { quality } } } },
-      pipelines: {
-        default: { version },
-        avatar: { version, steps: [(r) => r] },
+    createResizer(
+      { encode: { formats: { webp: { quality }, jpeg: { quality } } } },
+      {
+        profiles,
+        logger,
+        storage: files.storage,
+        media,
+        tasks: queue,
+        pipelines: {
+          default: { version },
+          avatar: { version, steps: [(r) => r] },
+        },
       },
-    });
+    );
   const images = await build();
   const original = await images.uploadOriginal({ body, visibility: 'private' });
   const file: MediaLike = { id: 'a', original, previews: [] };
@@ -149,7 +151,7 @@ test('lazy demand is canonical on the worker and superseded requests cannot rend
   ]);
   Object.assign(task.previews[0], {
     requestedWidth: 2,
-    geometry: { mode: 'width', width: 2 },
+    geometry: { mode: 'inside', width: 2 },
   });
   await worker.processTask(task);
   assert.equal(file.previews?.[0].actualWidth, 50);
@@ -174,12 +176,12 @@ test('profile geometry, pipeline and encoder are validated at construction', asy
   const storage = memoryStorage().storage;
   const media = docMedia(new Map());
   for (const spec of [
-    { ...profiles.article, geometry: { mode: 'width', width: 0 } as const },
+    { ...profiles.article, geometry: { mode: 'inside', width: 0 } as const },
     { ...profiles.article, pipeline: 'unknown' },
     { ...profiles.article, formats: ['unknown'] },
   ]) {
     await assert.rejects(
-      createResizer({ logger, storage, media, profiles: { test: spec } }),
+      createResizer({}, { logger, storage, media, profiles: { test: spec } }),
       {
         code:
           spec.formats[0] === 'unknown'
@@ -189,34 +191,38 @@ test('profile geometry, pipeline and encoder are validated at construction', asy
     );
   }
   await assert.rejects(
-    createResizer({
-      logger,
-      storage,
-      media,
-      profiles: { article: profiles.article },
-      config: { encode: { formats: { webp: { quality: 101 } } } },
-    }),
+    createResizer(
+      { encode: { formats: { webp: { quality: 101 } } } },
+      {
+        logger,
+        storage,
+        media,
+        profiles: { article: profiles.article },
+      },
+    ),
   );
 });
 
 test('a catalog snapshots both geometry and encoder settings', async () => {
-  const geometry = { mode: 'width', width: 15 } as const;
+  const geometry = { mode: 'inside', width: 15 } as const;
   const spec = { geometry: { ...geometry, width: 15 }, formats: ['webp'] };
   const webp = { quality: 70 };
   const file: MediaLike = { id: 'file', previews: [] };
   const media = docMedia(new Map([['file', file]]));
   const { storage } = memoryStorage();
-  const images = await createResizer({
-    storage,
-    logger,
-    profiles: { small: spec },
-    media: {
-      loadMedia: media.loadMedia,
-      commit: media.commit,
-      invalidatePreviews: media.invalidatePreviews,
+  const images = await createResizer(
+    { encode: { formats: { webp } } },
+    {
+      storage,
+      logger,
+      profiles: { small: spec },
+      media: {
+        loadMedia: media.loadMedia,
+        commit: media.commit,
+        invalidatePreviews: media.invalidatePreviews,
+      },
     },
-    config: { encode: { formats: { webp } } },
-  });
+  );
   webp.quality = 1;
   spec.geometry.width = 5;
   assert.equal(images.config.encode.formats.webp.quality, 70);
@@ -252,28 +258,31 @@ test('a timed out queue mutation stays unconfirmed', async () => {
 test('inline results distinguish a permanent failure from the sibling format that was stored', async () => {
   const { media, storage } = await world();
   const { ResizeSetupError } = await import('./index.ts');
-  const images = await createResizer({
-    logger,
-    storage,
-    media,
-    profiles: { avatar: profiles.avatar },
-    pipelines: {
-      avatar: {
-        version: '2',
-        steps: [
-          (r, { variant }) => {
-            if (variant.format === 'jpeg') {
-              throw new ResizeSetupError('unsupported host setting', {
-                retryable: false,
-                code: 'HOST_UNSUPPORTED_SETTING',
-              });
-            }
-            return r;
-          },
-        ],
+  const images = await createResizer(
+    {},
+    {
+      logger,
+      storage,
+      media,
+      profiles: { avatar: profiles.avatar },
+      pipelines: {
+        avatar: {
+          version: '2',
+          steps: [
+            (r, { variant }) => {
+              if (variant.format === 'jpeg') {
+                throw new ResizeSetupError('unsupported host setting', {
+                  retryable: false,
+                  code: 'HOST_UNSUPPORTED_SETTING',
+                });
+              }
+              return r;
+            },
+          ],
+        },
       },
     },
-  });
+  );
   const result = await images.ensure('a', ['avatar'], { mode: 'inline' });
   assert.equal(result[0].status, 'created');
   assert.deepEqual(result[1], {
@@ -288,23 +297,26 @@ test('inline results distinguish a permanent failure from the sibling format tha
 test('invalidation by id supersedes an inline render and also retires earlier queued demand', async () => {
   const queue = new MemoryTaskQueue();
   const { images, media, storage, file } = await world(queue);
-  const guarded = await createResizer({
-    logger,
-    storage,
-    media,
-    profiles: { avatar: profiles.avatar },
-    pipelines: {
-      avatar: {
-        version: '2',
-        beforeSteps: [
-          async (r) => {
-            await images.invalidate({ mediaId: 'a', pipeline: 'avatar' });
-            return r;
-          },
-        ],
+  const guarded = await createResizer(
+    {},
+    {
+      logger,
+      storage,
+      media,
+      profiles: { avatar: profiles.avatar },
+      pipelines: {
+        avatar: {
+          version: '2',
+          beforeSteps: [
+            async (r) => {
+              await images.invalidate({ mediaId: 'a', pipeline: 'avatar' });
+              return r;
+            },
+          ],
+        },
       },
     },
-  });
+  );
   const request = await images.ensure('a', ['avatar'], { mode: 'queue' });
   assert.equal(request[0].status, 'accepted');
   const result = await guarded.ensure('a', ['avatar'], { mode: 'inline' });
@@ -332,12 +344,15 @@ test('a missing commit protocol is rejected before the first read', async () => 
     invalidatePreviews: media.invalidatePreviews,
   };
   await assert.rejects(
-    createResizer({
-      logger,
-      storage,
-      media: broken,
-      profiles: { article: profiles.article },
-    }),
+    createResizer(
+      {},
+      {
+        logger,
+        storage,
+        media: broken,
+        profiles: { article: profiles.article },
+      },
+    ),
     { code: 'RESIZE_MEDIA_COMMIT_MISSING', retryable: false },
   );
 });
@@ -360,24 +375,27 @@ test('portrait and panoramic photos fill a 4:3 listing card, and the gallery ret
       .toBuffer();
     const files = memoryStorage({ withDelete: true });
     const docs = new Map<string, MediaLike>();
-    const images = await createResizer({
-      storage: files.storage,
-      media: docMedia(docs),
-      logger,
-      profiles: {
-        card: {
-          geometry: { mode: 'cover', width: 360, height: 270 },
-          formats: ['webp'],
+    const images = await createResizer(
+      {},
+      {
+        storage: files.storage,
+        media: docMedia(docs),
+        logger,
+        profiles: {
+          card: {
+            geometry: { mode: 'cover', width: 360, height: 270 },
+            formats: ['webp'],
+          },
+          gallery: {
+            geometry: { mode: 'inside', width: 360, height: 270 },
+            formats: ['webp'],
+          },
         },
-        gallery: {
-          geometry: { mode: 'inside', width: 360, height: 270 },
-          formats: ['webp'],
+        pipelines: {
+          default: { beforeSteps: [(r) => r], steps: [(r) => r] },
         },
       },
-      pipelines: {
-        default: { beforeSteps: [(r) => r], steps: [(r) => r] },
-      },
-    });
+    );
     const original = await images.uploadOriginal({
       body,
       visibility: 'private',
@@ -442,4 +460,48 @@ test('an incomplete snapshot or malformed revision never schedules speculative w
     assert.equal(demand[0].status, 'failed');
   }
   assert.equal(dispatched, false);
+});
+
+test('invalid geometry, removed keys and the old factory shape fail at setup', async () => {
+  const options = {
+    logger,
+    storage: memoryStorage().storage,
+    media: docMedia(new Map()),
+    profiles: { article: profiles.article },
+  };
+  for (const geometry of [
+    { mode: 'width', width: 50 },
+    { mode: 'height', height: 25 },
+    { mode: 'inside' },
+    { mode: 'cover', height: 25 },
+    { mode: 'cover', width: 50 },
+    { mode: 'inside', height: null },
+    { mode: 'inside', width: 25, height: 0 },
+    { mode: 'inside', width: 5.5 },
+    { mode: 'inside', height: 5001 },
+  ]) {
+    await assert.rejects(
+      createResizer(
+        {},
+        {
+          ...options,
+          profiles: {
+            test: { geometry: geometry as never, formats: ['webp'] },
+          },
+        },
+      ),
+      { code: 'RESIZE_CONFIG_INVALID' },
+    );
+  }
+  // @ts-expect-error driver instances and profiles now belong to the second argument
+  await assert.rejects(createResizer(options), /second argument/);
+  // @ts-expect-error a global output list is ambiguous with per-profile formats
+  await assert.rejects(createResizer({ formats: ['webp'] }, options), {
+    code: 'RESIZE_CONFIG_REMOVED_KEY',
+  });
+  await assert.rejects(
+    // @ts-expect-error removed keys must fail even after merging defaults
+    createResizer({ encode: { sharpen: { fit: true } } }, options),
+    /sharpen.inside/,
+  );
 });

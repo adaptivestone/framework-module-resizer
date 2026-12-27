@@ -9,7 +9,6 @@ import type {
 // and `defaultCoordination` a Resizer's missing coordination. Framework hosts import
 // `defaultFrameworkResizeConfig` and `defaultWorkerOptions` from …/framework.js instead.
 const defaultResizeConfig: ResizeConfig = {
-  formats: ['jpeg', 'webp', 'avif'],
   upload: {
     maxBytes: 25 * 1024 * 1024,
     formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'],
@@ -22,7 +21,7 @@ const defaultResizeConfig: ResizeConfig = {
       webp: { quality: 82, effort: 4 },
       avif: { quality: 64, effort: 4 },
     },
-    sharpen: { cover: true, fit: false },
+    sharpen: { cover: true, inside: false },
     flatten: { formats: ['jpeg'], background: '#ffffff' },
   },
   limits: {

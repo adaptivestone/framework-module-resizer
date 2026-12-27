@@ -7,13 +7,13 @@
 // - storage: that file's `storage` section, through its driver ('local', 's3', or one the host
 //   registers in `drivers`);
 // - queueName and tasks: that file's `queue` names one of the `queues` in src/config/resize.ts (no
-//   `queue`: 'default' when there are queues, else eager only; false: eager only). The task queue
+//   `queue`: 'default' when there are queues, else inline only; false: inline only). The task queue
 //   holds every queue of the file, each on its backend: one backend's task queue itself, or a
 //   router over several, whose backends are built when a queue on them is first used. Every
 //   FrameworkResizer shares it;
 // - locks: FrameworkLockStore (the framework's own Lock model) beside a task queue that takes gate
 //   locks (SQS, or a router, which needs it only for a queue on SQS); none beside the database
-//   queue, which keeps the gate in its task rows, and none for an eager-only Resizer;
+//   queue, which keeps the gate in its task rows, and none for an inline-only Resizer;
 // - coordination: `coordination` in src/config/resize.ts, which the core validates;
 // - logger and events: the app's;
 // - metrics: a LogMetrics on that logger, whose open window is written on the app's `shutdown`.
@@ -87,7 +87,7 @@ export interface FrameworkResizerOptions<
   // default: FrameworkLockStore (the framework's Lock model) beside a task queue that takes gate
   // locks (SQS, or several backends); none beside the database queue or without a task queue
   locks?: LockStore;
-  // default: the task queue of the `queues` in src/config/resize.ts; `false` = eager only,
+  // default: the task queue of the `queues` in src/config/resize.ts; `false` = inline only,
   // whatever the config says. Given here, the queue is not chosen from `queues`, but a
   // src/config/resize.ts that exists is still validated whole when `coordination` is read from it.
   tasks?: TaskQueue | false;

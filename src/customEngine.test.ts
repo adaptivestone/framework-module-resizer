@@ -25,7 +25,7 @@ const source = (rgba = [200, 30, 90, 128]) => {
 };
 const profiles = {
   card: {
-    geometry: { mode: 'width' as const, width: 32 },
+    geometry: { mode: 'inside' as const, width: 32 },
     formats: ['jpeg', 'webp'],
   },
   avatar: {

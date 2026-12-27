@@ -22,27 +22,30 @@ storage.upload = async (args) => {
   return upload(args);
 };
 const media = docMedia(docs);
-const images = await createResizer({
-  profiles: {
-    thumb: { geometry: { mode: 'width', width: 20 }, formats: ['webp'] },
-  },
-  storage,
-  media,
-  queue: tasks,
-  logger,
-  pipelines: {
-    default: {
-      steps: [
-        async (raster) => {
-          print('the step is stalled');
-          // The host's work does not keep Node alive after the worker has flushed and returned.
-          await delay(20_000, undefined, { ref: false });
-          return raster;
-        },
-      ],
+const images = await createResizer(
+  {},
+  {
+    profiles: {
+      thumb: { geometry: { mode: 'inside', width: 20 }, formats: ['webp'] },
+    },
+    storage,
+    media,
+    tasks,
+    logger,
+    pipelines: {
+      default: {
+        steps: [
+          async (raster) => {
+            print('the step is stalled');
+            // The host's work does not keep Node alive after the worker has flushed and returned.
+            await delay(20_000, undefined, { ref: false });
+            return raster;
+          },
+        ],
+      },
     },
   },
-});
+);
 const body = await sharp({
   create: { width: 40, height: 20, channels: 3, background: 'red' },
 })

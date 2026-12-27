@@ -15,7 +15,6 @@ export type BeforeStep = (
     media: MediaLike;
     source: SourceInfo;
     scale: number;
-    ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
      * inline generation and under push delivery.
@@ -27,7 +26,7 @@ export type BeforeStep = (
 /**
  * Runs once per variant, after the resize and before the encode, on one frame of that size's pixels
  * (upright, 8-bit sRGB), and resolves with one frame. The raster is the step's own copy, so it may
- * write to it. `variant` carries the compiled profile's name, geometry, format and recipe.
+ * write to it. `variant` carries the compiled profile's name, geometry and format.
  * `rasterToSharp` / `sharpToRaster` wrap a step
  * written with Sharp, whatever the engine: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`,
  * and `rasterToSharp` puts `limits.processingTimeoutSeconds` on a chain from this raster or one made
@@ -40,7 +39,6 @@ export type VariantStep = (
     variant: ProfileVariant;
     media: MediaLike;
     source: SourceInfo;
-    ctx: Record<string, unknown>;
     /**
      * Aborts when the worker stops; never on a task timeout or a lost lease. Undefined in
      * inline generation and under push delivery.

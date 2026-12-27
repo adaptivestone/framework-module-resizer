@@ -3,6 +3,46 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.6.1 to 0.7.0
+
+Keep your media schema, task model and indexes. Two-sided `inside` and `cover` profiles
+with unchanged settings keep their 0.6.1 preview and queue recipes.
+
+| In 0.6 | In 0.7 |
+|---|---|
+| `{ mode: 'width', width: 640 }` | `{ mode: 'inside', width: 640 }` |
+| `{ mode: 'height', height: 480 }` | `{ mode: 'inside', height: 480 }` |
+| `encode.sharpen.fit` | `encode.sharpen.inside` |
+| Top-level `formats` | Remove it. Declare output formats on each profile. |
+| `createResizer({ config, profiles, storage, media, queue })` | `createResizer(config ?? {}, { profiles, storage, media, tasks: queue })` |
+| `resize-scaffold --eager` | `resize-scaffold --inline`, including with `--check` |
+| `HookFn`, `ObserverName`, `ProfileOptions` | `HookSignatures[HookName]` or a specific signature, `HookName`, `CreateResizerOptions` |
+
+**Pixel changes.** Old one-sided profiles used `sharpen.cover` (on by default).
+All `inside` profiles now use `sharpen.inside` (off by default). Turning it on
+also changes existing two-sided `inside` previews. Both modes still default to
+`upscale: false`. An `inside` profile needs at least one bound. A `cover` crop needs both.
+
+**Configuration.** Keep `upload.formats` for input policy and `encode.formats` for
+encoder options. Each output needs an encoder entry. Startup probes only the union
+of profile formats, empty for an upload-only instance. A config's `queue` remains a
+name or `false`. Pass a queue driver as `tasks` in the options. Framework apps keep
+their existing constructor. Use `read`, `readAndQueue` and `ensure` as before.
+
+If a custom engine explicitly typed its verification argument as a pick of `ResizeConfig`,
+use `EngineVerification` from the main entry. It still receives `formats`,
+`encode` and `limits`. Only the selected formats are probed.
+
+**Callbacks.** Drop the last empty `ctx` argument from hooks and mirrored events.
+Pipeline steps no longer receive `meta.ctx`. Use the stored media for input data.
+`meta.variant` exposes `profile`, `geometry` and `format`. Storage keys and recipe
+signatures stay internal. Driver factory contexts are unchanged. Bump the pipeline
+version if adapting a step changes its pixels.
+
+**Deployment.** For changed profiles, stop producers and drain affected tasks with
+the old workers. Deploy matching workers before resuming producers. Request changed
+previews again with `ensure` or `readAndQueue`. Unchanged profiles need no backfill.
+
 ## From 0.6.0 to 0.6.1
 
 Keep the same profile definitions, indexes and media schema. Update the API and workers
@@ -37,7 +77,7 @@ now requires `demandVersion` and the profile fields inside `previews`.
    Pass factory instances explicitly to `runWorker({ signal, resizers: [images] })`.
    Direct `new Resizer` instances need `register: true` for discovery via `getResizer`.
    Framework applications keep their registered adapter and await `verify()` at boot.
-5. Move the size allowlist to `profiles` as in [the example](./README.md#profiles-in-06).
+5. Move the size allowlist to `profiles` as in [the example](./README.md#profiles).
    Use `read(file, names)` for DTOs, `ensure(String(file.id), names, { mode: 'inline' })` at
    upload, `mode: 'queue'` for background work or `readAndQueue` for lazy generation.
    Inspect each result and reload the document after a write. Apply request-specific selection

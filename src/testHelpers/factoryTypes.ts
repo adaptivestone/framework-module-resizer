@@ -28,6 +28,7 @@ import type {
   LocalStorageConfig,
   MongoDatabaseConfig,
   PartialFrameworkResizeConfig,
+  ProfileGeometry,
   S3StorageConfig,
   SqsQueueConfig,
 } from '../types.d.ts';
@@ -78,7 +79,6 @@ export const wrong: ResizerConfig = {
 };
 
 export const partial: ResizerConfig = {
-  formats: ['webp'],
   limits: { sourcePixels: 1 },
 };
 
@@ -230,3 +230,17 @@ export function frameworkResizers(): Resizer[] {
     }),
   ];
 }
+
+export const geometryPins: ProfileGeometry[] = [
+  { mode: 'inside', width: 10 },
+  { mode: 'inside', height: 10 },
+  { mode: 'cover', width: 10, height: 10 },
+  // @ts-expect-error inside requires at least one bound
+  { mode: 'inside' },
+  // @ts-expect-error a crop requires the aspect ratio
+  { mode: 'cover', width: 10 },
+  // @ts-expect-error width is a dimension, not a mode
+  { mode: 'width', width: 10 },
+  // @ts-expect-error height is a dimension, not a mode
+  { mode: 'height', height: 10 },
+];

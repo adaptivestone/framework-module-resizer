@@ -253,12 +253,12 @@ assert.equal(typeof lambda.createSqsHandler, 'function');
 console.log('  ok  lambda.js loads with no peer at all: no framework, no mongoose, no AWS SDK');
 // createResizer builds the local storage through its built-in driver, imported on first use.
 const factory = await mod.createResizer(
-  { formats: ['webp'], storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
+  { storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
   { name: 'factory', media: new MemoryMedia(), logger: { info() {}, warn() {}, error() {} } },
 );
 
 assert.equal(factory.storage.constructor.name, 'LocalFsStorage');
-assert.deepEqual(factory.config.formats, ['webp']);
+assert.equal(factory.config.encode.formats.webp.quality, 82);
 // Without the AWS SDK, an s3 section is RESIZE_PEER_MISSING naming the package, not a crash.
 const s3Factory = mod.createResizer(
   { storage: { driver: 's3', bucketPublic: 'cdn' } },
@@ -455,18 +455,18 @@ const plainMedia: MediaStore = {
     invalidatePreviews: async () => ({ status: 'gone', generations:{}, removed: [] }),
 };
 const useProfiles = async (storage: ResizeStorage, file: MediaInput) => {
-  const images = await createResizer({
+  const images = await createResizer({}, {
     storage,
     media: {
       loadMedia: async () => null,
       commit: async () => ({ status: 'gone', stored: [], removed: [] }),
       invalidatePreviews: async () => ({ status: 'gone', generations: {}, removed: [] }),
     },
-    profiles: { thumb: { geometry: { mode: 'width', width: 320 }, formats: ['webp'] } },
+    profiles: { thumb: { geometry: { mode: 'inside', width: 320 }, formats: ['webp'] } },
   });
   const name: 'thumb' = images.read(file, ['thumb'])[0].profile;
-  const framework = new FrameworkResizer({ profiles: { card: { geometry: { mode:'width', width: 360 }, formats:['webp'] } } });
-  const direct = new Resizer({ storage, media:plainMedia, profiles:{ card: { geometry: { mode:'width', width:360 }, formats:['webp'] } } });
+  const framework = new FrameworkResizer({ profiles: { card: { geometry: { mode:'inside', width: 360 }, formats:['webp'] } } });
+  const direct = new Resizer({ storage, media:plainMedia, profiles:{ card: { geometry: { mode:'inside', width:360 }, formats:['webp'] } } });
   const workerInstances: Resizer[] = [images, direct, framework];
   void workerInstances;
   // @ts-expect-error framework profile names are checked
@@ -482,7 +482,6 @@ const useProfiles = async (storage: ResizeStorage, file: MediaInput) => {
 void useProfiles;
 // createResizer: one config object, each section through a built-in or registered driver.
 const factoryConfig = {
-  formats: ['webp'],
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   queues: { default: { driver: 'database' } },
 } satisfies ResizerConfig;
@@ -796,30 +795,36 @@ try {
     '  ok  the default scaffold compiles against the installed package',
   );
 
-  // (d3) `--eager`: only the construction site and the config, then its own --check.
-  const eagerDir = join(consumer, 'scaffold-eager');
-  mkdirSync(eagerDir);
-  writeEsmPackage(eagerDir);
+  // (d3) `--inline`: only the construction site and the config, then its own --check.
+  const inlineDir = join(consumer, 'scaffold-inline');
+  mkdirSync(inlineDir);
+  writeEsmPackage(inlineDir);
   run(
     'npx',
-    ['--no', '--', 'resize-scaffold', '--eager', '--agents', 'skip'],
-    eagerDir,
+    ['--no', '--', 'resize-scaffold', '--inline', '--agents', 'skip'],
+    inlineDir,
   );
-  const eagerSrc = join(eagerDir, 'src');
-  const eagerFiles = readdirSync(eagerSrc, { recursive: true })
+  const inlineSrc = join(inlineDir, 'src');
+  const inlineFiles = readdirSync(inlineSrc, { recursive: true })
     .map(String)
-    .filter((rel) => statSync(join(eagerSrc, rel)).isFile())
+    .filter((rel) => statSync(join(inlineSrc, rel)).isFile())
     .map((rel) => rel.split(sep).join('/'))
     .sort();
-  const expectedEagerFiles = ['config/resize.ts', 'resizer.ts'];
-  if (JSON.stringify(eagerFiles) !== JSON.stringify(expectedEagerFiles)) {
+  const expectedInlineFiles = ['config/resize.ts', 'resizer.ts'];
+  if (JSON.stringify(inlineFiles) !== JSON.stringify(expectedInlineFiles)) {
     throw new Error(
-      `resize-scaffold --eager emitted ${JSON.stringify(eagerFiles)}, expected ${JSON.stringify(expectedEagerFiles)}`,
+      `resize-scaffold --inline emitted ${JSON.stringify(inlineFiles)}, expected ${JSON.stringify(expectedInlineFiles)}`,
     );
   }
-  run('npx', ['--no', '--', 'resize-scaffold', '--check', '--eager'], eagerDir);
-  compileScaffold(eagerDir);
-  console.log('  ok  an --eager scaffold passes --check --eager and compiles');
+  run(
+    'npx',
+    ['--no', '--', 'resize-scaffold', '--check', '--inline'],
+    inlineDir,
+  );
+  compileScaffold(inlineDir);
+  console.log(
+    '  ok  an --inline scaffold passes --check --inline and compiles',
+  );
 
   // (d4) `--eject`: the full editable ResizeTask model, then --check.
   const ejectDir = join(consumer, 'scaffold-eject');

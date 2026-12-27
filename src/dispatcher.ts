@@ -77,7 +77,7 @@ export interface ConfirmedEnqueueResult {
   issues: EnqueueIssue[];
 }
 
-/** Ensure without a task queue (an eager-only Resizer): nothing is queued, and no retry helps. */
+/** Ensure without a task queue (an inline-only Resizer): nothing is queued, and no retry helps. */
 export function noQueueResult(
   previews: MissingPreview[],
 ): ConfirmedEnqueueResult {

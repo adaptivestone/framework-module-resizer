@@ -20,7 +20,7 @@ import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
 
 const profiles = {
-  thumb: { geometry: { mode: 'width' as const, width: 8 }, formats: ['webp'] },
+  thumb: { geometry: { mode: 'inside' as const, width: 8 }, formats: ['webp'] },
 };
 
 const DISABLED =
@@ -83,7 +83,7 @@ describe('runResizeWorker', () => {
     assert.equal(await runResizeWorker(), true);
   });
 
-  test('runResizeWorker resolves false for eager-only wiring', async () => {
+  test('runResizeWorker resolves false for inline-only wiring', async () => {
     const { errors } = installApp(true);
     new FrameworkResizer({
       profiles,
@@ -92,7 +92,7 @@ describe('runResizeWorker', () => {
     });
     assert.equal(await runResizeWorker(), false);
     assert.deepEqual(errors, [
-      'resize worker: no Resizer has a task queue (eager-only wiring)',
+      'resize worker: no Resizer has a task queue (inline-only wiring)',
     ]);
   });
 

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import sharp from 'sharp';
+import { Catalog } from './catalog.ts';
 import defaultResizeConfig from './config/resize.ts';
 import type { SourceDecoder } from './contracts/decoder.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
@@ -32,7 +33,6 @@ import { writeExpectation } from './helpers/mediaRevision.ts';
 import { importDriver } from './helpers/peers.ts';
 import { requireMediaId } from './images.ts';
 import { PipelineRegistry } from './pipelines.ts';
-import { Profiles } from './profiles.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import {
   processorOf,
@@ -151,7 +151,7 @@ const renderInline = async (
     },
     previews: [],
   };
-  const config = makeImageConfig({ formats: ['webp'] });
+  const config = makeImageConfig();
   const resizer = new Resizer({
     name: `r${++names}`,
     register: false,
@@ -163,7 +163,7 @@ const renderInline = async (
     ...parts,
   });
   await resizer.ready();
-  const variants = new Profiles(
+  const variants = new Catalog(
     previewProfiles,
     resizer.config,
     new PipelineRegistry(),

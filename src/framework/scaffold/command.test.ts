@@ -179,7 +179,19 @@ describe('runScaffold — default run', () => {
       queues: { default: { driver: 'database' as const } },
       worker: { ...defaultWorkerOptions, enabled: false },
     };
-    assert.deepEqual(scaffoldedConfig.formats, ['jpeg', 'webp', 'avif']);
+    assert.deepEqual(scaffoldedConfig.upload.formats, [
+      'jpeg',
+      'png',
+      'webp',
+      'avif',
+      'gif',
+      'svg',
+    ]);
+    assert.deepEqual(Object.keys(scaffoldedConfig.encode.formats), [
+      'jpeg',
+      'webp',
+      'avif',
+    ]);
     assert.deepEqual(scaffoldedConfig.encode.formats.tiff, undefined);
 
     setAppInstance({
@@ -375,9 +387,22 @@ describe('runScaffold — --eject', () => {
   });
 });
 
-describe('runScaffold — --eager', () => {
+describe('runScaffold — --inline', () => {
+  test('rejects the removed flag and the incompatible model option', async () => {
+    const removed = await run(['--eager']);
+    assert.equal(removed.code, 1);
+    assert.match(removed.err, /--eager was renamed to --inline/);
+    const incompatible = await run(['--inline', '--eject']);
+    assert.equal(incompatible.code, 1);
+    assert.match(
+      incompatible.err,
+      /--inline and --eject cannot be used together/,
+    );
+    assert.equal(await exists('src'), false);
+  });
+
   test('emits only resizer.ts + config, with local storage and no task queue', async () => {
-    const { code } = await run(['--eager']);
+    const { code } = await run(['--inline']);
     assert.equal(code, 0);
 
     assert.equal(await exists(RESIZER), true);
@@ -390,12 +415,11 @@ describe('runScaffold — --eager', () => {
     assert.match(resizer, /new FrameworkResizer\(\{/);
     const configSource = await read(CONFIG);
     assert.match(configSource, /storage: \{ driver: 'local'[^}]*publicBaseUrl/);
-    assert.doesNotMatch(configSource, /^\s*queues?:/m, 'eager: no task queue');
-    assert.match(configSource, /Eager mode: no task queue/);
+    assert.match(configSource, /^ {2}queue: false,/m);
+    assert.doesNotMatch(configSource, /^\s*queues:/m, 'inline: no task queues');
     assert.match(
       configSource,
-      /without --eager[\s\S]+add queues: \{ default: \{ driver: 'database' \} \}/,
-      'the closing comment says how to add the queue',
+      /Generate previews with ensure\(\.\.\., \{ mode: 'inline' \}\)/,
     );
     assert.match(
       configSource,
@@ -405,7 +429,7 @@ describe('runScaffold — --eager', () => {
     assert.doesNotMatch(
       configSource,
       /^\s*(\/\/\s*)?worker:/m,
-      'eager: no worker section',
+      'inline: no worker section',
     );
   });
 });
@@ -675,7 +699,7 @@ describe('runScaffold — --check', () => {
       ],
     ]) {
       await writeFile(join(root, CONFIG), content);
-      for (const flags of [['--check'], ['--check', '--eager']]) {
+      for (const flags of [['--check'], ['--check', '--inline']]) {
         const { code, out } = await run(flags);
         assert.equal(code, 1, `${label} ${flags.join(' ')}`);
         assert.match(
@@ -699,7 +723,7 @@ describe('runScaffold — --check', () => {
   });
 
   test('a fresh scaffold passes --check; a commented-out old line is no drift', async () => {
-    for (const flags of [[], ['--eager']]) {
+    for (const flags of [[], ['--inline']]) {
       await rm(join(root, 'src'), { recursive: true, force: true });
       await run([...flags, '--agents', 'skip']);
       const fresh = await run(['--check', ...flags]);
@@ -779,7 +803,7 @@ describe('runScaffold — --check', () => {
         '',
       ].join('\n'),
     );
-    for (const flags of [['--check'], ['--check', '--eager']]) {
+    for (const flags of [['--check'], ['--check', '--inline']]) {
       const { code, out } = await run(flags);
       assert.equal(code, 1, out);
       assert.match(out, /ok\s+src\/config\/resize\.ts/);
@@ -814,8 +838,8 @@ describe('runScaffold — --check', () => {
     assert.match(out, /ok\s+src\/config\/resize\.production\.ts/);
   });
 
-  test('no line of either config template matches the old-shape check, comments included', async () => {
-    for (const name of ['resize.config.ts.tpl', 'resize.config.eager.ts.tpl']) {
+  test('no line of the config templates matches the old-shape check, comments included', async () => {
+    for (const name of ['resize.config.ts.tpl', 'resize.config.queue.ts.tpl']) {
       const source = await readFile(
         new URL(`./templates/${name}`, import.meta.url),
         'utf8',
@@ -941,8 +965,8 @@ describe('runScaffold — --agents pointer', () => {
     assert.equal(await read('AGENTS.md'), before);
   });
 
-  test('--eager runs also get the pointer', async () => {
-    const { code } = await run(['--eager']);
+  test('--inline runs also get the pointer', async () => {
+    const { code } = await run(['--inline']);
     assert.equal(code, 0);
     assert.ok((await read('AGENTS.md')).includes(START));
   });
@@ -1003,7 +1027,7 @@ describe('runScaffold — local storage', () => {
   const IGNORE_BLOCK =
     '# Local resize storage: private originals and previews\n/var/\n';
 
-  for (const flags of [[], ['--eager']]) {
+  for (const flags of [[], ['--inline']]) {
     test(`the ${flags[0] ?? 'default'} config writes the private root and an absolute URL from the environment`, async () => {
       await run(flags);
       const source = await read(CONFIG);
@@ -1229,7 +1253,7 @@ describe('runScaffold — local storage', () => {
     await mkdir(join(root, 'src/config'), { recursive: true });
     await writeFile(join(root, CONFIG), hostConfig);
     await writeFile(join(root, '.gitignore'), 'node_modules\n');
-    await run(['--eager']);
+    await run(['--inline']);
     assert.equal(await read(CONFIG), hostConfig);
     assert.equal(await read('.gitignore'), 'node_modules\n');
   });
@@ -1259,8 +1283,8 @@ describe('runScaffold — local storage', () => {
     assert.equal(await exists('.gitignore'), false);
   });
 
-  test('--eager adds the rule too', async () => {
-    await run(['--eager']);
+  test('--inline adds the rule too', async () => {
+    await run(['--inline']);
     assert.equal(await read('.gitignore'), IGNORE_BLOCK);
   });
 
@@ -1337,8 +1361,8 @@ describe('runScaffold — local storage', () => {
     assert.match(out, /'File' is a guess/);
   });
 
-  test('eager next steps end with inline ensure after saving', async () => {
-    const { out } = await run(['--eager']);
+  test('inline next steps end with inline ensure after saving', async () => {
+    const { out } = await run(['--inline']);
     assert.match(
       out,
       /resizer\.ensure\(.*mode: 'inline'.*after saving the original/,
@@ -1355,15 +1379,15 @@ describe('runScaffold — local storage', () => {
     assert.doesNotMatch(out, /was kept/);
   });
 
-  test('next steps tell the host to add the queue when the run kept an eager config', async () => {
-    await run(['--eager']);
-    const eagerConfig = await read(CONFIG);
+  test('next steps tell the host to add the queue when the run kept a config without queues', async () => {
+    await run(['--inline']);
+    const inlineConfig = await read(CONFIG);
     const { out } = await run([]);
-    assert.equal(await read(CONFIG), eagerConfig, 'the host config stays');
+    assert.equal(await read(CONFIG), inlineConfig, 'the host config stays');
     assert.doesNotMatch(out, /defines the 'default' queue/);
     assert.match(
       out,
-      /src\/config\/resize\.ts was kept: if it has no `queues`, add queues: \{ default: \{ driver: 'database' \} \} and queue: 'default'/,
+      /src\/config\/resize\.ts was kept: if it has no `queues`, add queues: \{ default: \{ driver: 'database' \} \}.*Set queue: 'default' in place of queue: false/s,
     );
   });
 
@@ -1378,7 +1402,7 @@ describe('runScaffold — local storage', () => {
 
   test('no command a host copies can fetch a package named resize-scaffold', async () => {
     // Plain `npx resize-scaffold` installs that name from the registry when the package is missing,
-    // and `npx --no resize-scaffold --eager` hands --eager to npm, which refuses it on npm 12.
+    // and `npx --no resize-scaffold --inline` hands --inline to npm, which refuses it on npm 12.
     const repo = fileURLToPath(new URL('../../../', import.meta.url));
     const templates = fileURLToPath(new URL('./templates/', import.meta.url));
     const sources = [

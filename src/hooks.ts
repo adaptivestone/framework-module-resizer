@@ -1,12 +1,6 @@
 // The hook bus: host taps by hook name, run in registration order and awaited one by one. Taps are
 // host code, so every tap is guarded: a throw is logged and never reaches the caller.
-import type {
-  HookFn,
-  HookName,
-  HookSignatures,
-  HookTaps,
-  ObserverName,
-} from './contracts/hooks.ts';
+import type { HookName, HookSignatures, HookTaps } from './contracts/hooks.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
 
@@ -19,7 +13,7 @@ export interface HookBusDeps {
 export class HookBus {
   readonly #logger: ResizeLogger;
   readonly #events: ResizeEventBus | undefined;
-  readonly #taps = new Map<HookName, HookFn[]>();
+  readonly #taps = new Map<HookName, HookSignatures[HookName][]>();
 
   constructor(deps: HookBusDeps) {
     this.#logger = deps.logger;
@@ -27,7 +21,9 @@ export class HookBus {
     // A seeded hooks value may be a single fn or an array — normalize to arrays and
     // COPY them, so a caller mutating its own array later cannot bypass add().
     for (const [name, fns] of Object.entries(deps.taps ?? {})) {
-      const arr = (Array.isArray(fns) ? [...fns] : [fns]) as HookFn[];
+      const arr = (
+        Array.isArray(fns) ? [...fns] : [fns]
+      ) as HookSignatures[HookName][];
       this.#taps.set(name as HookName, arr);
     }
   }
@@ -36,9 +32,9 @@ export class HookBus {
   add<N extends HookName>(name: N, fn: HookSignatures[N]): void {
     const taps = this.#taps.get(name);
     if (taps) {
-      taps.push(fn as HookFn);
+      taps.push(fn);
     } else {
-      this.#taps.set(name, [fn as HookFn]);
+      this.#taps.set(name, [fn]);
     }
   }
 
@@ -49,7 +45,10 @@ export class HookBus {
    * values are ignored. The try/catch sees only a listener's synchronous throw: an async listener
    * that rejects is out of reach here, and kills the process.
    */
-  async runObservers(name: ObserverName, ...args: unknown[]): Promise<void> {
+  async runObservers<N extends HookName>(
+    name: N,
+    ...args: Parameters<HookSignatures[N]>
+  ): Promise<void> {
     try {
       this.#events?.emit(`resize:${name}`, ...args);
     } catch (e) {
@@ -57,7 +56,7 @@ export class HookBus {
     }
     for (const fn of this.#taps.get(name) ?? []) {
       try {
-        await fn(...args);
+        await (fn as (...values: typeof args) => unknown)(...args);
       } catch (e) {
         logNeverThrow(this.#logger, `resize hook ${name} failed`, e);
       }

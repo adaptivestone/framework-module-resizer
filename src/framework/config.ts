@@ -38,7 +38,7 @@ export interface ResolvedFrameworkConfig {
   // The file's `storage`, if any: an object with a driver name, the rest unchecked (its driver
   // checks it).
   storage: { driver: string } | undefined;
-  // The name of the queue the Resizer's tasks go to; false: eager only; undefined: not set.
+  // The name of the queue the Resizer's tasks go to; false: inline only; undefined: not set.
   queue: string | false | undefined;
 }
 

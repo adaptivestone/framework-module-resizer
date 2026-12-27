@@ -97,7 +97,6 @@ test('a config object and one call: custom storage and database drivers register
   const fake = fakeDatabaseDriver();
   const resizer = await createResizer(
     {
-      formats: ['webp'],
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
       queues: { default: { driver: 'database', idlePollMs: 5 } },
@@ -136,7 +135,6 @@ for (const option of ['engine', 'decoders']) {
       () =>
         buildLazyResizer(
           {
-            formats: ['webp'],
             [option]: [],
             storage: { driver: 'memory' },
             database: { driver: 'fake' },
@@ -163,7 +161,6 @@ test('createResizer passes the engine option to the Resizer', () => {
     () =>
       buildLazyResizer(
         {
-          formats: ['webp'],
           storage: { driver: 'memory' },
           database: { driver: 'fake' },
         },
@@ -184,7 +181,6 @@ test('a custom queue driver registered by name: queues on two backends route, an
   const plain = fakeQueueDriver();
   const resizer = buildLazyResizer(
     {
-      formats: ['webp'],
       storage: { driver: 'memory' },
       database: { driver: 'fake' },
       queues: {
@@ -356,7 +352,7 @@ test('a function config reads its database section on first use and runs upload,
     () => {
       reads += 1;
       return {
-        formats: ['webp'],
+        concurrency: 2,
         storage: { driver: 'memory' },
         database: { driver: 'fake' },
         queues: { default: { driver: 'database', idlePollMs: 5 } },
@@ -375,7 +371,7 @@ test('a function config reads its database section on first use and runs upload,
   assert.equal(fake.built.length, 0);
   const media = await storedMedia(resizer, fake.docs);
   assert.equal(fake.built.length, 1);
-  assert.deepEqual(resizer.config.formats, ['webp']);
+  assert.equal(resizer.config.concurrency, 2);
   const {
     demand: [warm],
   } = await resizer.readAndQueue(media, ['thumb']);
@@ -392,34 +388,29 @@ test('a function config reads its database section on first use and runs upload,
 test('image settings merge over the package defaults', async () => {
   const drivers = { storage: { memory: memoryStorageDriver() } };
   const resizer = buildLazyResizer(
-    { formats: ['webp'], limits: { sourcePixels: 1000 } },
+    { limits: { sourcePixels: 1000 } },
     { drivers, storage: memoryStorage().storage, media: fakeMedia() },
   );
   // An object config is merged and validated at construction.
-  assert.deepEqual(resizer.config.formats, ['webp']);
   assert.deepEqual(resizer.config.limits, {
     ...defaultResizeConfig.limits,
     sourcePixels: 1000,
   });
   assert.deepEqual(resizer.config.encode, defaultResizeConfig.encode);
-  const lazy = buildLazyResizer(() => ({ formats: ['avif'] }), {
+  const lazy = buildLazyResizer(() => ({ concurrency: 3 }), {
     name: 'lazy',
     storage: memoryStorage().storage,
     media: fakeMedia(),
   });
   await lazy.ready();
-  assert.deepEqual(lazy.config.formats, ['avif']);
+  assert.equal(lazy.config.concurrency, 3);
   assert.deepEqual(lazy.config.limits, defaultResizeConfig.limits);
   // A wrong image setting fails at construction for an object config.
   assert.throws(
     () =>
-      buildLazyResizer(
-        { formats: 'webp' as unknown as string[] },
-        { name: 'bad', media: fakeMedia() },
-      ),
+      buildLazyResizer({ concurrency: 0 }, { name: 'bad', media: fakeMedia() }),
     (err: unknown) =>
-      err instanceof ResizeConfigError &&
-      err.code === 'RESIZE_CONFIG_FORMATS_INVALID',
+      err instanceof ResizeConfigError && err.code === 'RESIZE_CONFIG_INVALID',
   );
   assert.throws(
     () => buildLazyResizer('x' as never, { name: 'bad', media: fakeMedia() }),
@@ -429,7 +420,7 @@ test('image settings merge over the package defaults', async () => {
 
 test('cleanup in a createResizer config reaches the Resizer config', () => {
   const resizer = buildLazyResizer(
-    { formats: ['webp'], cleanup: false },
+    { cleanup: false },
     { storage: memoryStorage().storage, media: fakeMedia() },
   );
   assert.equal(resizer.config.cleanup, false);
@@ -514,7 +505,7 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
       ResizeConfigError,
       'RESIZE_CONFIG_QUEUE_UNKNOWN',
       "Resizer 'unknown' queues to 'nope', which `queues` in the config passed to createResizer() does not define",
-      'set `queue` to a defined name, or queue: false for eager only',
+      'set `queue` to a defined name, or queue: false for inline only',
     ),
   );
   const noDefault = buildLazyResizer(

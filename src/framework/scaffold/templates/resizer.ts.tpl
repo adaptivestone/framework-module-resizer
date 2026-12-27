@@ -11,7 +11,7 @@ import { FrameworkResizer } from '@adaptivestone/framework-module-resize/framewo
 
 export const resizer = new FrameworkResizer({
   profiles: {
-    thumb: { geometry: { mode: 'inside', width: 320, height: 320, upscale: false }, formats: ['webp'] },
+    thumb: { geometry: { mode: 'inside', width: 320, height: 320 }, formats: ['webp'] },
   },
   pipelines: {
     default: {}, // add named pipelines, e.g. listing: { beforeSteps: [...] }, premium: { steps: [...] }

@@ -221,6 +221,22 @@ async function identifyOriginal(
   };
 }
 
+function originalRecord(
+  storageRef: StorageRef,
+  size: number,
+  { format, contentType, width, height }: IdentifiedOriginal,
+): Required<Original> {
+  return {
+    storageRef,
+    sourceRevision: randomHex(),
+    format,
+    contentType,
+    size,
+    width,
+    height,
+  };
+}
+
 /** The narrowing rules of one upload's `accept`, each one set. */
 interface AcceptRules {
   formats?: OriginalFormat[];
@@ -316,9 +332,9 @@ export class Uploader {
    * timed from here to its return or its throw: a stored one with its format and bytes, a rejected
    * one with its code.
    */
-  async upload(opts: UploadOriginalOpts): Promise<Original> {
+  async upload(opts: UploadOriginalOpts): Promise<Required<Original>> {
     const started = performance.now();
-    let original: Original & { format: string; size: number };
+    let original: Required<Original>;
     try {
       original = await this.#store(opts);
     } catch (err) {
@@ -338,9 +354,7 @@ export class Uploader {
   }
 
   /** The upload itself: check, measure and store the original, or throw why it was refused. */
-  async #store(
-    opts: UploadOriginalOpts,
-  ): Promise<Original & { format: string; size: number }> {
+  async #store(opts: UploadOriginalOpts): Promise<Required<Original>> {
     if (
       !opts ||
       (!Buffer.isBuffer(opts.body) && !(opts.body instanceof Uint8Array))
@@ -447,15 +461,7 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_STORAGE_REF_INVALID' },
       );
     }
-    return {
-      storageRef: ref,
-      sourceRevision: randomHex(),
-      format: measured.format,
-      contentType: measured.contentType,
-      size: body.byteLength,
-      width: measured.width,
-      height: measured.height,
-    };
+    return originalRecord(ref, body.byteLength, measured);
   }
 
   /**
@@ -463,9 +469,9 @@ export class Uploader {
    * return. It stores nothing. The adoption is timed from here to its return or its throw: an
    * adopted one with its format, a rejected one with its code.
    */
-  async adopt(opts: AdoptOriginalOpts): Promise<Original> {
+  async adopt(opts: AdoptOriginalOpts): Promise<Required<Original>> {
     const started = performance.now();
-    let original: Original & { format: string };
+    let original: Required<Original>;
     try {
       original = await this.#adopt(opts);
     } catch (err) {
@@ -490,9 +496,7 @@ export class Uploader {
    * would otherwise be stored as null by a bare `$set`, which the shipped drivers refuse for good,
    * and the driver now refuses what it would refuse on every delivery.
    */
-  async #adopt(
-    opts: AdoptOriginalOpts,
-  ): Promise<Original & { format: string; size: number }> {
+  async #adopt(opts: AdoptOriginalOpts): Promise<Required<Original>> {
     const given = opts?.storageRef;
     if (given === null || given === undefined) {
       throw new ResizeOriginalError(
@@ -540,15 +544,7 @@ export class Uploader {
       this.#checkPublic(measured, 'adoptOriginal');
     }
     await this.#decodeCheck(measured, body, 'adoptOriginal');
-    return {
-      storageRef: ref,
-      sourceRevision: randomHex(),
-      format: measured.format,
-      contentType: measured.contentType,
-      size: body.byteLength,
-      width: measured.width,
-      height: measured.height,
-    };
+    return originalRecord(ref, body.byteLength, measured);
   }
 
   /**

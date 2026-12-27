@@ -24,7 +24,6 @@ import { Resizer, type ResizerOptions, sharedPart } from '../resizer.ts';
 import { isRouter } from '../routing.ts';
 import type {
   CoordinationOptions,
-  DeepPartial,
   ProfileCatalog,
   ResizeConfig,
   ResizeLogger,
@@ -62,7 +61,7 @@ export interface CreateResizerOptions<
   media?: MediaStore; // default: the media store of the config's `database`
   // default: the lock store of the config's `database`, beside a task queue that takes gate locks
   locks?: LockStore;
-  // default: the task queue of the config's `queues`; false: eager only, whatever the config says
+  // default: the task queue of the config's `queues`; false: inline only, whatever the config says
   tasks?: TaskQueue | false;
   coordination?: CoordinationOptions; // default: the config's `coordination`
   queueName?: string; // default: the config's `queue`
@@ -114,55 +113,15 @@ export interface ConfiguredOptions
 
 const WHERE = 'the config passed to createResizer()';
 
-export type ProfileOptions<P extends ProfileCatalog = ProfileCatalog> = Omit<
-  ResizerOptions,
-  'config' | 'tasks' | 'profiles' | 'register'
-> & {
-  profiles: P;
-  queue?: TaskQueue;
-  config?: DeepPartial<ResizeConfig>;
-};
-
-export function createResizer<const P extends ProfileCatalog>(
-  input: ProfileOptions<P>,
-): Promise<Resizer<keyof P & string>>;
-export function createResizer<
+export async function createResizer<
   // biome-ignore lint/complexity/noBannedTypes: default empty driver registry
   D extends DriverRegistry = {},
   const P extends ProfileCatalog = ProfileCatalog,
 >(
   config: ResizerConfig<D> | (() => ResizerConfig<D>),
   opts?: CreateResizerOptions<D> & { profiles?: P },
-): Promise<Resizer<keyof P & string>>;
-export async function createResizer(
-  input:
-    | ProfileOptions
-    | ResizerConfig<DriverRegistry>
-    | (() => ResizerConfig<DriverRegistry>),
-  opts: CreateResizerOptions<DriverRegistry> = {},
-): Promise<Resizer> {
-  let instance: Resizer;
-  if (typeof input === 'object' && input !== null && 'profiles' in input) {
-    const { config, queue, profiles, media, ...rest } = input;
-    if (!profiles) {
-      throw invalidConfig('profiles are required');
-    }
-    const formats = [
-      ...new Set(Object.values(profiles).flatMap((p) => p?.formats ?? [])),
-    ];
-    instance = new Resizer({
-      ...rest,
-      register: false,
-      profiles,
-      media,
-      tasks: queue,
-      config: mergeImageConfig(
-        formats.length ? { ...config, formats } : (config ?? {}),
-      ) as ResizeConfig,
-    });
-  } else {
-    instance = buildLazyResizer(input, opts);
-  }
+): Promise<Resizer<keyof P & string>> {
+  const instance = buildLazyResizer(config, opts);
   await instance.verify();
   return instance;
 }
@@ -250,6 +209,11 @@ function sourceOf(config: unknown): ConfigSource {
 function splitConfig(value: unknown): Split {
   if (!isRecord(value)) {
     throw invalidConfig(`${WHERE} must be an object`);
+  }
+  if ('profiles' in value) {
+    throw invalidConfig(
+      'move profiles to the second argument of createResizer(config, options)',
+    );
   }
   const { storage, database, queue, queues, coordination, ...image } = value;
   return {

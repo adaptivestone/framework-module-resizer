@@ -16,22 +16,27 @@ async function fixture(step?: (raster: Raster) => Promise<Raster>) {
     deleted.push(ref);
   };
   const build = (quality = 80, cleanupRetentionMs?: number) =>
-    createResizer({
-      storage,
-      media,
-      logger: { ...silentLogger, warn: (...args) => void warnings.push(args) },
-      config: {
+    createResizer(
+      {
         cleanupRetentionMs,
         encode: { formats: { jpeg: { quality } } },
       },
-      profiles: {
-        thumb: {
-          geometry: { mode: 'width', width: 10, upscale: false },
-          formats: ['jpeg'],
+      {
+        storage,
+        media,
+        logger: {
+          ...silentLogger,
+          warn: (...args) => void warnings.push(args),
         },
+        profiles: {
+          thumb: {
+            geometry: { mode: 'inside', width: 10, upscale: false },
+            formats: ['jpeg'],
+          },
+        },
+        pipelines: { default: { steps: step ? [step] : [] } },
       },
-      pipelines: { default: { steps: step ? [step] : [] } },
-    });
+    );
   const resizer = await build();
   const original = await resizer.uploadOriginal({
     visibility: 'private',

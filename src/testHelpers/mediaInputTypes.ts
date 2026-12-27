@@ -41,9 +41,17 @@ export async function mediaInputPins(resizer: Resizer): Promise<void> {
     visibility: 'private',
     accept: { formats: null, maxBytes: null, minWidth: null, minHeight: null },
   });
-  await resizer.uploadOriginal({
+  const uploaded = await resizer.uploadOriginal({
     body: Buffer.alloc(0),
     visibility: 'private',
     accept: null,
   });
+  const adopted = await resizer.adoptOriginal({
+    storageRef: uploaded.storageRef,
+  });
+  for (const original of [uploaded, adopted]) {
+    original.sourceRevision.toUpperCase();
+    original.width.toFixed();
+    original.height.toFixed();
+  }
 }

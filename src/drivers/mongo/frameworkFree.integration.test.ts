@@ -23,7 +23,7 @@ const bytes = await sharp({
   .toBuffer();
 const profiles = {
   small: {
-    geometry: { mode: 'width', width: 10 },
+    geometry: { mode: 'inside', width: 10 },
     formats: ['webp'],
     stale: 'same-source-and-pipeline',
   },
@@ -32,7 +32,7 @@ const profiles = {
     formats: ['webp'],
   },
   marked: {
-    geometry: { mode: 'width', width: 10 },
+    geometry: { mode: 'inside', width: 10 },
     formats: ['webp'],
     pipeline: 'watermark',
   },
@@ -83,19 +83,21 @@ async function mongoWorld(
     logger,
   });
   const build = (quality = over.quality ?? 75) =>
-    createResizer({
-      name: over.name ?? 'images',
-      profiles,
-      logger,
-      storage: files.storage,
-      media: parts.media,
-      queue: over.queue === false ? undefined : parts.tasks,
-      config: { encode: { formats: { webp: { quality } } } },
-      pipelines: {
-        default: {},
-        watermark: { version: '1', steps: [(raster) => raster] },
+    createResizer(
+      { encode: { formats: { webp: { quality } } } },
+      {
+        name: over.name ?? 'images',
+        profiles,
+        logger,
+        storage: files.storage,
+        media: parts.media,
+        tasks: over.queue === false ? undefined : parts.tasks,
+        pipelines: {
+          default: {},
+          watermark: { version: '1', steps: [(raster) => raster] },
+        },
       },
-    });
+    );
   const images = await build();
   const original = await images.uploadOriginal({
     body: bytes,
@@ -133,12 +135,15 @@ async function drain(
 test('an eager profile factory needs no Framework application or queue', async () => {
   const docs = new Map<string, MediaLike>();
   const files = memoryStorage();
-  const images = await createResizer({
-    profiles: { small: profiles.small },
-    logger,
-    storage: files.storage,
-    media: docMedia(docs),
-  });
+  const images = await createResizer(
+    {},
+    {
+      profiles: { small: profiles.small },
+      logger,
+      storage: files.storage,
+      media: docMedia(docs),
+    },
+  );
   const original = await images.uploadOriginal({
     body: bytes,
     visibility: 'private',
@@ -297,15 +302,18 @@ test('local filesystem storage works with the same profile factory and shipped M
   const root = await mkdtemp(join(tmpdir(), 'resize-profile-fs-'));
   try {
     const parts = mongoParts(connection, { mediaModel: File, logger });
-    const images = await createResizer({
-      profiles: { small: profiles.small },
-      logger,
-      storage: new LocalFsStorage({
-        rootDir: join(root, 'public'),
-        publicBaseUrl: '/media',
-      }),
-      media: parts.media,
-    });
+    const images = await createResizer(
+      {},
+      {
+        profiles: { small: profiles.small },
+        logger,
+        storage: new LocalFsStorage({
+          rootDir: join(root, 'public'),
+          publicBaseUrl: '/media',
+        }),
+        media: parts.media,
+      },
+    );
     const original = await images.uploadOriginal({
       body: bytes,
       visibility: 'private',

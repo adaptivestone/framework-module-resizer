@@ -25,7 +25,7 @@ import {
 } from './coordination.ts';
 import { createDecoderSet, type DecoderSet } from './decoderSet.ts';
 import { Dispatcher } from './dispatcher.ts';
-import { createEngine, verifyEngine } from './engineCheck.ts';
+import { createEngine } from './engineCheck.ts';
 import {
   ResizeConfigError,
   ResizeMediaError,
@@ -39,7 +39,6 @@ import { PipelineRegistry } from './pipelines.ts';
 import { describeRef } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
 import { ProfileOperations } from './profileOperations.ts';
-import { Profiles } from './profiles.ts';
 import { Registry } from './registry.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { carrierOf, isRouter, unavailableReason } from './routing.ts';
@@ -68,7 +67,7 @@ import { Uploader } from './uploader.ts';
 // ---------------------------------------------------------------------------
 // Constructor options. `storage` and `media` are required — both modes need them, so a missing
 // driver is a boot-time type/throw error, not a runtime degradation. `tasks` is optional
-// (eager-only hosts omit it), and `locks` is required beside a task queue without gatesByTask
+// (inline-only hosts omit it), and `locks` is required beside a task queue without gatesByTask
 // (e.g. SqsTaskQueue): such a queue cannot keep the gate of a media, pipeline and queue itself, so
 // the gate is a lock in this store.
 // ---------------------------------------------------------------------------
@@ -90,14 +89,14 @@ export interface ResizerOptions {
   media: MediaStore | LazyPart<MediaStore>; // REQUIRED: media documents and their previews
   // Locks for queued work, e.g. mongoParts(…).locks. Required beside a task queue without
   // gatesByTask, which takes one gate lock per media, pipeline and queue it queues; with a router,
-  // only for the queue names whose backend lacks gatesByTask. Eager-only hosts may omit it.
+  // only for the queue names whose backend lacks gatesByTask. Inline-only hosts may omit it.
   locks?: LockStore | LazyPart<LockStore | undefined>;
   // Queued work (ensure, lazy reads, the worker): where tasks wait, e.g. mongoParts(…).tasks or
-  // an SqsTaskQueue. Omit (or resolve to undefined) for eager-only hosts.
+  // an SqsTaskQueue. Omit (or resolve to undefined) for inline-only hosts.
   tasks?: TaskQueue | LazyPart<TaskQueue | undefined>;
   // How queued work is coordinated (`gateTtlMs`, `cooldownMs`; missing values default), or a
   // function returning it. Read only beside a task queue, when the Resizer sets it up (a function
-  // is called then, and again only after a failed set-up), and validated then; an eager-only
+  // is called then, and again only after a failed set-up), and validated then; an inline-only
   // Resizer never reads it.
   coordination?: CoordinationOptions | (() => CoordinationOptions);
   // The queue name of this Resizer's tasks (default 'default'), or a function returning it, which
@@ -184,7 +183,7 @@ type PartName = (typeof PART_NAMES)[number];
 // What the Resizer's methods run on, built once by ready() from the loaded parts and the
 // validated config. Dispatch is looked up lazily so it can recover after a queue failure.
 interface Services {
-  operations?: ProfileOperations;
+  operations: ProfileOperations;
   catalog: Catalog;
   uploader: Uploader;
   processor: Processor;
@@ -432,7 +431,7 @@ export class Resizer<Name extends string = string> {
     return this.#media ?? this.#notReady('media');
   }
 
-  /** Locks for queued work (undefined: eager only). Available once the parts are loaded. */
+  /** Locks for queued work (undefined: inline only). Available once the parts are loaded. */
   get locks(): LockStore | undefined {
     if (!this.#loadedParts.has('locks')) {
       this.#notReady('locks');
@@ -440,7 +439,7 @@ export class Resizer<Name extends string = string> {
     return this.#locks;
   }
 
-  /** Where tasks wait (undefined: eager only). Available once the parts are loaded. */
+  /** Where tasks wait (undefined: inline only). Available once the parts are loaded. */
   get tasks(): TaskQueue | undefined {
     if (!this.#loadedParts.has('tasks')) {
       this.#notReady('tasks');
@@ -538,10 +537,12 @@ export class Resizer<Name extends string = string> {
     this.#ensureDispatcher();
     if (!this.#builtServices) {
       const { storage, media } = this;
-      const profiles =
-        this.#profiles === undefined
-          ? undefined
-          : new Profiles(this.#profiles, config, this.#pipelines, this.#engine);
+      const catalog = new Catalog(
+        this.#profiles === undefined ? {} : this.#profiles,
+        config,
+        this.#pipelines,
+        this.#engine,
+      );
       if (
         typeof media.loadMedia !== 'function' ||
         typeof media.commit !== 'function' ||
@@ -552,49 +553,43 @@ export class Resizer<Name extends string = string> {
           { code: 'RESIZE_MEDIA_COMMIT_MISSING', retryable: false },
         );
       }
-      const catalog = new Catalog({ profiles });
-      this.#builtServices = {
+      const uploader = new Uploader({
+        storage,
+        decoders: this.#decoders,
+        config,
+        metrics: this.#boundMetrics,
+      });
+      const processor = new Processor({
         catalog,
-        uploader: new Uploader({
-          storage,
-          decoders: this.#decoders,
-          config,
-          metrics: this.#boundMetrics,
-        }),
-        processor: new Processor({
-          catalog,
-          media,
-          storage,
-          decoders: this.#decoders,
-          engine: this.#engine,
-          pipelines: this.#pipelines,
-          hooks: this.#hooks,
-          config,
-          logger: this.logger,
-          name: this.name,
-          metrics: this.#boundMetrics,
-          cleanup: this.#cleanup(),
-          cleanupRetentionMs: config.cleanupRetentionMs,
-        }),
-      };
-      if (profiles) {
-        this.#builtServices.operations = new ProfileOperations({
-          catalog,
-          profiles,
-          processor: this.#builtServices.processor,
-          name: this.name,
-          media,
-          storage,
-          metrics: this.#boundMetrics,
-          queueName: this.queueName,
-          dispatcher: () => {
-            if (this.#queueFailure) {
-              throw this.#queueFailure.error;
-            }
-            return this.#dispatcher;
-          },
-        });
-      }
+        media,
+        storage,
+        decoders: this.#decoders,
+        engine: this.#engine,
+        pipelines: this.#pipelines,
+        hooks: this.#hooks,
+        config,
+        logger: this.logger,
+        name: this.name,
+        metrics: this.#boundMetrics,
+        cleanup: this.#cleanup(),
+        cleanupRetentionMs: config.cleanupRetentionMs,
+      });
+      const operations = new ProfileOperations({
+        catalog,
+        processor,
+        name: this.name,
+        media,
+        storage,
+        metrics: this.#boundMetrics,
+        queueName: this.queueName,
+        dispatcher: () => {
+          if (this.#queueFailure) {
+            throw this.#queueFailure.error;
+          }
+          return this.#dispatcher;
+        },
+      });
+      this.#builtServices = { catalog, uploader, processor, operations };
       this.onServicesBuilt();
     }
     return this.#builtServices;
@@ -603,22 +598,15 @@ export class Resizer<Name extends string = string> {
   /** Called once after the services have been built. */
   protected onServicesBuilt(): void {}
 
-  #operations(): ProfileOperations {
+  /** Synchronous. Never loads a document, uses a queue or decodes bytes. */
+  read(media: MediaInput, profiles: readonly Name[]): ProfileRead<Name>[] {
     if (!this.#builtServices) {
       this.#notReady('profiles');
     }
-    if (!this.#builtServices.operations) {
-      throw new ResizeSetupError(
-        'resize: define profiles before calling read or ensure',
-        { code: 'RESIZE_CONFIG_INVALID', retryable: false },
-      );
-    }
-    return this.#builtServices.operations;
-  }
-
-  /** Synchronous. Never loads a document, uses a queue or decodes bytes. */
-  read(media: MediaInput, profiles: readonly Name[]): ProfileRead<Name>[] {
-    return this.#operations().read(media, profiles) as ProfileRead<Name>[];
+    return this.#builtServices.operations.read(
+      media,
+      profiles,
+    ) as ProfileRead<Name>[];
   }
 
   /** Fetch authoritative media, then generate or enqueue exactly the requested profiles. */
@@ -627,8 +615,8 @@ export class Resizer<Name extends string = string> {
     profiles: readonly Name[],
     options: EnsureOptions,
   ): Promise<ProfileResult<Name>[]> {
-    await this.ready();
-    return this.#operations().ensure(mediaId, profiles, options) as Promise<
+    const { operations } = await this.#services();
+    return operations.ensure(mediaId, profiles, options) as Promise<
       ProfileResult<Name>[]
     >;
   }
@@ -638,8 +626,8 @@ export class Resizer<Name extends string = string> {
     profiles: readonly Name[],
     queue?: string,
   ): Promise<{ view: ProfileRead<Name>[]; demand: ProfileResult<Name>[] }> {
-    await this.ready();
-    return this.#operations().readAndQueue(media, profiles, queue) as Promise<{
+    const { operations } = await this.#services();
+    return operations.readAndQueue(media, profiles, queue) as Promise<{
       view: ProfileRead<Name>[];
       demand: ProfileResult<Name>[];
     }>;
@@ -792,7 +780,7 @@ export class Resizer<Name extends string = string> {
    */
   async #verifyServices(verified: Set<object> | undefined): Promise<void> {
     // ready() resolves while the task queue cannot be used; verify() rejects with the reason.
-    await this.ready();
+    const { catalog } = await this.#services();
     if (this.#queueFailure) {
       throw this.#queueFailure.error;
     }
@@ -803,13 +791,12 @@ export class Resizer<Name extends string = string> {
       await verifyPart(this.locks, verified);
     }
     await this.#decoders.verify();
-    const config = this.config;
-    const formats = this.#builtServices?.catalog.profiles?.formats;
-    await verifyEngine(
-      this.#engine,
-      formats?.length ? { ...config, formats } : config,
-      this.name,
-    );
+    const { encode, limits } = this.config;
+    await this.#engine.verify?.({
+      formats: catalog.formats,
+      encode,
+      limits,
+    });
   }
 
   /**
@@ -962,7 +949,7 @@ export class Resizer<Name extends string = string> {
   }
 
   /** Store an untouched, byte-sniffed original. Does not create media or queue work. */
-  async uploadOriginal(opts: UploadOriginalOpts): Promise<Original> {
+  async uploadOriginal(opts: UploadOriginalOpts): Promise<Required<Original>> {
     return (await this.#services()).uploader.upload(opts);
   }
 
@@ -973,7 +960,7 @@ export class Resizer<Name extends string = string> {
    * preview's origin, so a changed ref regenerates that media's previews. On a request path pass
    * `maxBytes`, which lowers `limits.sourceBytes` for this call.
    */
-  async adoptOriginal(opts: AdoptOriginalOpts): Promise<Original> {
+  async adoptOriginal(opts: AdoptOriginalOpts): Promise<Required<Original>> {
     return (await this.#services()).uploader.adopt(opts);
   }
 }
@@ -1009,7 +996,7 @@ export function metricsOf(resizer: Resizer): ReturnType<typeof boundMetrics> {
 }
 
 /**
- * The task queue of `resizer` (undefined: eager only), loading only that part when it is a
+ * The task queue of `resizer` (undefined: inline only), loading only that part when it is a
  * function that has not run, so a failure of another part cannot hide it. Rejects when the task
  * queue itself cannot be loaded. The worker uses it to see which task queue a Resizer it does not
  * serve uses. Internal: the main entry does not export it, and it may change in any release.

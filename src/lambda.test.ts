@@ -94,14 +94,14 @@ function realResizer(
   const profiles: ProfileCatalog = Object.fromEntries(
     Array.from({ length: 64 }, (_, i) => [
       `p${i}`,
-      { geometry: { mode: 'width', width: 16 + i }, formats: ['jpeg'] },
+      { geometry: { mode: 'inside', width: 16 + i }, formats: ['jpeg'] },
     ]),
   );
   let uploads = 0;
   const resizer = new Resizer({
     profiles,
     register: true,
-    config: makeImageConfig({ concurrency: 1, formats: ['jpeg'] }),
+    config: makeImageConfig({ concurrency: 1 }),
     logger: silentLogger,
     storage: {
       download: async () => jpeg,
@@ -477,7 +477,8 @@ test('no Resizer with a task queue is RESIZE_DELIVERY_UNSUPPORTED', async () => 
   assert.deepEqual(lines, [
     {
       level: 'error',
-      message: 'resize lambda: no Resizer has a task queue (eager-only wiring)',
+      message:
+        'resize lambda: no Resizer has a task queue (inline-only wiring)',
     },
   ]);
 });

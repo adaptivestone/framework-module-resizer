@@ -1,4 +1,4 @@
-import type { Catalog } from './catalog.ts';
+import type { Catalog, CompiledProfile } from './catalog.ts';
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
@@ -6,8 +6,8 @@ import { type Dispatcher, noQueueResult } from './dispatcher.ts';
 import { ResizeError, ResizeSetupError } from './errors.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { requireMediaId } from './images.ts';
+import type { CompiledVariant } from './plan.ts';
 import type { Processor } from './processor.ts';
-import type { CompiledProfile, CompiledVariant, Profiles } from './profiles.ts';
 import type {
   EnsureOptions,
   MediaInput,
@@ -20,7 +20,6 @@ import type {
 
 interface Services {
   catalog: Catalog;
-  profiles: Profiles;
   processor: Processor;
   storage: ResizeStorage;
   media: MediaStore;
@@ -106,7 +105,7 @@ export class ProfileOperations {
     const media = input as MediaLike;
     return this.#view(
       media,
-      this.#plan(media, this.#deps.profiles.select(names)),
+      this.#plan(media, this.#deps.catalog.select(names)),
     );
   }
 
@@ -170,8 +169,8 @@ export class ProfileOperations {
     names: readonly string[],
     options: EnsureOptions,
   ): Promise<ProfileResult[]> {
-    const { profiles, media: store } = this.#deps;
-    const selected = profiles.select(names);
+    const { catalog, media: store } = this.#deps;
+    const selected = catalog.select(names);
     const all = selected.flatMap((p) =>
       p.variants.map((v) => ({ profile: v.profile, format: v.format })),
     );
@@ -213,7 +212,7 @@ export class ProfileOperations {
     queue?: string,
   ) {
     const media = input as MediaLike;
-    const cells = this.#plan(media, this.#deps.profiles.select(names));
+    const cells = this.#plan(media, this.#deps.catalog.select(names));
     const view = this.#view(media, cells);
     if (!cells.length) {
       return { view, demand: [] };
