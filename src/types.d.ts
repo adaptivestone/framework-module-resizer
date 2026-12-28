@@ -213,11 +213,6 @@ export interface MissingPreview {
   generation: string;
 }
 
-export interface EnqueueReceipt {
-  taskId: string;
-  previews: MissingPreview[];
-}
-
 // ---------------------------------------------------------------------------
 // Options of the Resizer's methods, named so hosts can annotate their call sites
 // ---------------------------------------------------------------------------

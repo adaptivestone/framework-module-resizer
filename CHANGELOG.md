@@ -18,8 +18,9 @@ never published: its changes are part of this release.
 - The codes `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_ENQUEUE_VARIANT_CONFLICT` and
   `RESIZE_ENQUEUE_CONFIRM_FAILED` are removed.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
-- Custom queues: `findActive` is no longer part of `TaskQueue`. When `add()` answers `in-flight`,
-  its `taskId` and `previews` say which variants the active task holds.
+- Custom queues: `findActive` and its type `EnqueueReceipt` are removed from the `TaskQueue`
+  contract. When `add()` answers `in-flight`, its `taskId` and `previews` say which variants the
+  active task holds.
 - Custom media stores: the worker no longer reads rows back to check that the store kept them. Only
   `MongoMediaStore` throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
 - An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.

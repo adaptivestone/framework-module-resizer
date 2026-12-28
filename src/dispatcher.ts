@@ -22,7 +22,6 @@ import {
 } from './routing.ts';
 import type { QueueTiming } from './timing.ts';
 import type {
-  EnqueueReceipt,
   MissingPreview,
   ResizeLogger,
 } from './types.d.ts';
@@ -63,6 +62,11 @@ interface EnqueueIssue {
   causeCode?: string;
   message: string;
   retryable: boolean;
+  previews: MissingPreview[];
+}
+
+export interface EnqueueReceipt {
+  taskId: string;
   previews: MissingPreview[];
 }
 

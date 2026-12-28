@@ -75,7 +75,6 @@ export type {
   CoordinationOptions,
   DatabaseQueueConfig,
   DeferredDelete,
-  EnqueueReceipt,
   FrameworkWorkerConfig,
   LocalStorageConfig,
   MediaLike,

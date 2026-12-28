@@ -71,7 +71,7 @@ animations are accepted. `limits.previewMemoryBytes` refuses a preview that need
 
 **If you wrote your own driver or schema**
 
-- Task queue: `findActive` is no longer called. A queue with `gatesByTask` must return the active
+- Task queue: `findActive` is no longer called, and its type `EnqueueReceipt` is gone. A queue with `gatesByTask` must return the active
   task's variants from `add()`: `{ status: 'in-flight', taskId, previews }`. Without both, variants
   that are already queued are reported as `RESIZE_TASK_IN_FLIGHT`, not as accepted.
 - Media store: read from the primary. The worker no longer checks that your store kept every field
