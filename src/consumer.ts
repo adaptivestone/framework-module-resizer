@@ -86,6 +86,7 @@ export interface ConsumerDeps {
   ) => Promise<unknown>;
   // Awaited after each task's end, up to a bound (OBSERVER_STOP_GRACE_MS).
   events?: TaskEventHandler;
+  observerStopGraceMs?: number; // for tests only, default OBSERVER_STOP_GRACE_MS
   logger: ResizeLogger;
   // Optional: the Resizers this worker serves, passed to every claim, so a queue that filters
   // claims hands out only their tasks.
@@ -299,6 +300,7 @@ export class Consumer {
   readonly #deps: ConsumerDeps;
   // How long one gate call, or all the gate calls at a task's end, may take (see GateLock).
   readonly #gateWaitMs: number;
+  readonly #observerGraceMs: number;
   // The stop deadline of the run (see ConsumerDeps.stopGraceMs): it aborts stopGraceMs after the
   // stop, and never without stopGraceMs. Set at the top of run(): a Consumer runs one loop.
   #cut: AbortSignal = new AbortController().signal;
@@ -306,6 +308,7 @@ export class Consumer {
   constructor(deps: ConsumerDeps) {
     this.#deps = deps;
     this.#gateWaitMs = Math.min(deps.timing.leaseMs, MAX_GATE_WAIT_MS);
+    this.#observerGraceMs = deps.observerStopGraceMs ?? OBSERVER_STOP_GRACE_MS;
   }
 
   /**
@@ -915,7 +918,7 @@ export class Consumer {
     if (ended !== 'settled') {
       const bound =
         ended === 'stop'
-          ? `the worker is stopping, and waits ${OBSERVER_STOP_GRACE_MS} ms at most`
+          ? `the worker is stopping, and waits ${this.#observerGraceMs} ms at most`
           : `taskTimeoutMs is ${timing.taskTimeoutMs} ms`;
       logNeverThrow(
         logger,
@@ -940,7 +943,7 @@ export class Consumer {
     const graceOver = Promise.withResolvers<'stop'>();
     let grace: ReturnType<typeof untilDeadline> | undefined;
     const startGrace = () => {
-      grace = untilDeadline(gateDeadlineIn(OBSERVER_STOP_GRACE_MS));
+      grace = untilDeadline(gateDeadlineIn(this.#observerGraceMs));
       void grace.late.then(() => graceOver.resolve('stop'));
     };
     if (stop.aborted) {
