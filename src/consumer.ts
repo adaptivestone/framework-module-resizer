@@ -195,7 +195,8 @@ export function untilDeadline(
       cut.addEventListener('abort', onCut, { once: true });
     }
     if (deadline !== undefined) {
-      arm(Math.max(1, deadline - performance.now()));
+      // Rounding can put the longest allowed wait just above what a timer takes.
+      arm(Math.min(MAX_TIMER_MS, Math.max(1, deadline - performance.now())));
     }
   });
   return {

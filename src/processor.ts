@@ -338,8 +338,8 @@ function signedLocator(ref: StorageRef): StorageRef {
 }
 
 /**
- * A removed row's ref as generate() reports it, copied: none when the store's row holds no ref or
- * cannot be read, since the write is done and only that row is affected.
+ * The ref of a rendered row that the store refused, copied: none when the row holds no ref or
+ * cannot be read, so the other files are still deleted.
  */
 function readableRef(row: Preview): StorageRef[] {
   try {
@@ -558,9 +558,8 @@ interface RenderPendingResult {
   generated: Preview[];
   // Those removed rows themselves, for onPreviewReplaced, which fires after the cleanup.
   removed: Preview[];
-  // What the cleanup may delete after a fresh read: the refs of `removed`, and of every rendered
-  // row the store answered it did not store, but not a ref a stored row of this write or the
-  // original holds. Empty when the persist did not run; a persist that failed throws instead.
+  // What the cleanup may delete after a fresh read: the refs of the rendered rows when the store
+  // refused the write. Empty when the persist did not run; a persist that failed throws instead.
   candidates: StorageRef[];
   // What each failed variant failed with, by identity, in the order they failed.
   failures: Map<string, unknown>;
@@ -829,11 +828,13 @@ export class Processor {
     // file when it fails.
     let refreshed: MediaLike | null;
     try {
-      // A committed write returned every row it stored: nothing to read back.
+      // A committed write returned every row it stored: nothing to read back when those rows are the
+      // whole request. A row found fresh at load may be gone by now, and the store may keep a size
+      // the host wrote instead of the measured one.
       refreshed =
         pending.commitStatus === 'committed' &&
-        failures.size === 0 &&
-        generated.length > 0
+        generated.length === requested.length &&
+        !backfilled
           ? {
               ...media,
               original: { ...held, ...originDims },

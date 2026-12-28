@@ -31,6 +31,7 @@ import {
   ResizeMediaError,
   ResizeNoOriginalError,
 } from './errors.ts';
+import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import { gateKey } from './lockKeys.ts';
 import { consume } from './testHelpers/consume.ts';
 import {
@@ -4385,4 +4386,11 @@ describe('backoffMs', () => {
       [100, 200, 350, 350],
     );
   });
+});
+
+test('a deadline past the longest timer still waits', async () => {
+  const { late, cancel } = untilDeadline(performance.now() + MAX_TIMER_MS + 50);
+  const first = await Promise.race([late, delay(30, 'waiting')]);
+  cancel();
+  assert.equal(first, 'waiting');
 });

@@ -125,7 +125,7 @@ export abstract class TaskQueue {
    *   active one (the dead one stops being the gate). A queue that keeps a dead task active
    *   blocks its media for good;
    * - while a task is active, `add()` retains additional canonical payloads and reports `added`;
-   *   identical demand reports `in-flight` with its id and may include its complete payload.
+   *   identical demand reports `in-flight` with its id and must include its complete payload.
    *   A claimed payload is a snapshot: additional demand must survive completion of that delivery
    *   and become claimable without another read.
    *

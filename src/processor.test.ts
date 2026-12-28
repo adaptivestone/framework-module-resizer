@@ -444,6 +444,66 @@ for (const all of [false, true]) {
   });
 }
 
+for (const [change, uncover] of [
+  [
+    'replaces a preview the task found ready',
+    async ({ build }: Awaited<ReturnType<typeof profileWorld>>) => {
+      const other = await build({
+        config: { encode: { formats: { jpeg: {}, webp: { quality: 20 } } } },
+      });
+      await other.ensure('m', ['article'], { mode: 'inline' });
+    },
+  ],
+  [
+    'stores another size for an original without one',
+    async ({ doc }: Awaited<ReturnType<typeof profileWorld>>) => {
+      Object.assign(doc.original ?? {}, { width: 80, height: 100 });
+    },
+  ],
+] as const) {
+  test(`a task is retried when another process ${change} during its render`, async () => {
+    const queue = new MemoryTaskQueue();
+    let before: (() => Promise<void>) | undefined;
+    const world = await profileWorld({
+      body,
+      profiles,
+      queue,
+      wrapMedia: (store) => ({
+        ...store,
+        loadMedia: async (id) => structuredClone(await store.loadMedia(id)),
+        async commit(request) {
+          const run = before;
+          before = undefined;
+          await run?.();
+          return store.commit(request);
+        },
+      }),
+    });
+    const { images, doc } = world;
+    const names = ['article', 'thumb'];
+    await images.ensure('m', names, { mode: 'queue' });
+    if (change.startsWith('replaces')) {
+      await images.ensure('m', ['article'], { mode: 'inline' });
+    } else {
+      delete doc.original?.width;
+      delete doc.original?.height;
+    }
+    const task = await queue.claim('default', 60000);
+    assert.ok(task);
+    before = () => uncover(world);
+    const worker = processorOf(images);
+    await assert.rejects(worker.processTask(task), {
+      code: 'RESIZE_WORKER_INCOMPLETE',
+      retryable: true,
+    });
+    await worker.processTask(task);
+    assert.deepEqual(
+      images.read(doc, names).map((v) => v.status),
+      ['ready', 'ready', 'ready'],
+    );
+  });
+}
+
 test('a merged task keeps local recipes in either order and reports unmatched demand after writing', async () => {
   for (const order of ['first', 'last', 'unmatched']) {
     const queue = new MemoryTaskQueue();
