@@ -357,18 +357,14 @@ test('a failed decode takes only its own previews down, in any order of the requ
     const { results } = await world.images.ensure('m', names, {
       mode: 'inline',
     });
-    assert.deepEqual(
-      results
-        .map((row) => [
-          row.profile,
-          row.status === 'failed' ? row.reason : row.status,
-        ])
-        .sort(),
-      [
-        ['moving', 'RESIZE_SOURCE_DAMAGED'],
-        ['still', 'created'],
-      ],
-      names.join(),
+    const rows = Object.fromEntries(results.map((row) => [row.profile, row]));
+    assert.equal(rows.still.status, 'created', names.join());
+    assert.equal(rows.moving.status, 'failed', names.join());
+    // Not always RESIZE_SOURCE_DAMAGED: the still's decode at the same moment can empty the error
+    // text the engine keeps for the whole process (see helpers/sharpError.ts).
+    assert.match(
+      rows.moving.status === 'failed' ? rows.moving.reason : '',
+      /^RESIZE_SOURCE_(DAMAGED|DECODE_FAILED)$/,
     );
   }
 });

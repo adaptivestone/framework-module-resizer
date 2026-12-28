@@ -2,10 +2,11 @@
 // changes a message makes src/decoders/sharp.test.ts fail, and until then costs five attempts
 // instead of one. Never add `unsupported image format` to the damage list: on a worker it means a
 // format this process has no decoder for, and a rolling deploy must not dead-letter good media.
-// libvips keeps one error buffer per process, so of two decodes that fail at once one can find it
-// emptied by the other. The corrupt-header prefix or a seek line with nothing after it is therefore
-// no evidence of damage: it stays retryable, and a file holding only PNG magic bytes takes the normal
-// retries. No truncation measured depends on either being damage, apart from that file.
+// libvips keeps one error buffer per process, so a decode can find it emptied by another one at the
+// same moment, also by one that succeeds. The corrupt-header prefix or a seek line with nothing after
+// it is therefore no evidence of damage: it stays retryable, and a file holding only PNG magic bytes
+// takes the normal retries. No truncation measured depends on either being damage, apart from that
+// file.
 import { ResizeError, ResizeMediaError } from '../errors.ts';
 import type { ResizeLimits } from '../types.d.ts';
 
