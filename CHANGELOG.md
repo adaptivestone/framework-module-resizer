@@ -22,6 +22,7 @@ for cache behaviour, resource use and setup checks. Task queue drivers can add t
 
 - Add the optional `limits.previewMemoryBytes`. A preview predicted to hold more raw pixels than
   that is refused before the decode with `RESIZE_SOURCE_TOO_LARGE`. It is not set by default.
+  A custom decoder whose raster is larger than its box can report the size with `rasterSize`.
 
 **Fixes**
 

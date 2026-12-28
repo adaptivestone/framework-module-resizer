@@ -231,24 +231,24 @@ export const RAW_PIXEL_BYTES = 4;
 
 /**
  * The bytes of raw pixels one preview holds at its peak, known before anything is decoded: its
- * frames at the size of the decode and at its own. The beforeSteps hold a second copy of the
- * decoded pixels, and the steps an input and a result of the preview's (see runRenderPlans).
+ * frames at the size of the decode and at its own. Each variantStep holds an input and a result
+ * besides the sized raster.
  */
 export function previewMemory(
   { size }: VariantPlan,
-  box: DecodeBox,
-  { beforeSteps = [], steps = [] }: Pipeline,
+  decoded: DecodeBox,
+  hasSteps: boolean,
 ): number {
-  const decoded = box.width * box.height;
-  // A preview of the decoded size is encoded from the decoded pixels (see renderSize).
+  // A preview of the decoded size is made from the decoded pixels (see renderSize).
   const shared =
-    size.width === box.width && size.height === box.height && !size.sharpen;
-  const copies = steps.length > 0 ? 3 : shared ? 0 : 1;
-  const own = size.width * size.height * copies;
+    size.width === decoded.width &&
+    size.height === decoded.height &&
+    !size.sharpen;
+  const copies = (shared ? 0 : 1) + (hasSteps ? 2 : 0);
   return (
     RAW_PIXEL_BYTES *
     (size.frames ?? 1) *
-    (decoded + Math.max(own, beforeSteps.length > 0 ? decoded : 0))
+    (decoded.width * decoded.height + size.width * size.height * copies)
   );
 }
 

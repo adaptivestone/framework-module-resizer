@@ -7,6 +7,7 @@ import type { Pipeline } from './contracts/pipeline.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import type { ResizeError } from './errors.ts';
+import { rasterToSharp, sharpToRaster } from './pipeline.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { processorOf } from './resizer.ts';
 import { MemoryTaskQueue } from './testHelpers/fakes.ts';
@@ -130,26 +131,81 @@ test('limits.previewMemoryBytes counts a preview of the decoded size once', asyn
   }
 });
 
+/** The first limit that lets `name` through is `needed`. */
+async function assertNeeds(
+  needed: number,
+  name: string,
+  opts: Parameters<typeof profileWorld>[0],
+) {
+  for (const [previewMemoryBytes, expected] of [
+    [needed, ['created']],
+    [needed - 1, refused],
+  ] as const) {
+    const world = await profileWorld({
+      ...opts,
+      config: { ...opts?.config, limits: { previewMemoryBytes } },
+    });
+    assert.deepEqual(await outcomes(world, [name]), [expected], `${needed}`);
+  }
+}
+
 test('limits.previewMemoryBytes counts the copies that pipeline steps hold', async () => {
   const step = (raster: Raster) => raster;
-  const cases: [Pipeline, number][] = [
-    [{ beforeSteps: [step] }, 4 * 2 * 100 * 100],
-    [{ steps: [step] }, 4 * (50 * 50 + 3 * 50 * 50)],
+  const cases: [Pipeline, number, number][] = [
+    [{ beforeSteps: [step] }, 50, 4 * 2 * 100 * 100],
+    [{ steps: [step] }, 50, 4 * (100 * 100 + 3 * 50 * 50)],
+    [{ steps: [step] }, 100, 4 * (100 * 100 + 2 * 100 * 100)],
   ];
-  for (const [pipeline, needed] of cases) {
-    for (const [previewMemoryBytes, expected] of [
-      [needed, ['created']],
-      [needed - 1, refused],
-    ] as const) {
-      const world = await profileWorld({
-        body: await png(100, 100),
-        profiles: { still: profiles.still },
-        pipelines: { default: pipeline },
-        config: { limits: { previewMemoryBytes } },
-      });
-      assert.deepEqual(await outcomes(world, ['still']), [expected]);
-    }
+  for (const [pipeline, width, needed] of cases) {
+    await assertNeeds(needed, 'p', {
+      body: await png(100, 100),
+      profiles: {
+        p: { mode: 'inside', width, formats: ['jpeg'] },
+        own: { mode: 'inside', width: 100, formats: ['jpeg'] },
+      },
+      pipelines: { default: pipeline },
+    });
   }
+});
+
+test('limits.previewMemoryBytes judges a preview by the size the beforeSteps return', async () => {
+  const crop = (raster: Raster) =>
+    sharpToRaster(
+      rasterToSharp(raster).extract({
+        left: 0,
+        top: 0,
+        width: 100,
+        height: 100,
+      }),
+    );
+  const profile = { mode: 'inside', width: 300, upscale: true } as const;
+  const opts = {
+    body: await png(400, 100),
+    profiles: { p: { ...profile, formats: ['jpeg'] } } as const,
+  };
+  // The 100×100 crop becomes 300×300. Without the crop the preview would be 300×75.
+  await assertNeeds(4 * (100 * 100 + 300 * 300), 'p', {
+    ...opts,
+    pipelines: { default: { beforeSteps: [crop] } },
+  });
+});
+
+test('limits.previewMemoryBytes counts an SVG at the size it is drawn', async () => {
+  const svg = (width: number, height: number) =>
+    Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`,
+    );
+  // Never below its own size, and up to whole pixels when it is enlarged.
+  await assertNeeds(4 * (400 * 400 + 20 * 20), 'p', {
+    body: svg(400, 400),
+    profiles: { p: { mode: 'inside', width: 20, formats: ['jpeg'] } },
+  });
+  await assertNeeds(4 * (202 * 200 + 110 * 109), 'p', {
+    body: svg(101, 100),
+    profiles: {
+      p: { mode: 'inside', width: 110, upscale: true, formats: ['jpeg'] },
+    },
+  });
 });
 
 test('limits.previewMemoryBytes refuses an enlarged SVG and keeps the smaller preview', async () => {

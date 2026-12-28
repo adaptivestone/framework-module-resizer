@@ -17,15 +17,18 @@ import { svgNaturalSize, svgRasterSize } from '../helpers/svgDimensions.ts';
 import { rasterizeSvg } from '../helpers/svgRaster.ts';
 import type { ResizeLimits } from '../types.d.ts';
 
-/** The raster size for `largestScale`; a raster without a pixel on a side is refused. */
-function rasterSize(
+/** The raster size for `box`; a raster without a pixel on a side is refused. */
+function rasterSizeFor(
+  box: DecodeBox,
   source: { width: number; height: number },
   limits: ResizeLimits,
-  largestScale: number,
 ): { width: number; height: number; density: number } {
   const size = svgRasterSize(source.width, source.height, {
     pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
-    largestScale,
+    largestScale: Math.max(
+      box.width / source.width,
+      box.height / source.height,
+    ),
   });
   if (size === undefined) {
     throw new ResizeMediaError(
@@ -78,7 +81,7 @@ export class SvgDecoder extends SourceDecoder {
       limits.inputPixels,
       limits.processingTimeoutSeconds,
     );
-    rasterSize(natural, limits, 1);
+    rasterSizeFor(natural, natural, limits);
     return {
       format: 'svg',
       contentType: 'image/svg+xml',
@@ -88,7 +91,17 @@ export class SvgDecoder extends SourceDecoder {
     };
   }
 
-  async render(
+  /** Never below the natural size, and rounded up to whole pixels when it is enlarged. */
+  override rasterSize(
+    box: DecodeBox,
+    source: SourceInfo,
+    limits: ResizeLimits,
+  ): DecodeBox {
+    const { width, height } = rasterSizeFor(box, source, limits);
+    return { width, height };
+  }
+
+  override async render(
     bytes: Buffer,
     box: DecodeBox,
     opts: RenderOptions,
@@ -101,13 +114,9 @@ export class SvgDecoder extends SourceDecoder {
         { code: 'RESIZE_SVG_RENDER_FAILED', cause: signal.reason },
       );
     }
-    const largestScale = Math.max(
-      box.width / source.width,
-      box.height / source.height,
-    );
     // No media id: the decoder does not know it, and the caller adds its own context.
     const png = await rasterizeSvg(bytes, {
-      ...rasterSize(source, limits, largestScale),
+      ...rasterSizeFor(box, source, limits),
       limitInputPixels: limits.inputPixels,
       timeoutMs: limits.processingTimeoutSeconds * 1000,
       signal,

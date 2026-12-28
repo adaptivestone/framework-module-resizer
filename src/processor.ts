@@ -1333,26 +1333,42 @@ export class Processor {
       );
     };
     const memoryLimit = limits.previewMemoryBytes;
-    if (memoryLimit !== undefined) {
+    /** Fails each pending variant that needs more raw pixels than the limit, and plans the rest. */
+    const refuseOverLimit = (
+      from: SourceInfo,
+      memoryOf: (plan: VariantPlan) => number,
+    ) => {
+      if (memoryLimit === undefined) {
+        return;
+      }
       const started = performance.now();
       pending = pending.filter((variant) => {
         // Planned on its own: beside an animated format of its size a still counts as animated.
-        const [plan] = planVariants(info, [variant], rules);
-        const needed = previewMemory(plan, boxFor([plan]), pipeline);
+        const [plan] = planVariants(from, [variant], rules);
+        const needed = memoryOf(plan);
         if (needed <= memoryLimit) {
           return true;
         }
         const error = new ResizeMediaError(
-          `resize: preview ${plan.identity} needs ${needed} bytes of raw pixels (source ${info.width}×${info.height}, frames ${plan.size.frames ?? 1}), over limits.previewMemoryBytes (${memoryLimit}) for media ${mediaId}`,
+          `resize: preview ${plan.identity} needs ${needed} bytes of raw pixels (source ${from.width}×${from.height}, frames ${plan.size.frames ?? 1}), over limits.previewMemoryBytes (${memoryLimit}) for media ${mediaId}`,
           { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
         );
         variantFailed(plan, error, started);
         return false;
       });
-      if (pending.length === 0) {
-        return await measuredOnly();
-      }
-      plans = planVariants(info, pending, rules);
+      plans = planVariants(from, pending, rules);
+    };
+    const { decoder } = source;
+    refuseOverLimit(info, (plan) => {
+      const box = boxFor([plan]);
+      const decoded = decoder.rasterSize?.(box, info, limits) ?? box;
+      // The beforeSteps hold a second copy, and decide the size the previews are made from.
+      return beforeSteps.length > 0
+        ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height
+        : previewMemory(plan, decoded, steps.length > 0);
+    });
+    if (pending.length === 0) {
+      return await measuredOnly();
     }
     const passes = [
       plans.filter((plan) => !enlarged(plan)),
@@ -1416,13 +1432,15 @@ export class Processor {
         plans = planVariants(planned, pending, rules);
       }
       // Vectors already use the pipeline's raster size. Keep their full step result.
+      const box = info.vector ? { width, height } : pipelineBox(planned, false);
+      refuseOverLimit(planned, (plan) =>
+        previewMemory(plan, box, steps.length > 0),
+      );
+      if (pending.length === 0) {
+        return await measuredOnly();
+      }
       if (!info.vector) {
-        raster = await reduceToBox(
-          raster,
-          pipelineBox(planned, false),
-          engine,
-          engineOptions,
-        );
+        raster = await reduceToBox(raster, box, engine, engineOptions);
       }
     }
 
