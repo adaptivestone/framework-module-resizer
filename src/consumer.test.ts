@@ -57,10 +57,10 @@ const newTask = (over: Partial<NewTask> = {}): NewTask => ({
   ...over,
 });
 
-// The lease is long: only a test that needs one to end, or a heartbeat, gives it a short one, so a
-// loaded machine does not lose the lease of a task in the others.
+// The lease is longer than a run may take (15 s): only a test that needs one to end, or a heartbeat,
+// gives it a short one, so in the others no task loses its lease, nor is delivered again after it.
 const fastTiming = {
-  leaseMs: 5000,
+  leaseMs: 30_000,
   idlePollMs: 5,
   taskTimeoutMs: 2000,
   retryBackoffMs: { base: 10, max: 40 },
@@ -529,7 +529,7 @@ describe('Consumer', () => {
       () => claims.length > 0,
       { queue: 'bulk', resizers: ['a', 'b'] },
     );
-    assert.deepEqual(claims, [['bulk', 5000, { resizers: ['a', 'b'] }]]);
+    assert.deepEqual(claims, [['bulk', 30_000, { resizers: ['a', 'b'] }]]);
   });
 });
 
@@ -614,7 +614,7 @@ describe('a gate lock that lapsed', () => {
   // holds are exact: the Consumer takes their end on Date.now() and their TTL from it a moment
   // later, so Date stands still, or a millisecond between the two reads shortens the TTL by one.
   for (const [end, error, held] of [
-    ['a retry', new Error('once'), 60_000 + 5000],
+    ['a retry', new Error('once'), 60_000 + 30_000],
     ['a dead-letter', final(), 30_000],
   ] as const) {
     test(`is taken back under the task owner, at the start and for the hold of ${end}`, async (t) => {
@@ -629,17 +629,20 @@ describe('a gate lock that lapsed', () => {
         async () => {
           await delay(5); // the start's extend, then its acquire
           atStart = locks.entry(key);
-          clock.t = 10_000; // past what the start took back
+          clock.t = 100_000; // past what the start took back
           throw error;
         },
         failedOnce(tasks),
         gatedBy(locks),
       );
       // The lease and one heartbeat: after a crash a redelivery still finds the gate held.
-      assert.deepEqual(atStart, { owner: 'g1', expiresAt: 100 + 5000 + 2500 });
+      assert.deepEqual(atStart, {
+        owner: 'g1',
+        expiresAt: 100 + 30_000 + 15_000,
+      });
       assert.deepEqual(locks.entry(key), {
         owner: 'g1',
-        expiresAt: 10_000 + held,
+        expiresAt: 100_000 + held,
       });
     });
   }
@@ -1751,7 +1754,7 @@ describe('side by side', { concurrency: true }, () => {
       const [{ event, owner, left }] = atEvent;
       assert.equal(event, 'deadLettered');
       assert.equal(owner, 'g1');
-      // The cooldown, not the 7.5 s a running task holds it for.
+      // The cooldown, not the 45 s a running task holds it for.
       assert.ok(left > 29_000 && left <= 30_000, `held for ${left} ms`);
     });
 
@@ -1856,7 +1859,7 @@ describe('side by side', { concurrency: true }, () => {
       });
     }
 
-    // gateTtlMs, not the lease and heartbeat (7.5 s) a running task holds it for.
+    // gateTtlMs, not the lease and heartbeat (45 s) a running task holds it for.
     for (const [what, opts] of [
       ['given back at shutdown', {}],
       ['the worker does not accept', { accepts: () => false }],
