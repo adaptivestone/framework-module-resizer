@@ -3,7 +3,7 @@
 // one Sharp, so a Sharp upgrade moves them together: bytes that differ mean the module's chain
 // changed. An `assert.equal` on a size pins Sharp's own rounding, so an upgrade can fail those alone.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import sharp, {
   type FormatEnum,
   type OutputInfo,
@@ -330,57 +330,74 @@ async function svgPreviewOf(
 const unsized =
   '<!-- <svg viewBox="0 0 1 1"> --><rect width="100" height="60"/><circle cx="310" cy="166" r="50" fill="#003366"/>';
 
-test('an SVG background reaches every edge of a preview, alone and beside an enlarged profile', async () => {
-  for (const [size, width, enlarged] of [
-    [[300, 200], 64],
-    [[1000, 500], 320],
-    [[1200, 630], 100],
-    [[401, 309], 100],
-    [[300, 200], 100, 1000],
-  ] as const) {
-    const { data } = await svgPreview(
-      '<rect width="100%" height="100%" fill="#003366"/>',
-      size,
-      width,
-      enlarged,
-    );
-    const alphas = new Set(data.filter((_, i) => i % 4 === 3));
-    assert.deepEqual([...alphas], [255], `${size} at ${width}, ${enlarged}`);
-  }
-});
-
-// An SVG has 72 dpi at its own size. Beside the enlarged profile it is drawn at a higher density.
-for (const [what, one, other] of [
-  [
-    'a shape sized in inches is drawn as in pixels',
-    ['<rect width="5in" height="3in"/>', [1000, 500]],
-    ['<rect width="360" height="216"/>', [1000, 500]],
-  ],
-  [
-    'an SVG sized in inches is drawn as in pixels',
-    ['<circle cx="50%" cy="50%" r="1in" fill="#003366"/>', ['5in', '3in']],
-    ['<circle cx="50%" cy="50%" r="1in" fill="#003366"/>', [360, 216]],
-  ],
-  [
-    'an SVG without a viewBox or a size of its own keeps its whole drawing',
-    [unsized, ['100%', '100%']],
-    [unsized, [360, 216]],
-  ],
-] as const) {
-  test(`${what}, alone and beside an enlarged profile`, async () => {
-    const [alone, beside, expected] = await Promise.all([
-      svgPreview(one[0], one[1], 90),
-      svgPreview(one[0], one[1], 90, 2000),
-      svgPreview(other[0], other[1], 90, 2000),
-    ]);
-    assert.deepEqual(
-      [beside.info.width, beside.info.height],
-      [expected.info.width, expected.info.height],
-    );
-    assert.ok(beside.data.equals(expected.data), 'beside');
-    assert.ok(alone.data.equals(beside.data), 'alone');
+// Each waits for render processes, so they run at one time.
+describe('an SVG', { concurrency: true }, () => {
+  test('an SVG background reaches every edge of a preview, alone and beside an enlarged profile', async () => {
+    for (const [size, width, enlarged] of [
+      [[300, 200], 64],
+      [[1000, 500], 320],
+      [[1200, 630], 100],
+      [[401, 309], 100],
+      [[300, 200], 100, 1000],
+    ] as const) {
+      const { data } = await svgPreview(
+        '<rect width="100%" height="100%" fill="#003366"/>',
+        size,
+        width,
+        enlarged,
+      );
+      const alphas = new Set(data.filter((_, i) => i % 4 === 3));
+      assert.deepEqual([...alphas], [255], `${size} at ${width}, ${enlarged}`);
+    }
   });
-}
+
+  // An SVG has 72 dpi at its own size. Beside the enlarged profile it is drawn at a higher density.
+  for (const [what, one, other] of [
+    [
+      'a shape sized in inches is drawn as in pixels',
+      ['<rect width="5in" height="3in"/>', [1000, 500]],
+      ['<rect width="360" height="216"/>', [1000, 500]],
+    ],
+    [
+      'an SVG sized in inches is drawn as in pixels',
+      ['<circle cx="50%" cy="50%" r="1in" fill="#003366"/>', ['5in', '3in']],
+      ['<circle cx="50%" cy="50%" r="1in" fill="#003366"/>', [360, 216]],
+    ],
+    [
+      'an SVG without a viewBox or a size of its own keeps its whole drawing',
+      [unsized, ['100%', '100%']],
+      [unsized, [360, 216]],
+    ],
+  ] as const) {
+    test(`${what}, alone and beside an enlarged profile`, async () => {
+      const [alone, beside, expected] = await Promise.all([
+        svgPreview(one[0], one[1], 90),
+        svgPreview(one[0], one[1], 90, 2000),
+        svgPreview(other[0], other[1], 90, 2000),
+      ]);
+      assert.deepEqual(
+        [beside.info.width, beside.info.height],
+        [expected.info.width, expected.info.height],
+      );
+      assert.ok(beside.data.equals(expected.data), 'beside');
+      assert.ok(alone.data.equals(beside.data), 'alone');
+    });
+  }
+
+  test('an SVG preview does not depend on an enlarged profile of its pipeline', async () => {
+    // decoders/svg.test.ts draws other markup: a clip path, a style, a DOCTYPE, a moved viewBox.
+    const icon =
+      '<rect x="10" y="10" width="80" height="80" fill="none" stroke="#000" stroke-width="2" vector-effect="non-scaling-stroke"/>';
+    for (const root of ['', ' transform="translate(50 0)"']) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"${root}>${icon}</svg>`;
+      const [alone, batch] = await Promise.all([
+        svgPreviewOf(svg, 50),
+        svgPreviewOf(svg, 50, 1000, ['large', 'small']),
+      ]);
+      assert.ok(batch.data.equals(alone.data), svg);
+    }
+  });
+});
 
 test('no steps, a JPEG: width, height, cover and fit sizes', async () => {
   const bytes = await jpegOf(500, 333);
@@ -513,20 +530,6 @@ test('no steps, a small source keeps its own size and is not resized', async () 
     await decoded(bytes, { width: 150, height: 100 }),
     STILL,
   );
-});
-
-test('an SVG preview does not depend on an enlarged profile of its pipeline', async () => {
-  // decoders/svg.test.ts draws other markup: a clip path, a style, a DOCTYPE, a moved viewBox.
-  const icon =
-    '<rect x="10" y="10" width="80" height="80" fill="none" stroke="#000" stroke-width="2" vector-effect="non-scaling-stroke"/>';
-  for (const root of ['', ' transform="translate(50 0)"']) {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"${root}>${icon}</svg>`;
-    const [alone, batch] = await Promise.all([
-      svgPreviewOf(svg, 50),
-      svgPreviewOf(svg, 50, 1000, ['large', 'small']),
-    ]);
-    assert.ok(batch.data.equals(alone.data), svg);
-  }
 });
 
 test('a GIF first frame has the same pixels with or without an animated sibling', async () => {
