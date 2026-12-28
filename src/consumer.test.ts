@@ -1328,7 +1328,9 @@ test('a lease that ran out while the handler blocked the event loop is lost: the
     tasks,
     async () => {
       const until = performance.now() + 150;
-      while (performance.now() < until); // no timer can fire
+      while (performance.now() < until) {
+        // No timer can fire.
+      }
     },
     ({ warns, events }) => warns.length > 0 || events.length > 0,
   );
