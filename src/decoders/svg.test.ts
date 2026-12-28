@@ -286,6 +286,25 @@ test('an SVG with a fractional side fills its enlarged raster', async () => {
   );
 });
 
+test('an SVG with an unreadable viewBox is enlarged as one without it', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    ['', '0 0 50', 'none'].map(async (viewBox) => {
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"><rect width="50" height="40"/></svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const { data, info } = await decoder.render(
+        svg,
+        { width: 200, height: 160 },
+        { limits, source, frames: 1 },
+      );
+      assert.deepEqual([info.width, info.height], [200, 160], viewBox);
+      assert.deepEqual([...data.subarray(-4)], [0, 0, 0, 255], viewBox);
+    }),
+  );
+});
+
 test('the styles of an SVG root apply once to its enlarged raster', async () => {
   const decoder = new SvgDecoder();
   const rect = '<rect width="100%" height="100%"/>';
@@ -333,6 +352,28 @@ test('an SVG root is found after a DOCTYPE and comments that hold another one', 
   ];
   assert.deepEqual(pixel(10, 10), [0, 0, 0, 255]);
   assert.deepEqual(pixel(199, 159), [255, 0, 0, 255]);
+});
+
+test('the markup of an SVG cannot make the search for its root slow', async () => {
+  const decoder = new SvgDecoder();
+  const quick = { ...limits, processingTimeoutSeconds: 5 };
+  const root = 'svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"';
+  await Promise.all(
+    [
+      `<${root}><desc><![CDATA[${'<!--'.repeat(150_000)}]]></desc></svg>`,
+      `<!DOCTYPE svg [${'<!--a-->'.repeat(60)}<?note it's ?>]><${root}/>`,
+      `<!DOCTYPE svg [${'<!--a-->'.repeat(60)}<?note ]" ?>]><${root}/>`,
+    ].map(async (text) => {
+      const svg = Buffer.from(text);
+      const source = await decoder.inspect(svg, quick);
+      const { info } = await decoder.render(
+        svg,
+        { width: 200, height: 160 },
+        { limits: quick, source, frames: 1 },
+      );
+      assert.deepEqual([info.width, info.height], [200, 160]);
+    }),
+  );
 });
 
 test('an SVG over the side limit of the renderer keeps its lengths in inches', async () => {

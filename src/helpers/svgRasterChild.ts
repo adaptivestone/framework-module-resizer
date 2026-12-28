@@ -42,17 +42,23 @@ function atRasterSize(svg: Buffer): Buffer {
     return svg;
   }
   // One character per byte. A comment or an entity before the root can hold an `<svg` of its own.
+  // Every part below starts in one way only, so hostile markup cannot make the search slow.
   const text = svg.toString('latin1');
-  const blank = (part: string) => ' '.repeat(part.length);
-  const root =
-    /(<(?:[\w.-]+:)?svg)(?=[\s/>])((?:[^"'>]|"[^"]*"|'[^']*')*)/.exec(
-      text
-        .replace(/<!--.*?-->/gs, blank)
-        .replace(
-          /<!DOCTYPE(?:[^[>"']|"[^"]*"|'[^']*')*(?:\[(?:[^\]"']|"[^"]*"|'[^']*')*\]\s*)?>/,
-          blank,
-        ),
-    );
+  const comment = '<!--(?:(?!-->).)*-->';
+  const instruction = '<\\?(?:(?!\\?>).)*\\?>';
+  const quoted = `"[^"]*"|'[^']*'`;
+  const subset = `\\[(?:[^\\]"'<]|${comment}|${instruction}|<(?!!--|\\?)|${quoted})*\\]\\s*`;
+  const prolog = new RegExp(
+    `\\xEF\\xBB\\xBF|\\s+|${instruction}|${comment}|<!DOCTYPE(?:[^[>"']|${quoted})*(?:${subset})?>`,
+    'sy',
+  );
+  let start = 0;
+  while (prolog.test(text)) {
+    start = prolog.lastIndex;
+  }
+  const rootTag = /(<(?:[\w.-]+:)?svg)(?=[\s/>])((?:[^"'>]|"[^"]*"|'[^']*')*)/y;
+  rootTag.lastIndex = start;
+  const root = rootTag.exec(text);
   if (!root) {
     return svg;
   }
@@ -68,13 +74,17 @@ function atRasterSize(svg: Buffer): Buffer {
       return '';
     },
   );
-  const viewBox =
-    own.get('viewBox') ?? `"0 0 ${natural.width} ${natural.height}"`;
-  const [, , boxWidth = 0, boxHeight = 0] = viewBox
+  const box = (own.get('viewBox') ?? '""')
     .slice(1, -1)
     .trim()
     .split(/[\s,]+/)
     .map(Number);
+  // librsvg ignores a viewBox it cannot read.
+  const viewBox =
+    box.length === 4 && box.every(Number.isFinite)
+      ? box
+      : [0, 0, natural.width, natural.height];
+  const [, , boxWidth = 0, boxHeight = 0] = viewBox;
   // A drawing that misses its raster by a part of a pixel, from rounding, fills it.
   const fit = Math.min(width / boxWidth, height / boxHeight);
   const fills =
@@ -85,7 +95,7 @@ function atRasterSize(svg: Buffer): Buffer {
   const style = own.get('style') ?? '""';
   const size = `;width:${width}px!important;height:${height}px!important`;
   return Buffer.from(
-    `${text.slice(0, root.index)}${name} width="${width}" height="${height}" viewBox=${viewBox}${
+    `${text.slice(0, root.index)}${name} width="${width}" height="${height}" viewBox="${viewBox.join(' ')}"${
       fills ? ` preserveAspectRatio=${fills}` : ''
     } style=${style.slice(0, -1)}${size}${style.slice(-1)}${others}${text.slice(root.index + tag.length)}`,
     'latin1',
