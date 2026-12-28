@@ -69,6 +69,9 @@ export async function svgNaturalSize(
  * thicker in the smaller drawing. librsvg covers a fractional edge pixel only partly, which leaves
  * a light line there. So the scale is rounded up until both sides are whole pixels, unless that is
  * over a limit. A fractional source has no such scale.
+ *
+ * The density scales nothing that a resize can: it would also change what pt, mm and in mean inside
+ * the drawing.
  */
 export function svgRasterSize(
   width: number,
@@ -97,6 +100,10 @@ export function svgRasterSize(
     whole = Math.ceil(wanted * steps - 1e-6) / steps;
   }
   const scale = whole <= maxScale ? whole : Math.min(wanted, maxScale);
+  if (scale > 1 && !(Number.isInteger(width) && Number.isInteger(height))) {
+    // Sharp scales by a header in whole pixels, and only a denser one has the right proportions.
+    density = Math.min(100_000, Math.floor(72 * scale));
+  }
   const sides = (round: (n: number) => number) => ({
     width: round(width * scale),
     height: round(height * scale),

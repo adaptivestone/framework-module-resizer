@@ -46,7 +46,7 @@ export interface SvgRasterOptions {
   /** The raster's sides. The drawing is scaled to them as a vector. */
   width: number;
   height: number;
-  /** The dpi to open the SVG with; default 72, its own size. */
+  /** The dpi to open the SVG with; default 72. A source sized in mm, in or pt is never denser. */
   density?: number;
   limitInputPixels: number;
   /** Kill the render after this long. */

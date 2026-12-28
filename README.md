@@ -68,8 +68,7 @@ Unknown fields such as `format` or `pipline` fail at setup.
 
 Each pipeline sizes its shared raster from all of its configured profiles. A card uses the
 same sampling alone, in a batch or when other profiles are cached. Only missing requested
-variants are encoded. A large profile can increase the cost of smaller ones, except when it enlarges
-an SVG: that has a raster of its own. See
+variants are encoded. A large profile can increase the cost of smaller ones. See
 [consistent sampling](./docs/render.md#consistent-sampling) for sizing and cache behaviour.
 
 | Need | Call |

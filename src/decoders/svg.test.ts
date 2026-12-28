@@ -287,6 +287,89 @@ test('an SVG with a fractional side leaves no empty strip in its enlarged raster
   );
 });
 
+test('a thin SVG is enlarged up to the side limit of the renderer', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    [
+      [1000, 2],
+      [1200, 5],
+      [1600, 12],
+      [2, 1000],
+      [1200, 1.4],
+      [600, 2.4],
+    ].map(async ([width = 0, height = 0]) => {
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}"/></svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const box = { width: width * 200, height: height * 200 };
+      const { info } = await decoder.render(svg, box, {
+        limits,
+        source,
+        frames: 1,
+      });
+      const message = `${width}×${height}`;
+      assert.equal(Math.max(info.width, info.height), 32767, message);
+      const ratio = info.width / info.height / (width / height);
+      assert.ok(Math.abs(ratio - 1) < 0.02, `${message}: ${ratio}`);
+    }),
+  );
+});
+
+test('an enlarged SVG with fractional sides in pixels is as sharp as at a higher density', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    [
+      [10.5, 10.5, 48],
+      [17.5, 17.5, 28],
+      [1.5, 1.5, 300],
+      [50.25, 40.5, 8],
+      [300.5, 2.5, 4],
+    ].map(async ([width = 0, height = 0, scale = 0]) => {
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="#fff"/><rect width="${width / 2}" height="${height}"/></svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const box = { width: width * scale, height: height * scale };
+      const { data, info } = await decoder.render(svg, box, {
+        limits,
+        source,
+        frames: 1,
+      });
+      const message = `${width}×${height} × ${scale}`;
+      assert.deepEqual([info.width, info.height], [box.width, box.height]);
+      const expected = await sharp(svg, { density: 72 * scale })
+        .raw()
+        .toBuffer();
+      assert.ok(data.equals(expected), message);
+    }),
+  );
+});
+
+test('an enlarged SVG sized in millimetres keeps the lengths inside it', async () => {
+  const decoder = new SvgDecoder();
+  const at = 'xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"';
+  await Promise.all(
+    [
+      `<svg ${at}><rect width="5mm" height="10mm"/></svg>`,
+      `<svg ${at}><rect width="14.173" height="28.346"/></svg>`,
+      `<svg ${at} viewBox="0 0 72 72"><rect width=".5in" height="72pt"/></svg>`,
+    ].map(async (text) => {
+      const svg = Buffer.from(text);
+      const source = await decoder.inspect(svg, limits);
+      const { data, info } = await decoder.render(
+        svg,
+        { width: 500, height: 500 },
+        { limits, source, frames: 1 },
+      );
+      const row = data.subarray(0, info.width * 4);
+      const covered = row.filter((v, i) => i % 4 === 3 && v > 127).length;
+      const share = covered / info.width;
+      assert.ok(Math.abs(share - 0.5) < 0.01, `${text}: ${share}`);
+    }),
+  );
+});
+
 test('an enlarged SVG is what Sharp draws at a higher density, whatever its markup', async () => {
   const decoder = new SvgDecoder();
   const at = 'xmlns="http://www.w3.org/2000/svg"';
@@ -334,7 +417,8 @@ test('an SVG over the side limit of the renderer keeps its lengths in inches', a
     frames: 1,
   });
   assert.ok(info.width <= 32767 && info.width > 32000, String(info.width));
-  assert.deepEqual([...data.subarray(-4)], [0, 0, 0, 255]);
+  // The last pixel can be covered in part, but the drawing reaches it.
+  assert.ok((data.at(-1) ?? 0) > 150, String(data.at(-1)));
 });
 
 test('render refuses a source without a raster pixel on a side with RESIZE_SVG_DIMENSIONS_UNSUPPORTED', async () => {

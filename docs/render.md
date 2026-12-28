@@ -38,11 +38,12 @@ changes or slows a smaller one, and if it fails the smaller ones are still store
 both kinds renders the SVG twice. With `beforeSteps`, which run once, one raster of at least the
 natural size serves all profiles.
 
-An enlarged scale is subject to side and pixel limits. It is rounded up until both sides are whole
-pixels, because a partly covered edge pixel shows as a light line. A 300×200 source for a
-1000-pixel preview is rasterized at 1002×668. Sides without a common divisor need a whole multiple
-of the natural size. The drawing is scaled as a vector and its `pt`, `mm` and `in` lengths keep
-their proportions. An SVG without a `viewBox` and without a full size of its own cannot be
+An enlarged scale is subject to side and pixel limits. For a source sized in whole pixels it is
+rounded up until both sides are whole pixels, because a partly covered edge pixel shows as a light
+line. A 300×200 source for a 1000-pixel preview is rasterized at 1002×668. Sides without a common
+divisor need a whole multiple of the natural size. The drawing is scaled as a vector and its `pt`,
+`mm` and `in` lengths keep their proportions, except in a source sized in fractions of a pixel, such
+as 10.5×10.5. There they grow with the square of the scale. An SVG without a `viewBox` and without a full size of its own cannot be
 enlarged: its drawing stays at its own size in a corner. Give it a `viewBox`.
 
 A vector decoder of your own is called the same way: once for the outputs up to its own size and

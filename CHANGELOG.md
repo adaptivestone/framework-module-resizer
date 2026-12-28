@@ -11,8 +11,9 @@ for cache behaviour, resource use and setup checks. Task queue drivers can add t
   consistent too. Only requested missing variants are encoded.
 - Render the enlarged profiles of an SVG apart from the others. An enlarged profile no longer
   changes, slows or fails the smaller ones on its pipeline, unless it has `beforeSteps`.
-- Enlarge an SVG without changing its density. Text and shapes sized in `pt`, `mm` or `in`
-  keep their proportions, and a background reaches every edge.
+- Enlarge an SVG without changing its density, unless it is sized in fractions of a pixel.
+  Text and shapes sized in `pt`, `mm` or `in` keep their proportions. A background of an
+  SVG sized in whole pixels reaches every edge.
 - Keep the box given to a vector decoder within the pixel limits.
 - Accept an SVG whose own `width` or `height` is in `mm`, `cm`, `in`, `pt` or `pc`. Its
   upload failed with `RESIZE_ORIGINAL_INSPECT_FAILED`.

@@ -27,23 +27,47 @@ setTimeout(() => process.exit(2), timeoutMs + 5000).unref();
 sharp.cache(false);
 sharp.concurrency(1);
 
+/**
+ * Sharp takes the scale of a resize from the header, whose sides are whole pixels: 10.5 counts as 11.
+ * So a source with a fractional side asks for a `density` that makes its header as large as the
+ * raster. A side in mm, in or pt grows with the square of the density, and what is drawn in it
+ * would not: such a source keeps 72 dpi.
+ */
+async function densityFor(svg: Buffer): Promise<number> {
+  if (density <= 72) {
+    return density;
+  }
+  try {
+    const header = await sharp(svg, {
+      density,
+      limitInputPixels: false,
+    }).metadata();
+    const grown =
+      Math.max(header.width, header.height) / Math.max(width, height);
+    return grown > Math.sqrt(density / 72) ? 72 : density;
+  } catch {
+    // The square is over what libvips can hold.
+    return 72;
+  }
+}
+
 try {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(chunk as Buffer);
   }
+  const svg = Buffer.concat(chunks);
   // Same safety options as any decode in the worker. A buffer input has no base location, so
   // librsvg loads no external file, URL or stylesheet reference.
-  const png = await sharp(Buffer.concat(chunks), {
-    density,
+  const png = await sharp(svg, {
+    density: await densityFor(svg),
     failOn: 'warning',
     limitInputPixels,
   })
     // Sharp reloads an SVG at the scale of the resize, so this is a vector render, not a bitmap
-    // resize. Scaling by `density` would also change what pt, mm and in mean inside the drawing.
-    // `fill` takes the larger scale of the two sides. Sharp counts it from the whole pixels of the
-    // header, so for a side such as 1.5 the smaller one can leave an empty strip.
-    .resize(width, height, { fit: 'fill' })
+    // resize. `inside` takes the smaller scale of the two sides: the larger one, of a side rounded
+    // up, could take the other side over the limit of librsvg.
+    .resize(width, height, { fit: 'inside' })
     .png({ compressionLevel: 1 })
     .toBuffer();
   // A stream over fd 3 (like process.stdout over a pipe) copes with a non-blocking pipe; exit
