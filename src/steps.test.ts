@@ -1,6 +1,6 @@
 // Pipeline steps through profile ensure and queued compiled delivery.
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
+import { test } from 'node:test';
 import sharp from 'sharp';
 import type { Raster } from './contracts/decoder.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
@@ -208,14 +208,13 @@ test('transparency added by a step is flattened according to the requested encod
   }
 });
 
-// One after the other: libvips keeps one error buffer, so two chains stopped at once mix their lines.
-describe('a Sharp chain that takes longer than limits.processingTimeoutSeconds', () => {
-  /** Ensure `profiles` of a photo through `step`: on one thread a blur(400) of it takes some 5 s. */
+test('a slow Sharp chain of a step is stopped at limits.processingTimeoutSeconds, its first or its second, and another output succeeds', async () => {
+  const warnings: string[] = [];
+  /** Ensure previews of these widths through `step`: a blur(400) of the large one takes some 5 s. */
   async function ensured(
     step: (r: Raster) => Promise<Raster>,
     widths: Record<string, number>,
   ) {
-    const warnings: string[] = [];
     const world = await profileWorld({
       body: await photo(1000, 500),
       profiles: Object.fromEntries(
@@ -237,29 +236,27 @@ describe('a Sharp chain that takes longer than limits.processingTimeoutSeconds',
     const { results } = await world.images.ensure('m', Object.keys(widths), {
       mode: 'inline',
     });
-    return { statuses: statuses(results), warnings };
+    return statuses(results);
   }
 
-  test('a slow step is stopped, and another output of the call succeeds', async () => {
-    const { statuses, warnings } = await ensured(
+  // Both wait for the one second that is the least limit, so they run at one time.
+  const [first, second] = await Promise.all([
+    ensured(
       (r) => sharpToRaster(rasterToSharp(r).blur(r.info.width > 100 ? 400 : 1)),
       { large: 1000, small: 40 },
-    );
-    assert.deepEqual(statuses, ['failed', 'created']);
-    assert.ok(warnings.some((line) => /timeout/.test(line)));
-  });
-
-  test('the second chain of a step is stopped too', async () => {
-    const { statuses, warnings } = await ensured(
+    ),
+    ensured(
       async (r) => {
-        const first = await sharpToRaster(rasterToSharp(r).blur(1));
-        return sharpToRaster(rasterToSharp(first).blur(400));
+        const quick = await sharpToRaster(rasterToSharp(r).blur(1));
+        return sharpToRaster(rasterToSharp(quick).blur(400));
       },
       { large: 1000 },
-    );
-    assert.deepEqual(statuses, ['failed']);
-    assert.ok(warnings.some((line) => /timeout/.test(line)));
-  });
+    ),
+  ]);
+  assert.deepEqual(first, ['failed', 'created']);
+  assert.deepEqual(second, ['failed']);
+  // libvips has one error buffer, so the text of two chains stopped at once can be in one line.
+  assert.ok(warnings.some((line) => /timeout/.test(line)));
 });
 
 test('queued steps receive the worker stop signal', async () => {
