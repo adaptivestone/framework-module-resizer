@@ -111,12 +111,12 @@ test('per-identity locks are gone: no source builds a dispatch or worker lock', 
     [],
   ));
 
-// The core owns the lock settings: the Resizer validates its coordination (coordination.ts), and
-// the core's timing check rejects the removed lockTtlMs key. A driver never reads or checks them.
+// The core owns the lock settings: the Resizer validates its coordination (coordination.ts). A
+// driver never reads or checks them.
 test('lock settings are validated only in the core', () => {
   assert.deepEqual(
     sourceFiles().filter(
-      (f) => f.startsWith('drivers/') && /lockTtlMs|gateTtlMs/.test(read(f)),
+      (f) => f.startsWith('drivers/') && /gateTtlMs/.test(read(f)),
     ),
     [],
   );

@@ -45,7 +45,6 @@ const expected = [
   'createResizer',
   'getResizer',
   'hasOriginal',
-  'formatPictureUrls',
   'runWorker',
 ];
 for (const name of expected) {

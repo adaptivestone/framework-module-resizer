@@ -732,11 +732,11 @@ export class Processor {
   }
 
   /**
-   * One queued task: the core, then a check that every requested identity is stored fresh. The worker loop (src/consumer.ts) runs it through the
-   * worker; it SUCCEEDS by returning and FAILS by throwing (which engages the queue's retry →
-   * dead-letter). It takes no locks: the lease keeps the task to one worker at a time, and the media
-   * store keeps one row per preview identity. It resolves how many variants the task asked for and
-   * how many this delivery stored.
+   * One queued task: the core, then a check that every requested identity is stored fresh. The
+   * worker loop (src/consumer.ts) runs it through the worker; it SUCCEEDS by returning and FAILS by
+   * throwing (which engages the queue's retry → dead-letter). It takes no locks: the lease keeps
+   * the task to one worker at a time, and the media store keeps one row per preview identity. It
+   * resolves how many variants the task asked for and how many this delivery stored.
    */
   async processTask(
     task: LeasedTask,
