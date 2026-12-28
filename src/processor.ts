@@ -34,6 +34,7 @@ import {
 } from './errors.ts';
 import { expectedOrigin, sameOriginal, storedDims } from './freshness.ts';
 import { asBuffer, isBytes } from './helpers/bytes.ts';
+import { cleanupDeadline } from './helpers/cleanupClock.ts';
 import { hasErrorClass } from './helpers/errorClass.ts';
 import { logNeverThrow, notRetryable } from './helpers/log.ts';
 import { generationOf, writeExpectation } from './helpers/mediaRevision.ts';
@@ -50,6 +51,8 @@ import {
   groupBySize,
   planRules,
   planVariants,
+  previewMemory,
+  RAW_PIXEL_BYTES,
   type VariantPlan,
 } from './plan.ts';
 import {
@@ -453,8 +456,11 @@ async function loadSource(
   if (mismatch !== undefined) {
     if (info.format === mismatch.stored) {
       // A host decoder lists a built-in format and refused these bytes; a later decoder read them.
-      logger.warn(
+      logNeverThrow(
+        logger,
         `${who}: media ${mediaId} is stored as '${mismatch.stored}'; the first decoder listing '${mismatch.stored}' refused these bytes, and another decoder read them`,
+        undefined,
+        'warn',
       );
     } else {
       const why =
@@ -463,8 +469,11 @@ async function loadSource(
           : mismatch.reason === 'refused'
             ? 'its decoder refused the bytes'
             : 'its decoder read another of its formats';
-      logger.warn(
+      logNeverThrow(
+        logger,
         `${who}: media ${mediaId} is stored as '${mismatch.stored}' but its bytes are '${info.format}' (${why}); rendering it as '${info.format}'`,
+        undefined,
+        'warn',
       );
     }
   }
@@ -713,13 +722,17 @@ export class Processor {
       this.#deps.cleanupRetentionMs ??
       this.#deps.config.cleanupRetentionMs ??
       86_400_000;
-    if (!Number.isSafeInteger(retention) || retention < 0) {
+    if (
+      !Number.isSafeInteger(retention) ||
+      retention < 0 ||
+      retention > 8.64e15 - Date.now()
+    ) {
       throw new ResizeSetupError(
-        'resize: cleanupRetentionMs must be a non-negative safe integer',
+        'resize: cleanupRetentionMs must be a non-negative safe integer within the Date range',
         { code: 'RESIZE_CONFIG_INVALID' },
       );
     }
-    return new Date(Date.now() + retention);
+    return cleanupDeadline(retention);
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
@@ -744,11 +757,15 @@ export class Processor {
     const result = await media.invalidatePreviews({
       ...opts,
       resizer: name,
-      cleanup: { notBefore: new Date() },
+      cleanup: { notBefore: cleanupDeadline(0) },
       revoke: true,
     });
-    const deleted = await this.drainCleanup({
+    const deleted = await drainDeferredCleanup({
+      media,
+      storage,
+      resizer: name,
       mediaId: opts.mediaId,
+      pipeline: opts.pipeline,
       limit: Number.MAX_SAFE_INTEGER,
     });
     return { ...deleted, status: result.status };
@@ -778,8 +795,11 @@ export class Processor {
     // retrying it cannot make the source appear.
     const media = await mediaStore.loadMedia(task.mediaId);
     if (!media) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} missing (no doc) — no-op complete`,
+        undefined,
+        'info',
       );
       return { requested: task.previews.length, rendered: 0 };
     }
@@ -870,8 +890,11 @@ export class Processor {
       opts.detached,
     );
     if (!refreshed) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} was deleted while processing — no-op complete`,
+        undefined,
+        'info',
       );
       return { requested: requested.length, rendered: 0 };
     }
@@ -889,8 +912,11 @@ export class Processor {
       !this.#warnedBackfill
     ) {
       this.#warnedBackfill = true;
-      logger.warn(
+      logNeverThrow(
+        logger,
         `resize worker: the media store did not record the original's dimensions of media ${task.mediaId} — a MediaStore must save backfillDims in commit`,
+        undefined,
+        'warn',
       );
     }
     // The coverage below counts this worker's own rows, so it cannot see a store that lost a field
@@ -1205,31 +1231,34 @@ export class Processor {
       mediaDims,
       signed.sourceRevision,
     );
+    // Nothing to render, but the dimensions are recorded, so the next read proves the rows
+    // fresh without this download.
+    const measuredOnly = async (): Promise<RenderPendingResult> => {
+      if (backfillDims) {
+        const recorded = await this.#recorder.record(mediaId, [], {
+          backfillDims,
+          detached,
+          expectation,
+        });
+        if (recorded.failure) {
+          throw recorded.failure.error;
+        }
+        commitStatus = recorded.status;
+      }
+      return {
+        ...nothing(),
+        originDims: mediaDims,
+        origin,
+        backfilled: !!backfillDims,
+      };
+    };
     if (stored === undefined) {
       // Measured now, before any pixel decode: the rows signed with this size are fresh after all.
       const fresh = catalog.splitStored(atStart, scope, mediaDims).fresh;
       measuredFresh = fresh;
       pending = pending.filter((v) => !fresh.has(catalog.identity(scope, v)));
       if (pending.length === 0) {
-        // Nothing to render, but the dimensions are recorded, so the next read proves the rows
-        // fresh without this download.
-        if (backfillDims) {
-          const recorded = await this.#recorder.record(mediaId, [], {
-            backfillDims,
-            detached,
-            expectation,
-          });
-          if (recorded.failure) {
-            throw recorded.failure.error;
-          }
-          commitStatus = recorded.status;
-        }
-        return {
-          ...nothing(),
-          commitStatus,
-          originDims: mediaDims,
-          backfilled: !!backfillDims,
-        };
+        return await measuredOnly();
       }
     }
     // The Resizer freezes image settings, pipelines and compiled profile variants at setup.
@@ -1239,27 +1268,193 @@ export class Processor {
     const rules = planRules(config, scope, pipeline, engine.animatedFormats);
     let plans = planVariants(info, pending, rules);
 
-    // Pixel-based beforeSteps need a stable input scale across request subsets and cache hits.
-    // Only the decode box uses the whole pipeline. Render just the missing variants.
-    const decodePlans =
-      info.vector && beforeSteps.length > 0
-        ? planVariants(info, catalog.forDecode(pipelineName), rules)
-        : plans;
-    let raster: Raster | undefined = await decodeSource(
-      source,
-      decodeBox(info, decodePlans, { atLeastOwnSize: beforeSteps.length > 0 }),
-      {
-        limits,
-        signal,
-        source: info,
-        frames: framesToDecode(plans),
-      },
-      mediaId,
-    );
-    // The encoded original is not read again: drop it before the pixel work.
-    source = undefined;
+    // An enlarged drawing is not the small one with more pixels: a stroke may not scale, and a heavy
+    // filter may not finish in time. So the outputs up to a vector's own size have a raster of their
+    // own, whatever the other profiles enlarge. The beforeSteps run once, on one raster for all.
+    const splits = info.vector === true && beforeSteps.length === 0;
+    const enlarged = ({ size }: VariantPlan) =>
+      splits &&
+      (size.width > Math.max(1, Math.round(info.width)) ||
+        size.height > Math.max(1, Math.round(info.height)));
 
-    if (beforeSteps.length > 0) {
+    // The raw pixels a preview made from a decode of `box` holds, and the most it may hold.
+    const memoryLimit = limits.previewMemoryBytes ?? Number.POSITIVE_INFINITY;
+    const memoryIn = (plan: VariantPlan, box: DecodeBox) =>
+      previewMemory(plan, box, steps.length > 0);
+    const boxOf = (
+      from: SourceInfo,
+      sharing: readonly VariantPlan[],
+      atLeastOwnSize: boolean,
+    ) =>
+      decodeBox(from, sharing, {
+        atLeastOwnSize,
+        pixelBudget: Math.floor(
+          Math.min(limits.sourcePixels, limits.inputPixels) /
+            framesToDecode(sharing),
+        ),
+      });
+    // Every sampling pass must be stable across request subsets and cache hits. So the box comes
+    // from all the profiles of the pipeline, apart from those that are over the memory limit.
+    // Raster beforeSteps see the full source. Size their reduction from the step
+    // result, since a crop can change which profile needs the largest scale.
+    const pipelineBox = (
+      from: SourceInfo,
+      atLeastOwnSize: boolean,
+      memoryOf: (plan: VariantPlan) => number,
+      ofEnlarged = false,
+    ) =>
+      boxOf(
+        from,
+        planVariants(from, catalog.forDecode(pipelineName), rules).filter(
+          (plan) =>
+            enlarged(plan) === ofEnlarged && memoryOf(plan) <= memoryLimit,
+        ),
+        atLeastOwnSize,
+      );
+    const variantFailed = (
+      plan: VariantPlan,
+      err: unknown,
+      started: number,
+    ) => {
+      // One bad variant must not fail the whole task; the caller decides what the failures mean.
+      // A media error from the pixel work (an SVG output) does not know its media: add it.
+      const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
+      // A warning: the task may still succeed, and a task's `error` line is its dead line. An
+      // inline caller receives per-variant failures.
+      logNeverThrow(
+        logger,
+        `${who}: variant ${plan.identity} failed for media ${mediaId}`,
+        failure,
+        'warn',
+      );
+      failures.set(plan.identity, failure);
+      if (notRetryable(failure)) {
+        finalFailures.add(plan.identity);
+      }
+      recordVariant(
+        plan.identity,
+        plan.variant.format,
+        performance.now() - started,
+        'failed',
+        errorCodeLabel(failure),
+      );
+    };
+    /** Fails each pending variant that needs more raw pixels than the limit, and plans the rest. */
+    const refuseOverLimit = (
+      from: SourceInfo,
+      memoryOf: (plan: VariantPlan) => number,
+    ) => {
+      const started = performance.now();
+      plans = planVariants(from, pending, rules).filter((plan) => {
+        const needed = memoryOf(plan);
+        if (needed <= memoryLimit) {
+          return true;
+        }
+        const error = new ResizeMediaError(
+          `resize: preview ${plan.identity} needs ${needed} bytes of raw pixels (source ${from.width}×${from.height}, frames ${plan.size.frames ?? 1}), over limits.previewMemoryBytes (${memoryLimit}) for media ${mediaId}`,
+          { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
+        );
+        variantFailed(plan, error, started);
+        return false;
+      });
+      pending = plans.map(({ variant }) => variant);
+    };
+    const hasBeforeSteps = beforeSteps.length > 0;
+    // Resampling a GIF stack in the decoder can change the first frame when more
+    // pages are requested. Let renderSize resize each budgeted frame separately.
+    const wholeSource =
+      !info.vector && (hasBeforeSteps || (rules.animate && info.animated))
+        ? { width: info.width, height: info.height }
+        : undefined;
+    const { decoder } = source;
+    const decodeMemory = (plan: VariantPlan, box: DecodeBox) => {
+      if (memoryLimit === Number.POSITIVE_INFINITY) {
+        return 0;
+      }
+      const decoded = decoders.rasterSize(decoder, box, info, limits);
+      // The beforeSteps hold a second copy, and decide the size the previews are made from.
+      return hasBeforeSteps
+        ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height
+        : memoryIn(plan, decoded);
+    };
+    const ownBox = (plan: VariantPlan) =>
+      wholeSource ?? boxOf(info, [plan], hasBeforeSteps);
+    const ownMemory = (plan: VariantPlan) => decodeMemory(plan, ownBox(plan));
+    refuseOverLimit(info, ownMemory);
+    if (pending.length === 0) {
+      return await measuredOnly();
+    }
+    // The outputs that share one decode. Within the memory limit that is every output of a kind.
+    // Otherwise a preview that does not fit beside the shared raster has a decode of its own, and a
+    // still does not wait beside the frames of an animation.
+    let passes: { box: DecodeBox; plans: VariantPlan[] }[] = [];
+    for (const kind of [false, true]) {
+      const members = plans.filter((plan) => enlarged(plan) === kind);
+      if (members.length === 0) {
+        continue;
+      }
+      const shared =
+        wholeSource ?? pipelineBox(info, hasBeforeSteps, ownMemory, kind);
+      const groups = new Map<
+        string,
+        { box: DecodeBox; plans: VariantPlan[] }
+      >();
+      for (const plan of members) {
+        const box =
+          decodeMemory(plan, shared) <= memoryLimit ? shared : ownBox(plan);
+        const frames =
+          memoryLimit === Number.POSITIVE_INFINITY ? 0 : plan.size.frames;
+        const key = `${box.width}x${box.height}x${frames ?? 1}`;
+        const group = groups.get(key);
+        if (group) {
+          group.plans.push(plan);
+        } else {
+          groups.set(key, { box, plans: [plan] });
+        }
+      }
+      passes.push(...groups.values());
+    }
+    const decode = (
+      loaded: LoadedSource,
+      pass: { box: DecodeBox; plans: readonly VariantPlan[] },
+    ) =>
+      decodeSource(
+        loaded,
+        pass.box,
+        {
+          limits,
+          signal,
+          source: info,
+          frames: framesToDecode(pass.plans),
+        },
+        mediaId,
+      );
+    let raster: Raster | undefined;
+    while (!raster) {
+      const started = performance.now();
+      try {
+        raster = await decode(source, passes[0]);
+      } catch (err) {
+        // The memory limit splits the outputs by the request, so each decode fails for itself.
+        if (
+          passes.length < 2 ||
+          memoryLimit === Number.POSITIVE_INFINITY ||
+          signal?.aborted
+        ) {
+          throw err;
+        }
+        for (const plan of passes[0].plans) {
+          variantFailed(plan, err, started);
+        }
+        passes = passes.slice(1);
+      }
+    }
+    if (passes.length < 2) {
+      // The encoded original is not read again: drop it before the pixel work.
+      source = undefined;
+    }
+
+    if (hasBeforeSteps) {
       const rendered = {
         width: raster.info.width,
         height: raster.info.height,
@@ -1284,7 +1479,7 @@ export class Processor {
         );
       }
       // A step that changed the size made a new image. A vector's decoded pixels may be denser
-      // because of a sibling profile: plan from the result's natural size, not that decode density.
+      // because of a sibling profile: plan from the result's natural size, not that decode size.
       let planned = info;
       if (width !== rendered.width || height !== rendered.height) {
         planned = {
@@ -1298,22 +1493,28 @@ export class Processor {
         };
         plans = planVariants(planned, pending, rules);
       }
-      // An intermediate resize to the requested subset would reintroduce batch-dependent
-      // sampling for vectors. Resize those directly from the shared step result.
-      if (!info.vector) {
-        raster = await reduceToBox(
-          raster,
-          decodeBox(planned, plans, { atLeastOwnSize: false }),
-          engine,
-          engineOptions,
+      // Vectors already use the pipeline's raster size. Keep their full step result.
+      const alone = (plan: VariantPlan) =>
+        memoryIn(
+          plan,
+          info.vector ? { width, height } : boxOf(planned, [plan], false),
         );
+      const box = info.vector
+        ? { width, height }
+        : pipelineBox(planned, false, alone);
+      refuseOverLimit(planned, (plan) =>
+        Math.max(alone(plan), memoryIn(plan, box)),
+      );
+      if (pending.length === 0) {
+        return await measuredOnly();
       }
+      if (!info.vector) {
+        raster = await reduceToBox(raster, box, engine, engineOptions);
+      }
+      // The beforeSteps run once, so there is one raster for all.
+      passes = [{ box, plans }];
     }
 
-    // From here only `sized` holds the raster; it is cleared once the variants are done, so the
-    // persist and the observers below do not keep the pixels alive.
-    const sized = new SizedRasters(raster, plans, engine, engineOptions);
-    raster = undefined;
     const encodeOptions = {
       steps,
       encode: config.encode,
@@ -1330,7 +1531,10 @@ export class Processor {
     // shared by the formats of that size) through its encode to the end of its upload. It is
     // recorded once the persist says what became of the row.
     const durations = new Map<VariantPlan, number>();
-    const renderVariant = async (plan: VariantPlan): Promise<void> => {
+    const renderVariant = async (
+      sized: SizedRasters,
+      plan: VariantPlan,
+    ): Promise<void> => {
       const started = performance.now();
       try {
         let encoded: EncodedVariant;
@@ -1365,45 +1569,63 @@ export class Processor {
         durations.set(plan, performance.now() - started);
         rows.set(plan, previewRow(plan, encoded, ref, { scope, origin }));
       } catch (err) {
-        // One bad variant must not fail the whole task; the caller decides what the failures mean.
-        // A media error from the pixel work (an SVG output) does not know its media: add it.
-        const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
-        // A warning: the task may still succeed, and a task's `error` line is its dead line. An
-        // inline caller receives per-variant failures.
-        logNeverThrow(
-          logger,
-          `${who}: variant ${plan.identity} failed for media ${mediaId}`,
-          failure,
-          'warn',
-        );
-        failures.set(plan.identity, failure);
-        if (notRetryable(failure)) {
-          finalFailures.add(plan.identity);
-        }
-        recordVariant(
-          plan.identity,
-          plan.variant.format,
-          performance.now() - started,
-          'failed',
-          errorCodeLabel(failure),
-        );
+        variantFailed(plan, err, started);
       }
     };
 
     // Bounded pool over the variants (NOT unbounded Promise.all), each size's variants together,
     // so at most `concurrency` sized rasters are held at once; between variants stop launching new
     // ones if the lease was lost (best-effort — correctness holds via the fencing token).
-    await runRenderPlans(
-      groupBySize(plans),
-      {
-        concurrency: config.concurrency,
-        pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
-        steps: steps.length > 0,
-        signal,
-      },
-      renderVariant,
-    );
-    sized.clear();
+    const renderPass = async (
+      pass: readonly VariantPlan[],
+      sized: SizedRasters,
+    ): Promise<void> => {
+      await runRenderPlans(
+        groupBySize(pass),
+        {
+          concurrency: config.concurrency,
+          // The decoded pixels stay in memory beside the previews.
+          pixelBudget: Math.min(
+            limits.sourcePixels,
+            limits.inputPixels,
+            memoryLimit / RAW_PIXEL_BYTES - sized.sourcePixels,
+          ),
+          steps: steps.length > 0,
+          signal,
+        },
+        (plan) => renderVariant(sized, plan),
+      );
+      sized.clear();
+    };
+    // Only the SizedRasters holds the raster. It is cleared once its variants are done, so the next
+    // pass, the persist and the observers below do not keep the pixels alive.
+    const sizedOf = (pass: readonly VariantPlan[], pixels: Raster) =>
+      new SizedRasters(pixels, pass, engine, engineOptions);
+    const [first, ...others] = passes;
+    const sized = sizedOf(first.plans, raster);
+    raster = undefined;
+    await renderPass(first.plans, sized);
+    for (const pass of others) {
+      if (!source || signal?.aborted) {
+        break;
+      }
+      const started = performance.now();
+      let next: SizedRasters | undefined;
+      try {
+        next = sizedOf(pass.plans, await decode(source, pass));
+      } catch (err) {
+        // What is rendered stays: report only the outputs of this decode as failed.
+        for (const plan of pass.plans) {
+          variantFailed(plan, err, started);
+        }
+      }
+      if (pass === others.at(-1)) {
+        source = undefined;
+      }
+      if (next) {
+        await renderPass(pass.plans, next);
+      }
+    }
     // The rows in request order, whatever order the pool finished them in.
     const rendered = plans.flatMap((plan) => {
       const row = rows.get(plan);

@@ -120,10 +120,28 @@ export class S3Storage extends ResizeStorage {
         { code: 'RESIZE_CONFIG_REMOVED_KEY' },
       );
     }
-    // publicUrl is synchronous. Capture the same region for it and the lazy SDK client.
+    // Snapshot each supported option once. Class instances may expose options through
+    // prototype getters, which a spread would omit. publicUrl and the lazy SDK client
+    // must also use the same captured region.
+    const {
+      bucketPublic,
+      bucketPrivate,
+      publicBaseUrl,
+      region,
+      endpoint,
+      forcePathStyle,
+      cacheControl,
+      client,
+    } = opts;
     this.#opts = {
-      ...opts,
-      region: opts.region ?? (process.env.AWS_REGION || undefined),
+      bucketPublic,
+      bucketPrivate,
+      publicBaseUrl,
+      region: region ?? (process.env.AWS_REGION || undefined),
+      endpoint,
+      forcePathStyle,
+      cacheControl,
+      client,
     };
   }
 

@@ -50,6 +50,50 @@ const request = (width: number, mediaId: string): NewTask => ({
   ],
 });
 
+test('every answer about held demand is on a majority on a w:1 connection, and a duplicate writes nothing', async () => {
+  const monitored = await mongoose
+    .createConnection(server.getUri(), { monitorCommands: true, w: 1 })
+    .asPromise();
+  try {
+    const writes: unknown[] = [];
+    const reads: unknown[] = [];
+    monitored.getClient().on('commandStarted', (event) => {
+      if (event.commandName === 'find') {
+        reads.push(event.command.readConcern?.level);
+      }
+      if (
+        event.commandName === 'insert' ||
+        event.commandName === 'findAndModify'
+      ) {
+        writes.push([event.commandName, event.command.writeConcern?.w]);
+      }
+    });
+    const monitoredModel = monitored.model('QueueDemand', model.schema);
+    const tasks = new MongoTaskQueue({ model: monitoredModel });
+    const id = new mongoose.Types.ObjectId().toString();
+    assert.equal((await tasks.add(request(100, id))).status, 'added');
+    assert.equal((await tasks.add(request(200, id))).status, 'added');
+    const stored = await model.findOne({ fileId: id }).lean();
+    assert.equal((await tasks.add(request(100, id))).status, 'in-flight');
+    assert.equal((await tasks.findActive(request(100, id))).length, 1);
+    assert.deepEqual(await model.findOne({ fileId: id }).lean(), stored);
+    assert.deepEqual(writes, [
+      ['insert', 'majority'],
+      ['findAndModify', 'majority'],
+    ]);
+    // The gate is the primary's own state, which a majority read trails. That read only shows that
+    // the demand of a duplicate is held for good: the third add and findActive ask both.
+    assert.deepEqual(reads, [
+      undefined,
+      undefined,
+      ...[undefined, 'majority'],
+      ...[undefined, 'majority'],
+    ]);
+  } finally {
+    await monitored.close();
+  }
+});
+
 // Pause only the return of a real primary read; every write and claim still runs in MongoDB.
 function pauseNextRead() {
   const read = Promise.withResolvers<void>();

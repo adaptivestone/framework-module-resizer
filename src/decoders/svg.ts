@@ -13,30 +13,30 @@ import {
 } from '../contracts/decoder.ts';
 import { ResizeMediaError } from '../errors.ts';
 import { sharpDecodeError } from '../helpers/sharpError.ts';
-import { svgNaturalSize, svgRasterDensity } from '../helpers/svgDimensions.ts';
+import { svgNaturalSize, svgRasterSize } from '../helpers/svgDimensions.ts';
 import { rasterizeSvg } from '../helpers/svgRaster.ts';
 import type { ResizeLimits } from '../types.d.ts';
 
-/** The render density for `largestScale`; a raster without a pixel on a side is refused. */
-async function densityFor(
-  bytes: Buffer,
-  width: number,
-  height: number,
+/** The raster size for `box`; a raster without a pixel on a side is refused. */
+function rasterSizeFor(
+  box: DecodeBox,
+  source: { width: number; height: number },
   limits: ResizeLimits,
-  largestScale: number,
-): Promise<number> {
-  const density = await svgRasterDensity(bytes, width, height, {
+): { width: number; height: number; density: number } {
+  const size = svgRasterSize(source.width, source.height, {
     pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
-    timeoutSeconds: limits.processingTimeoutSeconds,
-    largestScale,
+    largestScale: Math.max(
+      box.width / source.width,
+      box.height / source.height,
+    ),
   });
-  if (density === undefined) {
+  if (size === undefined) {
     throw new ResizeMediaError(
       'resize: SVG dimensions cannot be rasterized within the renderer limits',
       { code: 'RESIZE_SVG_DIMENSIONS_UNSUPPORTED', retryable: false },
     );
   }
-  return density;
+  return size;
 }
 
 export class SvgDecoder extends SourceDecoder {
@@ -66,8 +66,8 @@ export class SvgDecoder extends SourceDecoder {
         { code: 'RESIZE_SOURCE_METADATA_MISSING', retryable: false },
       );
     }
-    // The pixel count comes first: the density probe below reads the header again (more
-    // metadata() calls at other densities, no render).
+    // The pixel count comes first: the natural size below reads the header again (another
+    // metadata() call at a higher density, no render).
     if (meta.width * meta.height > limits.sourcePixels) {
       throw new ResizeMediaError(
         `resize: SVG ${meta.width}x${meta.height} exceeds limits.sourcePixels (${limits.sourcePixels})`,
@@ -81,7 +81,7 @@ export class SvgDecoder extends SourceDecoder {
       limits.inputPixels,
       limits.processingTimeoutSeconds,
     );
-    await densityFor(bytes, natural.width, natural.height, limits, 1);
+    rasterSizeFor(natural, natural, limits);
     return {
       format: 'svg',
       contentType: 'image/svg+xml',
@@ -91,35 +91,32 @@ export class SvgDecoder extends SourceDecoder {
     };
   }
 
-  async render(
+  /** The size `render` returns: never below the natural one, in whole pixels when it is enlarged. */
+  rasterSize(
+    box: DecodeBox,
+    source: SourceInfo,
+    limits: ResizeLimits,
+  ): DecodeBox {
+    const { width, height } = rasterSizeFor(box, source, limits);
+    return { width, height };
+  }
+
+  override async render(
     bytes: Buffer,
     box: DecodeBox,
     opts: RenderOptions,
   ): Promise<Raster> {
     const { limits, source, signal } = opts;
-    // An aborted task skips the density probe; the error is the one the render itself gives.
+    // An aborted task starts no process; the error is the one the render itself gives.
     if (signal?.aborted) {
       throw new ResizeMediaError(
         'resize: SVG rendering failed: aborted before it started (the abort signal fired)',
         { code: 'RESIZE_SVG_RENDER_FAILED', cause: signal.reason },
       );
     }
-    // Never below the natural size: a smaller box is made by the core's resize.
-    const largestScale = Math.max(
-      1,
-      box.width / source.width,
-      box.height / source.height,
-    );
-    const density = await densityFor(
-      bytes,
-      source.width,
-      source.height,
-      limits,
-      largestScale,
-    );
     // No media id: the decoder does not know it, and the caller adds its own context.
     const png = await rasterizeSvg(bytes, {
-      density,
+      ...rasterSizeFor(box, source, limits),
       limitInputPixels: limits.inputPixels,
       timeoutMs: limits.processingTimeoutSeconds * 1000,
       signal,

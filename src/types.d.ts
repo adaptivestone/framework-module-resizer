@@ -275,10 +275,11 @@ export type ResizeFailOn = 'none' | 'truncated' | 'error' | 'warning';
 // Decode/decompression-bomb guards (`ResizeConfig.limits`). Every decoder receives them.
 export interface ResizeLimits {
   inputPixels: number; // default 268402689 — sharp limitInputPixels (decoder bomb guard)
-  sourcePixels: number; // default 50_000_000 — rejected BEFORE decode (width*height*frames)
+  sourcePixels: number; // default 50_000_000 per source frame, also bounds the decoded stack
   sourceBytes: number; // default 268_435_456 — largest original a worker or adoptOriginal() reads into memory
   resultDimension: number; // default 5000 — cap on each output dimension
   animationFrames: number; // default 64 — cap decoded frames (animation-bomb guard)
+  previewMemoryBytes?: number; // no default — a preview predicted to hold more raw pixels than this is refused with RESIZE_SOURCE_TOO_LARGE, before the decode unless beforeSteps decide its size; not signed
   processingTimeoutSeconds: number; // default 30, at most 3600 — timeout per decode, resize and encode operation, also on a variantStep's rasterToSharp chain from a raster the module handed over or made from one through sharpToRaster (one read back from a .clone() has none)
   failOn: ResizeFailOn; // default 'error' — a source refused at this level is RESIZE_SOURCE_DAMAGED; not signed
 }

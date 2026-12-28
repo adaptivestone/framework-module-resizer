@@ -4,6 +4,7 @@
 import {
   type DecodeBox,
   type Raster,
+  type RenderOptions,
   SourceDecoder,
   type SourceInfo,
 } from '../contracts/decoder.ts';
@@ -54,7 +55,11 @@ export class TestPdfDecoder extends SourceDecoder {
   }
 
   /** A solid raster of exactly `box`, in the page's colour. */
-  async render(bytes: Buffer, box: DecodeBox): Promise<Raster> {
+  async render(
+    bytes: Buffer,
+    box: DecodeBox,
+    _opts?: RenderOptions,
+  ): Promise<Raster> {
     const { color } = parse(bytes);
     this.renders.push({ width: box.width, height: box.height });
     const data = Buffer.alloc(box.width * box.height * 3);

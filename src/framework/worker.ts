@@ -3,6 +3,7 @@
 // src/config/resize.ts (process-wide: whatever files the process's Resizers read), graceful
 // shutdown on SIGTERM/SIGINT, bounded by `worker.stopGraceMs` when it is set, and the app logger.
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
+import { logNeverThrow } from '../helpers/log.ts';
 import { listResizers } from '../resizer.ts';
 import { runWorker } from '../worker.ts';
 import { getApp } from './app.ts';
@@ -26,8 +27,11 @@ export async function runResizeWorker(
   const app = getApp();
   const { worker } = getProcessConfig();
   if (worker.enabled === false) {
-    app.logger.warn(
+    logNeverThrow(
+      app.logger,
       'resize worker disabled — this process consumes no tasks; set worker: { enabled: true } in src/config/resize.ts (or its resize.<NODE_ENV>.ts override) to run it',
+      undefined,
+      'warn',
     );
     return false;
   }

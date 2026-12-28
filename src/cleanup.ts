@@ -11,6 +11,7 @@
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { ResizeSetupError } from './errors.ts';
+import { cleanupNow } from './helpers/cleanupClock.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { describeRef } from './previewRecorder.ts';
 import { canonicalJson, locatorJson } from './signatures.ts';
@@ -216,6 +217,8 @@ export async function drainDeferredCleanup(args: {
   storage: ResizeStorage;
   resizer: string;
   mediaId: string;
+  /** Internal scope for revocation. Ordinary maintenance drains all pipelines. */
+  pipeline?: string;
   now?: Date;
   limit?: number;
 }): Promise<{
@@ -237,10 +240,16 @@ export async function drainDeferredCleanup(args: {
     await args.media.pendingCleanup(
       args.mediaId,
       args.resizer,
-      args.now ?? new Date(),
+      args.now ?? cleanupNow(),
       limit,
     )
-  ).slice(0, limit);
+  )
+    .slice(0, limit)
+    .filter(
+      (entry) =>
+        args.pipeline === undefined ||
+        (entry.pipeline ?? 'default') === args.pipeline,
+    );
   if (due.length === 0) {
     return { deleted: [], failed: [] };
   }

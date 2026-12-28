@@ -8,6 +8,10 @@ import {
   MediaStore,
 } from '../../contracts/media.ts';
 import { ResizeSetupError } from '../../errors.ts';
+import {
+  isImplicitCleanupTime,
+  retentionOf,
+} from '../../helpers/cleanupClock.ts';
 import { generationKeys } from '../../helpers/mediaRevision.ts';
 import { randomHex } from '../../helpers/random.ts';
 import type { DeferredDelete, MediaLike, Preview } from '../../types.d.ts';
@@ -25,12 +29,22 @@ export interface MongoMediaUpdateOptions {
 /** Host middleware sees one update pipeline per commit/invalidation, with plain pre-image rows. */
 export interface MongoMediaModel {
   modelName?: string;
-  findById(id: string): PromiseLike<unknown>;
+  // The store always asks for the primary. A model that is not Mongoose's must read there itself.
+  findById(
+    id: string,
+    projection?: null,
+    options?: { readPreference?: 'primary' },
+  ): PromiseLike<unknown>;
   findOneAndUpdate(
     filter: object,
     update: object | object[],
     options: MongoMediaUpdateOptions,
   ): PromiseLike<unknown>;
+  // Reads the server's clock. Without it a drain compares deadlines with the application's.
+  aggregate?(
+    pipeline: object[],
+    options?: { readPreference?: 'primary' },
+  ): PromiseLike<unknown[]>;
   // Mongoose's Model.castObject: cast to the schema, no write. Its typing allows a null `previews`.
   castObject?(doc: { previews: Preview[] }): { previews?: unknown[] | null };
 }
@@ -41,9 +55,14 @@ export interface MongoMediaStoreOptions {
   getModel?: () => MongoMediaModel | null | undefined;
 }
 
-// Cleanup acknowledgements need only the matched id.
+// A lagging secondary can miss the rows and cleanup entries just written. Then a revoke deletes
+// nothing, or a cleanup deletes a file a row names. This wins over the connection and the schema.
+const FROM_PRIMARY = { readPreference: 'primary' as const };
+
+// Cleanup acknowledgements need only the matched id. Lean: host hooks see no partial document.
 const UPDATE_ID_OPTIONS = {
   projection: { _id: 1 as const },
+  lean: true,
   strictQuery: false as const,
 };
 
@@ -153,6 +172,15 @@ function generationFilter(path: string, expected: number): object {
     : { [path]: expected };
 }
 
+// Module-created deadlines carry a duration privately. Direct callers and custom stores
+// continue to use the public absolute-Date contract.
+function deadlineExpression(notBefore: Date): object {
+  const retention = retentionOf(notBefore);
+  return retention === undefined
+    ? { $literal: notBefore }
+    : { $add: ['$$NOW', retention] };
+}
+
 /** Persist the exact pre-image refs, including a same-signature concurrent replacement. */
 function deferredRows(rows: object, resizer: string, notBefore: Date): object {
   const batch = randomHex();
@@ -175,7 +203,7 @@ function deferredRows(rows: object, resizer: string, notBefore: Date): object {
             resizer: { $literal: resizer },
             ref: '$$row.storageRef',
             pipeline: { $ifNull: ['$$row.pipeline', 'default'] },
-            notBefore: { $literal: notBefore },
+            notBefore: deadlineExpression(notBefore),
           },
         },
       },
@@ -191,6 +219,7 @@ interface SchemaLike {
 }
 
 const NUMERIC_DIM_TYPES = new Set(['Number', 'Int32', 'Mixed']);
+const PREVIEW_DIM_TYPES = new Set([...NUMERIC_DIM_TYPES, 'Double']);
 
 interface SchemaPathLike {
   instance?: string;
@@ -273,6 +302,19 @@ function checkRows(
     const expected = key === 'notBefore' ? 'Date' : 'String';
     if (type !== expected && type !== 'Mixed') {
       missing.push(`${path}.${key} (${expected})`);
+    }
+  }
+  // Older host schemas may omit these optional fields. A declared path must still
+  // preserve the numeric values the renderer writes and read() returns.
+  if (path === 'previews') {
+    for (const key of ['actualWidth', 'actualHeight']) {
+      const type = schemaPath(rows, key)?.instance;
+      if (
+        (type === undefined && rows.pathType?.(key) === 'nested') ||
+        (type !== undefined && !PREVIEW_DIM_TYPES.has(type))
+      ) {
+        missing.push(`${path}.${key} (Number, Double, Int32 or Mixed)`);
+      }
     }
   }
 }
@@ -434,9 +476,11 @@ export class MongoMediaStore extends MediaStore {
   }
 
   async loadMedia(mediaId: string): Promise<LoadedMedia | null> {
-    const doc = (await this.mediaModel().findById(mediaId)) as
-      | (MediaLike & { isSelected?: (path: string) => boolean })
-      | null;
+    const doc = (await this.mediaModel().findById(
+      mediaId,
+      null,
+      FROM_PRIMARY,
+    )) as (MediaLike & { isSelected?: (path: string) => boolean }) | null;
     if (!doc) {
       return null;
     }
@@ -631,7 +675,7 @@ export class MongoMediaStore extends MediaStore {
                   {
                     $mergeObjects: [
                       '$$entry',
-                      { notBefore: { $literal: args.cleanup.notBefore } },
+                      { notBefore: deadlineExpression(args.cleanup.notBefore) },
                     ],
                   },
                   '$$entry',
@@ -674,6 +718,21 @@ export class MongoMediaStore extends MediaStore {
     };
   }
 
+  /** Mongo's clock, which stamped the entries, or undefined where the model cannot tell it. */
+  async #serverTime(): Promise<Date | undefined> {
+    try {
+      const rows = await this.mediaModel().aggregate?.(
+        [{ $limit: 1 }, { $project: { _id: 0, now: '$$NOW' } }],
+        FROM_PRIMARY,
+      );
+      const now = (rows?.[0] as { now?: unknown } | undefined)?.now;
+      return now instanceof Date ? now : undefined;
+    } catch {
+      // A host hook that refuses the query, say: the application clock must do for this drain.
+      return undefined;
+    }
+  }
+
   async pendingCleanup(
     mediaId: string,
     resizer: string,
@@ -683,22 +742,30 @@ export class MongoMediaStore extends MediaStore {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new RangeError('cleanup limit must be a positive safe integer');
     }
+    // The whole document, as every other read: host hooks may need any field of it, and a drain
+    // compares these refs with those of loadMedia. Small batches need no rotation write.
+    const loaded = await this.loadMedia(mediaId);
+    // A caller's absolute time is kept.
+    const cutoff =
+      (loaded?.resizeCleanup?.length && isImplicitCleanupTime(now)
+        ? await this.#serverTime()
+        : undefined) ?? now;
     const dueEntries = (media: MediaLike | null) =>
       (media?.resizeCleanup ?? []).filter(
         (entry) =>
           entry.resizer === resizer &&
-          new Date(entry.notBefore).getTime() <= now.getTime(),
+          new Date(entry.notBefore).getTime() <= cutoff.getTime(),
       );
-    const loaded = dueEntries(await this.loadMedia(mediaId));
-    if (loaded.length <= limit) {
-      return loaded;
+    const all = dueEntries(loaded);
+    if (all.length <= limit) {
+      return all;
     }
     const pending = { $ifNull: ['$resizeCleanup', []] };
     const isDue = {
       $and: [
         { $eq: ['$$entry.resizer', { $literal: resizer }] },
         { $ne: [{ $ifNull: ['$$entry.notBefore', null] }, null] },
-        { $lte: ['$$entry.notBefore', { $literal: now }] },
+        { $lte: ['$$entry.notBefore', { $literal: cutoff }] },
       ],
     };
     const due = { $filter: { input: pending, as: 'entry', cond: isDue } };
@@ -710,7 +777,7 @@ export class MongoMediaStore extends MediaStore {
     const media = (await this.mediaModel().findOneAndUpdate(
       {
         _id: mediaId,
-        resizeCleanup: { $elemMatch: { resizer, notBefore: { $lte: now } } },
+        resizeCleanup: { $elemMatch: { resizer, notBefore: { $lte: cutoff } } },
       },
       [
         {
@@ -739,7 +806,14 @@ export class MongoMediaStore extends MediaStore {
       ],
       { ...PREVIEWS_BEFORE, projection: { resizeCleanup: 1 } },
     )) as MediaLike | null;
-    return dueEntries(media).slice(0, limit);
+    // That document is lean. The entries keep the types of the host's schema (a Buffer, not a
+    // bson Binary), as in loadMedia, which a drain compares them with, and for the storage.
+    const batch = new Set(
+      dueEntries(media)
+        .slice(0, limit)
+        .map((entry) => entry.id),
+    );
+    return all.filter((entry) => batch.has(entry.id));
   }
 
   async acknowledgeCleanup(mediaId: string, ids: string[]): Promise<void> {

@@ -676,7 +676,6 @@ describe('SqsTaskQueue lease operations', () => {
     for (const [delayMs, visibility] of [
       [1250, 2],
       [-1000, 0],
-      [43_200_001, 43_200],
     ]) {
       assert.equal(
         await tasks.fail(
@@ -692,6 +691,15 @@ describe('SqsTaskQueue lease operations', () => {
         VisibilityTimeout: visibility,
       });
     }
+    await assert.rejects(
+      () =>
+        tasks.fail(
+          claimedTask(),
+          { retryAt: new Date(Date.now() + 43_200_001) },
+          'retry',
+        ),
+      { code: 'RESIZE_CONFIG_QUEUE_INVALID' },
+    );
     assert.equal(deletes.length, 0);
   });
   test('release makes the message visible again at once, without deleting it', async () => {
@@ -1259,6 +1267,28 @@ describe('Consumer with SqsTaskQueue', () => {
 });
 
 describe('SqsTaskQueue options', () => {
+  test('rejects durations beyond the SQS visibility limit before sending commands', async () => {
+    const { client, commands } = makeFakeSqsClient();
+    for (const timing of [
+      { leaseMs: 43_200_001 },
+      { retryBackoffMs: { base: 1000, max: 43_200_001 } },
+    ]) {
+      const tasks = new SqsTaskQueue({ queueUrl: 'q', client, timing });
+      assert.throws(() => timingOf(tasks, 'default'), {
+        code: 'RESIZE_CONFIG_QUEUE_INVALID',
+      });
+    }
+    const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
+    await assert.rejects(() => tasks.claim('default', 43_200_001), {
+      code: 'RESIZE_CONFIG_QUEUE_INVALID',
+    });
+    await assert.rejects(() => tasks.renew(claimedTask(), 43_200_001), {
+      code: 'RESIZE_CONFIG_QUEUE_INVALID',
+    });
+    assert.equal(commands.length, 0);
+    await tasks.claim('default', 43_200_000);
+    assert.equal(commands[0].input.VisibilityTimeout, 43_200);
+  });
   test('accepts any timing at construction; the core validates it when it reads the timing', () => {
     // Built outside assert.throws, so a constructor that checks the timing fails the test.
     const badLease = new SqsTaskQueue({

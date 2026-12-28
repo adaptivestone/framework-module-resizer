@@ -410,6 +410,8 @@ export async function runRenderPlans(
 
 /** The sized rasters of one task: one render per size key, dropped after its last variant. */
 export class SizedRasters {
+  /** The pixels of the raster the sizes are rendered from, over all its frames. */
+  readonly sourcePixels: number;
   #raster: Raster | undefined;
   readonly #engine: ImageEngine;
   readonly #opts: EngineCallOptions;
@@ -423,6 +425,8 @@ export class SizedRasters {
     engine: ImageEngine,
     opts: EngineCallOptions,
   ) {
+    const { width, height, frames = 1 } = raster.info;
+    this.sourcePixels = width * height * frames;
     this.#raster = raster;
     this.#engine = engine;
     this.#opts = opts;
@@ -484,6 +488,13 @@ export interface EncodeOptions {
 
 export type EncodedVariant = EncodedImage;
 
+/** A copy a step may change. Made here, so that no variable of runSteps keeps it alive. */
+function ownCopy({ data, info }: Raster): Raster {
+  const copy = Buffer.allocUnsafeSlow(data.length);
+  data.copy(copy);
+  return { data: copy, info: { ...info } };
+}
+
 /**
  * The variant's steps in order, from its own copy of the sized pixels: other formats share them.
  * The copy gets its own ArrayBuffer: `Buffer.from` would take a small one from Node's shared pool,
@@ -497,9 +508,7 @@ async function runSteps(
   plan: VariantPlan,
   opts: EncodeOptions,
 ): Promise<Raster> {
-  const data = Buffer.allocUnsafeSlow(sized.data.length);
-  sized.data.copy(data);
-  let raster: Raster = { data, info: { ...sized.info } };
+  let raster = ownCopy(sized);
   const { profile, format, geometry } = plan.variant;
   const variant = Object.freeze({ profile, format, geometry });
   for (const step of opts.steps) {

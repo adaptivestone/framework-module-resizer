@@ -3,6 +3,39 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.8.1 to 0.8.2
+
+Keep the public calls, built-in models, indexes and queued recipes. Deploy workers
+and producers with the same catalog and settings. Call `verify()` at startup.
+
+- Existing previews stay cached. To apply the new sampling to stored images, invalidate
+  affected previews or bump the pipeline's `version`. [Rendering](./docs/render.md)
+  now uses all profiles on that pipeline to choose a stable intermediate size.
+  A large sibling can increase the cost of a small request. Put large outputs on a
+  separate pipeline if they rarely run together. Drain old tasks before changing profiles.
+  Without `beforeSteps`, profiles that enlarge an SVG have a raster of their own.
+- Plain pipeline objects accept only `beforeSteps`, `steps`, `version` and
+  `serveStale`. Fix misspellings such as `beforeStep`. Class getters now take effect
+  at construction, including pipeline versions and S3 `publicBaseUrl`.
+- For animated uploads, `limits.sourcePixels` checks one frame, as it already did
+  for adoption. Keep byte and frame limits appropriate for the files you accept.
+- With `animated: true`, a worker now holds the frames of an animated GIF or WebP at the
+  source's size, even for a small preview: up to four bytes for each of
+  `limits.sourcePixels`, 200 MB by default, for each task or inline `ensure()` at a time.
+  Check the memory of these processes. To refuse an animation that needs too much, set the new
+  `limits.previewMemoryBytes`. A lower `limits.sourcePixels` shortens animations instead, and
+  also refuses larger photos.
+- For SQS, keep `leaseMs` and `retryBackoffMs.max` at or below 43,200,000 ms, also in the
+  `getTiming` of a `RoutingTaskQueue`. `verify()` and the worker's start refuse more.
+  For a custom MongoDB preview schema, use numeric `actualWidth` and `actualHeight`
+  if declared. See [queue](./docs/queue.md) and [storage](./docs/storage.md).
+- MongoDB now sets retirement deadlines on the server. Existing deadlines and an
+  explicit `drainCleanup({ mediaId, now })` keep their absolute times.
+- The MongoDB store now reads the media from the primary, even when the connection or the
+  schema prefers secondaries. A custom store must do the same.
+- A `revoke`, and cleanup with zero retention, now writes the Unix epoch as `notBefore`.
+  Check this if a host job or a custom media store reads that field.
+
 ## From 0.8.0 to 0.8.1
 
 Keep the existing profiles, queue and indexes. The built-in models need no data migration.
@@ -693,7 +726,7 @@ Each fails with `RESIZE_CONFIG_REMOVED_KEY`, and the message says where the valu
 
 | Old key | Use instead |
 |---|---|
-| `webpAvifOnly: true` | `formats: ['webp', 'avif']` |
+| `webpAvifOnly: true` | `formats: ['webp', 'avif']` in each profile |
 | `encode.quality.<format>`, `encode.effort.<format>` | `encode.formats.<format>.quality`, `encode.formats.<format>.effort` |
 | `encode.mozjpeg`, `encode.chromaSubsampling` | `encode.formats.jpeg.mozjpeg`, `encode.formats.jpeg.chromaSubsampling` |
 | `encode.flattenBackground` | `encode.flatten.background` |

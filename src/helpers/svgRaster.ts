@@ -43,8 +43,11 @@ export function svgRasterChildPath(
 let childScript: string | undefined;
 
 export interface SvgRasterOptions {
-  /** Render density in dpi; 72 renders the SVG at its own size. */
-  density: number;
+  /** The raster's sides. The drawing is scaled to them as a vector. */
+  width: number;
+  height: number;
+  /** The dpi to open the SVG with; default 72. A source sized in mm, in or pt is never denser. */
+  density?: number;
   limitInputPixels: number;
   /** Kill the render after this long. */
   timeoutMs: number;
@@ -53,10 +56,18 @@ export interface SvgRasterOptions {
   mediaId?: string;
 }
 
-/** Render `svg` to a lossless PNG at `density`, in a child process with a hard time limit. */
+/** Render `svg` to a lossless PNG of the given size, in a child process with a hard time limit. */
 export function rasterizeSvg(
   svg: Buffer,
-  { density, limitInputPixels, timeoutMs, signal, mediaId }: SvgRasterOptions,
+  {
+    width,
+    height,
+    density = 72,
+    limitInputPixels,
+    timeoutMs,
+    signal,
+    mediaId,
+  }: SvgRasterOptions,
 ): Promise<Buffer> {
   const forMedia = mediaId === undefined ? '' : ` for media ${mediaId}`;
   const failed = (detail: string, cause?: unknown) =>
@@ -83,7 +94,16 @@ export function rasterizeSvg(
       // preload (NODE_OPTIONS --require/--import, inherited on purpose) prints can corrupt it.
       child = childProcess.spawn(
         process.execPath,
-        [childScript, JSON.stringify({ density, limitInputPixels, timeoutMs })],
+        [
+          childScript,
+          JSON.stringify({
+            width,
+            height,
+            density,
+            limitInputPixels,
+            timeoutMs,
+          }),
+        ],
         { stdio: ['pipe', 'ignore', 'pipe', 'pipe'] },
       );
     } catch (err) {

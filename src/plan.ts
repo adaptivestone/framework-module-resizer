@@ -123,21 +123,22 @@ export function planVariants(
 ): VariantPlan[] {
   // All variants refer to the same SizePlan for a geometry. The first animated
   // format upgrades that shared plan even when a still format was requested first.
+  // Within a memory limit the two are apart: a still does not hold the frames.
   const sizes = new Map<string, SizePlan>();
   return requests.map((variant) => {
     const geometry = profileGeometry(info, variant.geometry, rules);
-    const key = geometryKey(geometry);
+    const animated =
+      rules.animate &&
+      info.animated &&
+      rules.animatedFormats.includes(variant.format);
+    const apart = animated && rules.limits.previewMemoryBytes !== undefined;
+    const key = `${geometryKey(geometry)}${apart ? ':frames' : ''}`;
     let size = sizes.get(key);
     if (!size) {
       size = { ...geometry, key, animated: false };
       sizes.set(key, size);
     }
-    if (
-      !size.animated &&
-      rules.animate &&
-      info.animated &&
-      rules.animatedFormats.includes(variant.format)
-    ) {
+    if (animated && !size.animated) {
       size.animated = true;
       size.frames = framesForSize(info, size, rules.limits);
     }
@@ -175,12 +176,13 @@ export function groupBySize(plans: readonly VariantPlan[]): VariantPlan[] {
 /**
  * The box a decoder renders: the source scaled by the largest factor any plan needs. With
  * `atLeastOwnSize` (beforeSteps see the whole source) it is at least the source's own size; a
- * raster box never exceeds the source, a vector box may.
+ * raster box never exceeds the source, a vector box may, up to `pixelBudget`. The plans of a whole
+ * pipeline can need more than the budget, and must not take the smaller outputs down with them.
  */
 export function decodeBox(
   info: SourceInfo,
   plans: readonly VariantPlan[],
-  opts: { atLeastOwnSize: boolean },
+  opts: { atLeastOwnSize: boolean; pixelBudget?: number },
 ): DecodeBox {
   const { width: w, height: h } = info;
   // With no plan (the Processor never asks) the scale stays 0 and the box is the smallest, 1×1.
@@ -196,7 +198,24 @@ export function decodeBox(
   }
   // The epsilon keeps a float product such as 6000 × 0.3 at 1800, not 1801.
   const boxSide = (n: number) => Math.max(1, Math.ceil(n * scale - 1e-6));
-  return { width: boxSide(w), height: boxSide(h) };
+  const box = { width: boxSide(w), height: boxSide(h) };
+  const { pixelBudget = Number.POSITIVE_INFINITY } = opts;
+  if (!info.vector || box.width * box.height <= pixelBudget) {
+    return box;
+  }
+  // The source's own size, when that fits, before the scale of a box that just fits the budget.
+  const own = { width: Math.ceil(w), height: Math.ceil(h) };
+  // The scale at which (w × scale + 1) × (h × scale + 1) is the budget: the box is rounded down,
+  // and a decoder that keeps the proportions may round each side up.
+  const area = w * h;
+  const sum = w + h;
+  scale =
+    (Math.sqrt(sum ** 2 + 4 * area * (pixelBudget - 1)) - sum) / (2 * area);
+  if (scale < 1 && own.width * own.height <= pixelBudget) {
+    return own;
+  }
+  const cappedSide = (n: number) => Math.max(1, Math.floor(n * scale));
+  return { width: cappedSide(w), height: cappedSide(h) };
 }
 
 /**
@@ -206,6 +225,32 @@ export function decodeBox(
  */
 export function framesToDecode(plans: readonly VariantPlan[]): number {
   return plans.reduce((max, { size }) => Math.max(max, size.frames ?? 1), 1);
+}
+
+/** Raw pixels are 8-bit, with alpha at most. */
+export const RAW_PIXEL_BYTES = 4;
+
+/**
+ * The bytes of raw pixels one preview holds at its peak, known before anything is decoded: its
+ * frames at the size of the decode and at its own. Each variantStep holds an input and a result
+ * besides the sized raster.
+ */
+export function previewMemory(
+  { size }: VariantPlan,
+  decoded: DecodeBox,
+  hasSteps: boolean,
+): number {
+  // A preview of the decoded size is made from the decoded pixels (see renderSize).
+  const shared =
+    size.width === decoded.width &&
+    size.height === decoded.height &&
+    !size.sharpen;
+  const copies = (shared ? 0 : 1) + (hasSteps ? 2 : 0);
+  return (
+    RAW_PIXEL_BYTES *
+    (size.frames ?? 1) *
+    (decoded.width * decoded.height + size.width * size.height * copies)
+  );
 }
 
 /** Each output is stable regardless of the other sizes requested in the same task. */

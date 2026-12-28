@@ -4,6 +4,7 @@
 import type { QueueEntry, QueueSection } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
 import type { SqsQueueConfig } from '../types.d.ts';
+import { validateSqsTiming } from './sqsTiming.ts';
 
 // SqsTaskQueue's long poll when `waitTimeSeconds` is not set. Keep in step with the driver's own
 // default (`this.#opts.waitTimeSeconds ?? 10` in SqsTaskQueue.claim, src/drivers/sqs.ts), which is
@@ -26,7 +27,8 @@ export function validateSqsEntries(
 ): void {
   // A queue URL → the entry that uses it.
   const urls = new Map<string, string>();
-  for (const { name, section } of entries) {
+  for (const { name, section, timing } of entries) {
+    validateSqsTiming(timing, name);
     const url = (section as Partial<SqsQueueConfig>).queueUrl;
     if (typeof url !== 'string' || url.length === 0) {
       throw invalid(

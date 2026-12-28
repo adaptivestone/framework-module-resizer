@@ -272,6 +272,24 @@ test("with beforeSteps the box is at least the source's own size", () => {
   });
 });
 
+test("a vector box stays within the pixel budget, and not below the source's own size when that fits", () => {
+  const boxOf = (width: number, height: number, scale: number) => {
+    const vector = info(width, height, { vector: true });
+    const plans = planVariants(
+      vector,
+      [size(Math.ceil(width * scale), undefined)],
+      rules(),
+    );
+    return decodeBox(vector, plans, {
+      atLeastOwnSize: true,
+      pixelBudget: 1_000_000,
+    });
+  };
+  assert.deepEqual(boxOf(100, 100, 2), { width: 200, height: 200 });
+  assert.deepEqual(boxOf(200, 2000, 5), { width: 315, height: 3156 });
+  assert.deepEqual(boxOf(1000, 1000, 1.1), { width: 1000, height: 1000 });
+});
+
 test('the box follows the capped sizes, not the requested ones', () => {
   const vector = info(100, 100, { vector: true });
   const plans = planVariants(vector, [size(9000, 9000)], rules());

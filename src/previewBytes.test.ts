@@ -6,12 +6,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp, {
   type FormatEnum,
+  type OutputInfo,
   type OutputOptions,
   type Sharp,
   type SharpOptions,
 } from 'sharp';
 import type { DecodeBox, Raster, RasterInfo } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
+import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
+import { processorOf } from './resizer.ts';
+import { MemoryTaskQueue, refKey } from './testHelpers/fakes.ts';
 import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { ProfileGeometry } from './types.d.ts';
@@ -208,6 +212,174 @@ const cover = (width: number, height: number): Geometry => ({
   sharpen: true,
 });
 
+for (const kind of ['jpeg', 'cropped PNG', 'svg'] as const) {
+  test(`${kind}: one profile produces the same pixels alone, in a batch, and with a cached sibling`, async () => {
+    const body =
+      kind === 'svg'
+        ? Buffer.from(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="540"><circle cx="312" cy="259" r="211" fill="red"/></svg>',
+          )
+        : kind === 'jpeg'
+          ? await image(401, 309, 3).jpeg().toBuffer()
+          : await image(401, 309, 4).png().toBuffer();
+    const queue = new MemoryTaskQueue();
+    const world = await profileWorld({
+      body,
+      queue,
+      config,
+      profiles: {
+        card: { mode: 'cover', width: 67, height: 51, formats: ['png'] },
+        large: { mode: 'inside', width: 215, formats: ['png'] },
+      },
+      pipelines:
+        kind === 'cropped PNG'
+          ? {
+              default: {
+                beforeSteps: [
+                  (r) =>
+                    sharpToRaster(
+                      rasterToSharp(r).extract({
+                        left: 5,
+                        top: 10,
+                        width: 263,
+                        height: 270,
+                      }),
+                    ),
+                ],
+              },
+            }
+          : undefined,
+    });
+    const { images, doc, files } = world;
+    async function card() {
+      const row = doc.previews?.find((p) => p.sizeKey === '@card');
+      assert.ok(row);
+      assert.deepEqual([row.actualWidth, row.actualHeight], [67, 51]);
+      const bytes = files.get(refKey(row.storageRef));
+      assert.ok(bytes);
+      return {
+        sig: row.encodeSig,
+        pixels: await sharp(bytes).raw().toBuffer(),
+      };
+    }
+    const inline = { mode: 'inline' } as const;
+    assert.ok((await images.ensure('m', 'card', inline)).ready);
+    const single = await card();
+    await images.invalidate({ mediaId: 'm' });
+    assert.ok((await images.ensure('m', ['large', 'card'], inline)).ready);
+    assert.deepEqual(await card(), single);
+    await images.invalidate({ mediaId: 'm' });
+    assert.ok((await images.ensure('m', ['card', 'large'])).ok);
+    const task = await queue.claim('default', 60000);
+    assert.ok(task);
+    assert.ok((await images.ensure('m', 'large', inline)).ready);
+    assert.equal((await processorOf(images).processTask(task)).rendered, 1);
+    assert.deepEqual(await card(), single);
+  });
+}
+
+// An SVG preview at `width`, alone in its catalog or beside an enlarged profile.
+function svgPreview(
+  inner: string,
+  [w, h]: readonly [number | string, number | string],
+  width: number,
+  enlarged?: number,
+): Promise<{ data: Buffer; info: OutputInfo }> {
+  return svgPreviewOf(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${inner}</svg>`,
+    width,
+    enlarged,
+  );
+}
+
+async function svgPreviewOf(
+  svg: string,
+  width: number,
+  enlarged?: number,
+  requested = ['small'],
+): Promise<{ data: Buffer; info: OutputInfo }> {
+  const { images, doc, files } = await profileWorld({
+    body: Buffer.from(svg),
+    config,
+    profiles: {
+      small: { mode: 'inside', width, formats: ['png'] },
+      ...(enlarged === undefined
+        ? {}
+        : {
+            large: {
+              mode: 'inside',
+              width: enlarged,
+              upscale: true,
+              formats: ['png'],
+            },
+          }),
+    },
+  });
+  assert.ok((await images.ensure('m', requested, { mode: 'inline' })).ready);
+  const row = doc.previews?.find((p) => p.sizeKey === '@small');
+  const bytes = files.get(refKey(row?.storageRef));
+  assert.ok(bytes);
+  return sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+}
+
+test('an SVG background reaches every edge of a preview, alone and beside an enlarged profile', async () => {
+  for (const [size, width, enlarged] of [
+    [[300, 200], 64],
+    [[1000, 500], 320],
+    [[1200, 630], 100],
+    [[401, 309], 100],
+    [[300, 200], 100, 1000],
+  ] as const) {
+    const { data } = await svgPreview(
+      '<rect width="100%" height="100%" fill="#003366"/>',
+      size,
+      width,
+      enlarged,
+    );
+    const alphas = new Set(data.filter((_, i) => i % 4 === 3));
+    assert.deepEqual([...alphas], [255], `${size} at ${width}, ${enlarged}`);
+  }
+});
+
+test('an SVG shape sized in inches keeps its size in a preview, alone and beside an enlarged profile', async () => {
+  // 5in × 3in is 360 × 216 at the 72 dpi an SVG has at its own size.
+  for (const enlarged of [undefined, 2000]) {
+    const at = (rect: string) =>
+      svgPreview(`<rect ${rect}/>`, [1000, 500], 100, enlarged);
+    const inches = await at('width="5in" height="3in"');
+    const pixels = await at('width="360" height="216"');
+    assert.ok(inches.data.equals(pixels.data), `beside ${enlarged}`);
+  }
+});
+
+test('an SVG sized in inches gives the preview of the same SVG in pixels, alone and beside an enlarged profile', async () => {
+  const inner = '<circle cx="50%" cy="50%" r="1in" fill="#003366"/>';
+  for (const enlarged of [undefined, 2000]) {
+    const inches = await svgPreview(inner, ['5in', '3in'], 100, enlarged);
+    const pixels = await svgPreview(inner, [360, 216], 100, enlarged);
+    assert.deepEqual([inches.info.width, inches.info.height], [100, 60]);
+    assert.ok(inches.data.equals(pixels.data), `beside ${enlarged}`);
+  }
+});
+
+test('an SVG without a viewBox or a size of its own keeps its whole drawing, alone and beside an enlarged profile', async () => {
+  const drawing =
+    '<!-- <svg viewBox="0 0 1 1"> --><rect width="100" height="60"/><circle cx="310" cy="166" r="50" fill="#003366"/>';
+  for (const enlarged of [undefined, 2000]) {
+    const unsized = await svgPreview(drawing, ['100%', '100%'], 90, enlarged);
+    const sized = await svgPreview(drawing, [360, 216], 90, enlarged);
+    assert.ok(unsized.data.equals(sized.data), `beside ${enlarged}`);
+  }
+});
+
+test('an SVG stroke that does not scale looks the same alone and beside a profile of the natural size', async () => {
+  const line =
+    '<path d="M0 0 800 600" stroke="#000" stroke-width="4" vector-effect="non-scaling-stroke"/>';
+  const alone = await svgPreview(line, [800, 600], 80);
+  const beside = await svgPreview(line, [800, 600], 80, 800);
+  assert.ok(alone.data.equals(beside.data));
+});
+
 test('no steps, a JPEG: width, height, cover and fit sizes', async () => {
   const bytes = await image(1024, 683, 3).jpeg({ quality: 90 }).toBuffer();
   const files = await uploaded(
@@ -359,6 +531,57 @@ test('no steps, a small source keeps its own size and is not resized', async () 
   );
 });
 
+test('an SVG preview does not depend on an enlarged profile of its pipeline', async () => {
+  const icon =
+    '<rect x="10" y="10" width="80" height="80" fill="none" stroke="#000" stroke-width="2" vector-effect="non-scaling-stroke"/>';
+  const box = 'width="100" height="100" viewBox="0 0 100 100"';
+  await Promise.all(
+    [
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box}>${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box} clip-path="url(#c)"><clipPath id="c"><rect width="50" height="50"/></clipPath>${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box} transform="translate(50 0)">${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box}><style>svg[width="100"] rect{fill:#f00}</style>${icon}</svg>`,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="-50-50 100 100"><circle r="50"/></svg>',
+      '<!DOCTYPE svg [<!ENTITY w "50">]><svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 &w; &w;"><circle r="50"/></svg>',
+    ].map(async (svg) => {
+      const alone = await svgPreviewOf(svg, 50);
+      const beside = await svgPreviewOf(svg, 50, 1000);
+      const batch = await svgPreviewOf(svg, 50, 1000, ['large', 'small']);
+      assert.ok(beside.data.equals(alone.data), svg);
+      assert.ok(batch.data.equals(alone.data), svg);
+    }),
+  );
+});
+
+test('a GIF first frame has the same pixels with or without an animated sibling', async () => {
+  const frame = pixels(129, 189, 4);
+  const body = await sharp(Buffer.concat([frame, Buffer.alloc(frame.length)]), {
+    raw: { width: 129, height: 378, pageHeight: 189, channels: 4 },
+  })
+    .gif({ delay: [100, 120] })
+    .toBuffer();
+  const { images, files, doc } = await profileWorld({
+    body,
+    config,
+    profiles: {
+      still: { mode: 'inside', width: 23, formats: ['png'] },
+      motion: { mode: 'inside', width: 80, formats: ['webp'] },
+    },
+  });
+  async function firstFrame(names: string[]) {
+    assert.ok((await images.ensure('m', names)).ready);
+    const row = doc.previews?.find((p) => p.sizeKey === '@still');
+    assert.ok(row);
+    const bytes = files.get(refKey(row.storageRef));
+    assert.ok(bytes);
+    return sharp(bytes).raw().toBuffer();
+  }
+  const single = await firstFrame(['still']);
+  await images.invalidate({ mediaId: 'm' });
+  const batch = await firstFrame(['motion', 'still']);
+  assert.ok(batch.equals(single));
+});
+
 test('no steps, an animation: WebP and GIF keep the frames, JPEG gets the first', async () => {
   const frame = (red: number): Buffer => {
     const data = pixels(64, 48, 3);
@@ -378,7 +601,8 @@ test('no steps, an animation: WebP and GIF keep the frames, JPEG gets the first'
     { '32w': { mode: 'inside', width: 32 } },
     ['webp', 'gif', 'jpeg'],
   );
-  const base = await decoded(bytes, { width: 32, height: 24 }, 3);
+  // Sample each frame independently from its native pixels.
+  const base = await decoded(bytes, { width: 64, height: 48 }, 3);
   const { width, height, channels } = base.info;
   const frameBytes = width * height * channels;
   const frames: Raster[] = [];

@@ -566,20 +566,24 @@ describe('uploadOriginal — raster bytes and metadata', () => {
       assert.deepEqual(uploads[0].body, body);
     });
 
-    test(`${format} animation counts each frame once at the pixel limit`, async () => {
-      installApp({ limits: { sourcePixels: 200 } });
-      const { storage } = recordingStorage();
+    test(`${format} upload accepts a frame exactly at the limit even when the stack is larger`, async () => {
+      installApp({
+        limits: { sourcePixels: 100 },
+        upload: { verify: 'decode' },
+      });
+      const { storage, uploads } = recordingStorage();
       const r = new FrameworkResizer({ storage });
       await r.uploadOriginal({ body, visibility: 'public' });
+      assert.deepEqual(uploads[0].body, body);
     });
 
-    test(`${format} animation rejects total pixels above the limit before storage`, async () => {
-      installApp({ limits: { sourcePixels: 199 } });
+    test(`${format} upload rejects a single frame over the limit before storage`, async () => {
+      installApp({ limits: { sourcePixels: 99 } });
       const { storage, uploads } = recordingStorage();
       const r = new FrameworkResizer({ storage });
       await assert.rejects(r.uploadOriginal({ body, visibility: 'public' }), {
         code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
-        message: /image 10x10x2f exceeds limits\.sourcePixels \(199\)/,
+        message: /image 10x10x1f exceeds limits\.sourcePixels \(99\)/,
       });
       assert.equal(uploads.length, 0);
     });
@@ -777,6 +781,19 @@ describe('uploadOriginal — private SVG source', () => {
       /SVG originals must be stored privately/,
     );
     assert.equal(uploads.length, 0);
+  });
+
+  test('accepts an SVG sized in millimetres and records its size at 72 dpi', async () => {
+    installApp();
+    const { storage, uploads } = recordingStorage();
+    const r = new FrameworkResizer({ storage });
+    const body = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297"/>',
+    );
+    const original = await r.uploadOriginal({ body, visibility: 'private' });
+    assert.equal(original.width, 595);
+    assert.equal(original.height, 842);
+    assert.deepEqual(uploads[0].body, body);
   });
 
   test('uses Sharp dimensions for SVG with a viewBox', async () => {

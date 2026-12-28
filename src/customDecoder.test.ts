@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import type { DecodeBox, RenderOptions } from './contracts/decoder.ts';
 import { createDecoderSet } from './decoderSet.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { ResizeMediaError, type ResizeOriginalError } from './errors.ts';
@@ -231,4 +232,130 @@ test('decoder lists reject malformed entries and retain an explicit refusal', as
   };
   const set = createDecoderSet([decoder]);
   assert.equal(set.decoders[0], decoder);
+});
+
+test('an enlarged sibling over the pixel budget leaves the other profiles of a vector source ready', async () => {
+  const decoder = new TestPdfDecoder();
+  const { images } = await profileWorld({
+    body: fakePdf(200, 2000, red),
+    profiles: {
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      hero: {
+        mode: 'cover',
+        width: 600,
+        height: 600,
+        upscale: true,
+        formats: ['webp'],
+      },
+    },
+    decoders: [decoder],
+    // The hero needs 600×6000 pixels of the page.
+    config: { ...config, limits: { sourcePixels: 1_000_000 } },
+  });
+  assert.ok((await images.ensure('m', 'thumb')).ready);
+  assert.ok((await images.ensure('m', 'hero')).ready);
+  const [small, large] = decoder.renders;
+  assert.deepEqual([small?.width, small?.height], [10, 100]);
+  // As sharp as the budget allows, in the page's proportions.
+  assert.ok(large && large.width >= 310);
+  assert.ok(large.width * large.height <= 1_000_000);
+  assert.ok(Math.abs(large.height / large.width - 10) < 0.05);
+});
+
+/** A vector source with 64 frames. `boxes` holds each box and frame count it was asked for. */
+class AnimatedDecoder extends TestPdfDecoder {
+  readonly boxes: number[][] = [];
+  override async inspect(bytes: Buffer) {
+    const info = await super.inspect(bytes);
+    return { ...info, pages: 64, animated: true };
+  }
+  override async render(bytes: Buffer, box: DecodeBox, opts?: RenderOptions) {
+    const frames = opts?.frames ?? 1;
+    this.boxes.push([box.width, box.height, frames]);
+    const { data, info } = await super.render(bytes, box);
+    return {
+      data: Buffer.concat(Array.from({ length: frames }, () => data)),
+      info: { ...info, frames },
+    };
+  }
+}
+
+async function animatedBoxes(
+  profiles: Record<string, { width: number; format: string }>,
+  requests: string[][],
+): Promise<number[][]> {
+  const decoder = new AnimatedDecoder();
+  const { images } = await profileWorld({
+    body: fakePdf(200, 200, red),
+    profiles: Object.fromEntries(
+      Object.entries(profiles).map(([name, { width, format }]) => [
+        name,
+        { mode: 'inside', width, upscale: true, formats: [format] },
+      ]),
+    ),
+    decoders: [decoder],
+    config: { ...config, animated: true },
+  });
+  for (const names of requests) {
+    assert.ok((await images.ensure('m', names)).ready, String(names));
+  }
+  return decoder.boxes;
+}
+
+test('an enlarged sibling leaves an animated vector source within the pixel budget', async () => {
+  const profiles = {
+    card: { width: 400, format: 'webp' },
+    hero: { width: 1400, format: 'jpeg' },
+  };
+  const [card, hero] = await animatedBoxes(profiles, [['card'], ['hero']]);
+  assert.equal(card?.[2], 64);
+  // The box does not depend on what is requested.
+  assert.deepEqual(hero?.slice(0, 2), card?.slice(0, 2));
+});
+
+test('an enlarged animated vector source is as large as its own frames allow', async () => {
+  const [still] = await animatedBoxes(
+    { hero: { width: 2000, format: 'jpeg' } },
+    [['hero']],
+  );
+  assert.deepEqual(still, [2000, 2000, 1]);
+  const [moving] = await animatedBoxes(
+    { hero: { width: 2000, format: 'webp' } },
+    [['hero']],
+  );
+  assert.deepEqual(moving, [2000, 2000, 12]);
+});
+
+test('an enlarged render that fails leaves the smaller profiles of its batch ready', async () => {
+  class Heavy extends TestPdfDecoder {
+    override async render(...args: Parameters<TestPdfDecoder['render']>) {
+      if (args[1].width > 100) {
+        throw new ResizeMediaError('too heavy', {
+          code: 'RESIZE_SVG_RENDER_TIMEOUT',
+          retryable: false,
+        });
+      }
+      return super.render(...args);
+    }
+  }
+  const { images, doc } = await profileWorld({
+    body: fakePdf(100, 100, red),
+    profiles: {
+      hero: { mode: 'inside', width: 400, upscale: true, formats: ['webp'] },
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      own: { mode: 'inside', width: 100, formats: ['webp'] },
+    },
+    decoders: [new Heavy()],
+    config,
+  });
+  const report = await images.ensure('m', ['hero', 'thumb', 'own']);
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    report.issues.map(({ profile, reason }) => [profile, reason]),
+    [['hero', 'RESIZE_SVG_RENDER_TIMEOUT']],
+  );
+  assert.deepEqual(doc.previews?.map((p) => p.sizeKey).sort(), [
+    '@own',
+    '@thumb',
+  ]);
 });

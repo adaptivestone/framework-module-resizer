@@ -2,7 +2,11 @@
 // decoder can take over a built-in format, then the built-in ones. It chooses the decoder for a
 // source's bytes and checks what each decoder's `inspect` reports. It does not log: the caller
 // logs a mismatch between the stored and the detected format.
-import type { SourceDecoder, SourceInfo } from './contracts/decoder.ts';
+import type {
+  DecodeBox,
+  SourceDecoder,
+  SourceInfo,
+} from './contracts/decoder.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { SvgDecoder } from './decoders/svg.ts';
 import { ResizeError, ResizeMediaError, ResizeSetupError } from './errors.ts';
@@ -153,6 +157,18 @@ export class DecoderSet {
       throw err;
     }
     return { ...found, mismatch: { stored: storedFormat, reason } };
+  }
+
+  /** The size `decoder` renders for `box`: the box, except that an SVG can be drawn larger. */
+  rasterSize(
+    decoder: SourceDecoder,
+    box: DecodeBox,
+    source: SourceInfo,
+    limits: ResizeLimits,
+  ): DecodeBox {
+    return decoder instanceof SvgDecoder
+      ? decoder.rasterSize(box, source, limits)
+      : box;
   }
 
   /** Each decoder's optional verify(), in order. */

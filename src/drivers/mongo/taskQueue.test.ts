@@ -999,7 +999,7 @@ describe('MongoTaskQueue setup', () => {
       const concurrent =
         'concurrent adds can each store a duplicate active task';
       const noneQueued =
-        'every add after a completed task is in flight with no id and nothing is queued';
+        'every add after a completed task is unconfirmed and nothing is queued';
       const notGuaranteed =
         'one active task per media, pipeline and queue is not guaranteed';
       const active = { partialFilterExpression: { active: true } };
@@ -1205,12 +1205,14 @@ describe('MongoTaskQueue setup', () => {
     });
 
     test('an in-flight result never starts the check', async () => {
+      const waiting = {
+        _id: new mongoose.Types.ObjectId(),
+        status: 'pending',
+        previews: request().previews,
+      };
       const { model, listed } = checkedModel(async () => [], {
-        findOne: async () => ({
-          _id: new mongoose.Types.ObjectId(),
-          status: 'pending',
-          previews: request().previews,
-        }),
+        findOne: async () => waiting,
+        findOneAndUpdate: async () => waiting,
       });
       const { errors } = configureQueue(() => model);
       assert.equal((await tasks.add(request())).status, 'in-flight');
@@ -1322,7 +1324,7 @@ describe('MongoTaskQueue setup', () => {
       assert.equal(errors.length, 1);
       assert.match(
         String(errors[0][0]),
-        / — until it exists, every add after a completed task is in flight with no id and nothing is queued \(code RESIZE_MONGO_INDEX_MISSING, logged once\)$/,
+        / — until it exists, every add after a completed task is unconfirmed and nothing is queued \(code RESIZE_MONGO_INDEX_MISSING, logged once\)$/,
       );
       // What the line says: no duplicate, and after the task completes nothing is stored again.
       const claimed = await tasks.claim('default', 300);
@@ -1515,29 +1517,42 @@ describe('MongoTaskQueue.add', () => {
     assert.equal(errors[0][1], failure);
   });
 
-  test('a read with a task waiting reads once and never calls create', async () => {
+  test('a duplicate writes only while its task is not on a majority, and never calls create', async () => {
     const taskId = new mongoose.Types.ObjectId();
-    let reads = 0;
-    let creates = 0;
-    configureQueue(() => ({
-      create: async () => {
-        creates += 1;
-        return [{ _id: new mongoose.Types.ObjectId() }];
-      },
-      findOne: async () => {
-        reads += 1;
-        return { _id: taskId, status: 'pending', previews: request().previews };
-      },
-    }));
-    assert.deepEqual(await tasks.add(request()), {
-      status: 'in-flight',
-      taskId: String(taskId),
+    const waiting = {
+      _id: taskId,
+      status: 'pending',
       previews: request().previews,
-    });
-    assert.deepEqual([reads, creates], [1, 0]);
+    };
+    for (const [onMajority, confirms] of [
+      [async () => waiting, 0],
+      [async () => null, 1],
+      // A server without majority reads (enableMajorityReadConcern: false).
+      [async () => Promise.reject(new Error('no majority reads')), 1],
+    ] as const) {
+      const confirmed: unknown[] = [];
+      configureQueue(() => ({
+        create: async () => assert.fail('the task exists'),
+        findOne: async (
+          _filter: object,
+          _projection: unknown,
+          options: { readConcern?: unknown },
+        ) => (options.readConcern ? onMajority() : waiting),
+        findOneAndUpdate: async (filter: { _id: unknown }) => {
+          confirmed.push(filter._id);
+          return waiting;
+        },
+      }));
+      assert.deepEqual(await tasks.add(request()), {
+        status: 'in-flight',
+        taskId: String(taskId),
+        previews: request().previews,
+      });
+      assert.deepEqual(confirmed, Array(confirms).fill(taskId));
+    }
   });
 
-  test('the gate read and findActive ask the primary', async () => {
+  test('the gate read asks the primary', async () => {
     const findOneCalls: { filter: object; options: unknown }[] = [];
     configureQueue(() => ({
       findOne: async (
@@ -1550,12 +1565,9 @@ describe('MongoTaskQueue.add', () => {
       },
       create: async () => [{ _id: new mongoose.Types.ObjectId() }],
     }));
-    const task = request();
-    await tasks.add(task);
-    await tasks.findActive(task);
-    assert.equal(findOneCalls.length, 2);
+    await tasks.add(request());
+    assert.equal(findOneCalls.length, 1);
     assert.deepEqual(findOneCalls[0].options, { readPreference: 'primary' });
-    assert.deepEqual(findOneCalls[1].options, { readPreference: 'primary' });
   });
 
   test('a duplicate returns the complete canonical runnable payload, not only its requested subset', async () => {
@@ -1574,6 +1586,11 @@ describe('MongoTaskQueue.add', () => {
     const previous = new mongoose.Types.ObjectId();
     const successor = new mongoose.Types.ObjectId();
     const payload = request();
+    const next = {
+      _id: successor,
+      status: 'processing',
+      previews: payload.previews,
+    };
     let reads = 0;
     let merges = 0;
     configureQueue(() => ({
@@ -1581,13 +1598,12 @@ describe('MongoTaskQueue.add', () => {
         reads++;
         return reads === 1
           ? { _id: previous, status: 'pending', previews: [] }
-          : {
-              _id: successor,
-              status: 'processing',
-              previews: payload.previews,
-            };
+          : next;
       },
-      findOneAndUpdate: async () => {
+      findOneAndUpdate: async (filter: { _id: unknown }) => {
+        if (filter._id === successor) {
+          return next;
+        }
         merges++;
         return null;
       },
@@ -1598,7 +1614,8 @@ describe('MongoTaskQueue.add', () => {
       taskId: String(successor),
       previews: payload.previews,
     });
-    assert.deepEqual([reads, merges], [2, 1]);
+    // Two gate reads and the majority read of the successor.
+    assert.deepEqual([reads, merges], [3, 1]);
   });
 
   test('a row that appears between the read and the insert is reported with its id in round two', async () => {
@@ -1607,6 +1624,7 @@ describe('MongoTaskQueue.add', () => {
     let reads = 0;
     configureQueue(() => ({
       create: M.create.bind(M),
+      findOneAndUpdate: M.findOneAndUpdate.bind(M),
       // The first read misses the row another add has just inserted.
       findOne: (...args: Parameters<typeof M.findOne>) => {
         reads += 1;
@@ -1618,7 +1636,8 @@ describe('MongoTaskQueue.add', () => {
       taskId: other,
       previews: request().previews,
     });
-    assert.equal(reads, 2);
+    // Two gate reads and the majority read of the other add's row.
+    assert.equal(reads, 3);
     assert.equal(await M.countDocuments({ fileId: mediaId }), 1);
   });
 });
@@ -2032,22 +2051,30 @@ describe('the gate under concurrent reads (MongoDB)', () => {
     };
   }
 
-  test('a repeated demand confirms through one primary gate read without querying the task again', async (t) => {
+  test('a repeated demand confirms through one primary gate read and one majority read, without findActive', async (t) => {
     const { read } = reader();
     const first = await read();
     assert.equal(first.results[0].status, 'accepted');
     const findOne = M.findOne.bind(M);
-    const reads: unknown[] = [];
+    const reads: {
+      readPreference?: string;
+      readConcern?: { level: string };
+    }[] = [];
     t.mock.method(M, 'findOne', (...args: Parameters<typeof M.findOne>) => {
-      reads.push(args[2]);
+      reads.push((args[2] ?? {}) as (typeof reads)[number]);
       return findOne(...args);
     });
     const repeated = await read();
     assert.deepEqual(repeated.results, first.results);
-    assert.equal(reads.length, 1);
-    assert.equal(
-      (reads[0] as { readPreference: string }).readPreference,
-      'primary',
+    assert.deepEqual(
+      reads.map(({ readPreference, readConcern }) => [
+        readPreference,
+        readConcern?.level,
+      ]),
+      [
+        ['primary', undefined],
+        ['primary', 'majority'],
+      ],
     );
   });
 
