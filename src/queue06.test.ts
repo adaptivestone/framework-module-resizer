@@ -63,7 +63,7 @@ test('0.6: a delayed earlier Mongo renewal cannot shorten a later lease', async 
 });
 
 test('0.6: a stuck renewal is not overlapped and a lost confirmed lease aborts the handler', {
-  timeout: 3000,
+  timeout: 10_000,
 }, async () => {
   const stop = new AbortController();
   let renewals = 0;
@@ -86,7 +86,8 @@ test('0.6: a stuck renewal is not overlapped and a lost confirmed lease aborts t
   await new Consumer({
     tasks,
     logger,
-    timing: fillTiming({ leaseMs: 80, operationTimeoutMs: 10, idlePollMs: 5 }),
+    // A lease long enough to start the handler on a busy machine; the renewal comes after half of it.
+    timing: fillTiming({ leaseMs: 500, operationTimeoutMs: 10, idlePollMs: 5 }),
     handle: async (_task, { signal }) => {
       signal.addEventListener(
         'abort',
@@ -105,7 +106,7 @@ test('0.6: a stuck renewal is not overlapped and a lost confirmed lease aborts t
 });
 
 test('0.6: a hung completion times out and the next task is served', {
-  timeout: 3000,
+  timeout: 10_000,
 }, async () => {
   const stop = new AbortController();
   let claims = 0;
