@@ -229,7 +229,7 @@ export function framesToDecode(plans: readonly VariantPlan[]): number {
 /** Each output is stable regardless of the other sizes requested in the same task. */
 function framesForSize(
   info: SourceInfo,
-  size: SizePlan,
+  size: Pick<SizePlan, 'width' | 'height'>,
   limits: ResizeLimits,
 ): number {
   const framePixels = Math.max(
@@ -245,4 +245,15 @@ function framesForSize(
       Math.floor(budget / framePixels),
     ),
   );
+}
+
+/** The pixels one frame of a decoded raster may have, whatever sizes and formats are requested. */
+export function frameBudget(info: SourceInfo, rules: PlanRules): number {
+  const { limits } = rules;
+  // No size has more frames than one within the source's own size.
+  const frames =
+    rules.animate && info.animated
+      ? framesForSize(info, { width: 1, height: 1 }, limits)
+      : 1;
+  return Math.floor(Math.min(limits.sourcePixels, limits.inputPixels) / frames);
 }

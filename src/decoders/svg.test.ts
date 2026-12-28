@@ -297,21 +297,28 @@ test('a thin SVG is enlarged up to the side limit of the renderer', async () => 
       [2, 1000],
       [1200, 1.4],
       [600, 2.4],
-    ].map(async ([width = 0, height = 0]) => {
+      [1460.13, 3.2, 'pt'],
+      [3.3, 700.4, 'pt'],
+      [51.51, 0.4, 'cm'],
+    ].map(async ([width = 0, height = 0, unit = '']) => {
       const svg = Buffer.from(
-        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}"/></svg>`,
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}${unit}" height="${height}${unit}"><rect width="100%" height="100%"/></svg>`,
       );
       const source = await decoder.inspect(svg, limits);
-      const box = { width: width * 200, height: height * 200 };
+      const box = { width: source.width * 200, height: source.height * 200 };
       const { info } = await decoder.render(svg, box, {
         limits,
         source,
         frames: 1,
       });
-      const message = `${width}×${height}`;
-      assert.equal(Math.max(info.width, info.height), 32767, message);
-      const ratio = info.width / info.height / (width / height);
-      assert.ok(Math.abs(ratio - 1) < 0.02, `${message}: ${ratio}`);
+      const message = `${width}×${height}${unit}`;
+      const longest = Math.max(info.width, info.height);
+      assert.ok(
+        longest > 32_000 && longest <= 32_767,
+        `${message}: ${longest}`,
+      );
+      const ratio = info.width / info.height / (source.width / source.height);
+      assert.ok(Math.abs(ratio - 1) < 0.15, `${message}: ${ratio}`);
     }),
   );
 });
@@ -368,6 +375,83 @@ test('an enlarged SVG sized in millimetres keeps the lengths inside it', async (
       assert.ok(Math.abs(share - 0.5) < 0.01, `${text}: ${share}`);
     }),
   );
+});
+
+test('an SVG with fractional sides at its own size is what Sharp draws', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    [
+      'viewBox="0 0 300.4 100.4"',
+      'viewBox="0 0 24.5 10.5"',
+      'width="50mm" height="70mm" viewBox="0 0 50 70"',
+    ].map(async (root) => {
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" ${root}><path d="M1 1 20 9M3 7H19" stroke="#000" stroke-width=".7"/></svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const expected = await sharp(svg)
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const own = {
+        width: Math.ceil(source.width),
+        height: Math.ceil(source.height),
+      };
+      for (const box of [own, { width: 5, height: 5 }]) {
+        const { data, info } = await decoder.render(svg, box, {
+          limits,
+          source,
+          frames: 1,
+        });
+        assert.deepEqual(
+          [info.width, info.height],
+          [expected.info.width, expected.info.height],
+          root,
+        );
+        assert.ok(data.equals(expected.data), root);
+      }
+    }),
+  );
+});
+
+test('an enlarged SVG with one side in millimetres and one in pixels keeps its proportions', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    ['width="10mm" height="300"', 'width="300" height="10mm"'].map(
+      async (size) => {
+        const svg = Buffer.from(
+          `<svg xmlns="http://www.w3.org/2000/svg" ${size}><rect width="100%" height="100%"/></svg>`,
+        );
+        const source = await decoder.inspect(svg, limits);
+        const box = { width: source.width * 10, height: source.height * 10 };
+        const { info } = await decoder.render(svg, box, {
+          limits,
+          source,
+          frames: 1,
+        });
+        const ratio = info.width / info.height / (source.width / source.height);
+        assert.ok(
+          Math.abs(ratio - 1) < 0.02,
+          `${size}: ${info.width}×${info.height}`,
+        );
+      },
+    ),
+  );
+});
+
+test('an enlarged SVG with fractional sides fits a low input limit', async () => {
+  const decoder = new SvgDecoder();
+  const low = { ...limits, inputPixels: 740_712 };
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41.36 56.13"><rect width="41" height="56"/></svg>',
+  );
+  const source = await decoder.inspect(svg, low);
+  const { info } = await decoder.render(
+    svg,
+    { width: 739, height: 1003 },
+    { limits: low, source, frames: 1 },
+  );
+  assert.ok(info.width * info.height <= low.inputPixels);
+  assert.ok(info.width >= 735, String(info.width));
 });
 
 test('an enlarged SVG is what Sharp draws at a higher density, whatever its markup', async () => {

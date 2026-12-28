@@ -43,7 +43,8 @@ rounded up until both sides are whole pixels, because a partly covered edge pixe
 line. A 300×200 source for a 1000-pixel preview is rasterized at 1002×668. Sides without a common
 divisor need a whole multiple of the natural size. The drawing is scaled as a vector and its `pt`,
 `mm` and `in` lengths keep their proportions, except in a source sized in fractions of a pixel, such
-as 10.5×10.5. There they grow with the square of the scale. An SVG without a `viewBox` and without a full size of its own cannot be
+as 10.5×10.5. There they grow with the square of the scale. A small source in fractions of a `mm` or
+`pt` can come out slightly soft when enlarged, because its scale is counted in whole pixels. An SVG without a `viewBox` and without a full size of its own cannot be
 enlarged: its drawing stays at its own size in a corner. Give it a `viewBox`.
 
 A vector decoder of your own is called the same way: once for the outputs up to its own size and

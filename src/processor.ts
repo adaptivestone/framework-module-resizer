@@ -47,6 +47,7 @@ import type { PipelineRegistry } from './pipelines.ts';
 import {
   type CompiledVariant,
   decodeBox,
+  frameBudget,
   framesToDecode,
   groupBySize,
   planRules,
@@ -1291,7 +1292,7 @@ export class Processor {
         ),
         {
           atLeastOwnSize,
-          pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
+          pixelBudget: frameBudget(source, rules),
         },
       );
     // Resampling a GIF stack in the decoder can change the first frame when more

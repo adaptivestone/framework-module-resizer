@@ -42,8 +42,7 @@ async function densityFor(svg: Buffer): Promise<number> {
       density,
       limitInputPixels: false,
     }).metadata();
-    const grown =
-      Math.max(header.width, header.height) / Math.max(width, height);
+    const grown = Math.max(header.width / width, header.height / height);
     return grown > Math.sqrt(density / 72) ? 72 : density;
   } catch {
     // The square is over what libvips can hold.
@@ -59,10 +58,12 @@ try {
   const svg = Buffer.concat(chunks);
   // Same safety options as any decode in the worker. A buffer input has no base location, so
   // librsvg loads no external file, URL or stylesheet reference.
+  const dpi = await densityFor(svg);
   const png = await sharp(svg, {
-    density: await densityFor(svg),
+    density: dpi,
     failOn: 'warning',
-    limitInputPixels,
+    // A denser header can be a pixel larger than the raster, which is within the limit.
+    limitInputPixels: dpi > 72 ? false : limitInputPixels,
   })
     // Sharp reloads an SVG at the scale of the resize, so this is a vector render, not a bitmap
     // resize. `inside` takes the smaller scale of the two sides: the larger one, of a side rounded

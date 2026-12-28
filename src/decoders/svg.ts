@@ -101,10 +101,12 @@ export class SvgDecoder extends SourceDecoder {
         { code: 'RESIZE_SVG_RENDER_FAILED', cause: signal.reason },
       );
     }
-    const largestScale = Math.max(
-      box.width / source.width,
-      box.height / source.height,
-    );
+    // A box of the natural size counts its fractional sides up: it needs no larger raster.
+    const largestScale =
+      box.width <= Math.ceil(source.width) &&
+      box.height <= Math.ceil(source.height)
+        ? 1
+        : Math.max(box.width / source.width, box.height / source.height);
     // No media id: the decoder does not know it, and the caller adds its own context.
     const png = await rasterizeSvg(bytes, {
       ...rasterSize(source, limits, largestScale),

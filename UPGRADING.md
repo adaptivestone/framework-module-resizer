@@ -19,6 +19,10 @@ and producers with the same catalog and settings. Call `verify()` at startup.
   at construction, including pipeline versions and S3 `publicBaseUrl`.
 - For animated uploads, `limits.sourcePixels` checks one frame, as it already did
   for adoption. Keep byte and frame limits appropriate for the files you accept.
+- With `animated: true`, a worker now holds the frames of an animated GIF or WebP at the
+  source's size, even for a small preview: up to four bytes for each of
+  `limits.sourcePixels`, 200 MB by default, for each task or inline `ensure()` at a time.
+  Check the memory of these processes, or lower `limits.sourcePixels`.
 - For SQS, keep `leaseMs` and `retryBackoffMs.max` at or below 43,200,000 ms, also in the
   `getTiming` of a `RoutingTaskQueue`. `verify()` and the worker's start refuse more.
   For a custom MongoDB preview schema, use numeric `actualWidth` and `actualHeight`

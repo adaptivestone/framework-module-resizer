@@ -219,6 +219,7 @@ interface SchemaLike {
 }
 
 const NUMERIC_DIM_TYPES = new Set(['Number', 'Int32', 'Mixed']);
+const PREVIEW_DIM_TYPES = new Set([...NUMERIC_DIM_TYPES, 'Double']);
 
 interface SchemaPathLike {
   instance?: string;
@@ -310,9 +311,9 @@ function checkRows(
       const type = schemaPath(rows, key)?.instance;
       if (
         (type === undefined && rows.pathType?.(key) === 'nested') ||
-        (type !== undefined && !NUMERIC_DIM_TYPES.has(type))
+        (type !== undefined && !PREVIEW_DIM_TYPES.has(type))
       ) {
-        missing.push(`${path}.${key} (Number, Int32 or Mixed)`);
+        missing.push(`${path}.${key} (Number, Double, Int32 or Mixed)`);
       }
     }
   }

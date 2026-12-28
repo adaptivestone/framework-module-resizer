@@ -14,8 +14,8 @@ use document arrays, arrays of `Mixed` or a `Mixed` field. Cleanup rows carry `i
 `resizer`, `pipeline`, `notBefore` (a date) and `ref`. Store locators in `Mixed` or
 declare fields matching the storage driver. Check a custom locator with an actual write
 and read because schema verification cannot infer the driver's keys or scalar type. If the
-preview schema declares `actualWidth` or `actualHeight`, use `Number`, `Int32` or `Mixed`.
-These optional paths may be absent in older schemas.
+preview schema declares `actualWidth` or `actualHeight`, use `Number`, `Double`, `Int32` or
+`Mixed`. These optional paths may be absent in older schemas.
 
 `loadMedia` returns `LoadedMedia | null`. Keep `previews: []` on a new record and preserve
 `resizeGenerations` when loading. An explicit `{}` means the stored generation is zero.

@@ -130,6 +130,16 @@ test('verification accepts the fragment, Mixed rows and nested locator schemas',
         { ...fragment.previews[0], actualWidth: mixed, actualHeight: Number },
       ],
     },
+    {
+      ...fragment,
+      previews: [
+        {
+          ...fragment.previews[0],
+          actualWidth: mongoose.Schema.Types.Double,
+          actualHeight: mongoose.Schema.Types.Int32,
+        },
+      ],
+    },
     { ...fragment, original, previews: [rows], resizeCleanup: [cleanup] },
     {
       original: { type: mixed },

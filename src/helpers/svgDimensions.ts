@@ -81,7 +81,9 @@ export function svgRasterSize(
     largestScale = 1,
   }: { pixelBudget: number; largestScale?: number },
 ): { width: number; height: number; density: number } | undefined {
-  let sideScale = SVG_MAX_SIDE / Math.max(width, height);
+  const isWhole = Number.isInteger(width) && Number.isInteger(height);
+  // Sharp's scale of a fractional side can be a little larger, since the header rounds that side.
+  let sideScale = SVG_MAX_SIDE / (Math.max(width, height) + (isWhole ? 0 : 1));
   let density = 72;
   if (sideScale < 1) {
     // Sharp cannot open such a source at its own size, so only here the density scales it.
@@ -94,13 +96,13 @@ export function svgRasterSize(
   );
   const wanted = Math.max(1, largestScale);
   let whole = wanted;
-  if (Number.isInteger(width) && Number.isInteger(height)) {
+  if (isWhole) {
     const steps = greatestCommonDivisor(width, height);
     // The epsilon keeps a float product such as 100 × 1.1 at 110, not 111.
     whole = Math.ceil(wanted * steps - 1e-6) / steps;
   }
   const scale = whole <= maxScale ? whole : Math.min(wanted, maxScale);
-  if (scale > 1 && !(Number.isInteger(width) && Number.isInteger(height))) {
+  if (scale > 1 && !isWhole) {
     // Sharp scales by a header in whole pixels, and only a denser one has the right proportions.
     density = Math.min(100_000, Math.floor(72 * scale));
   }

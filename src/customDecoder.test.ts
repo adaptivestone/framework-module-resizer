@@ -261,6 +261,53 @@ test('an enlarged sibling over the pixel budget leaves the other profiles of a v
   assert.ok(Math.abs(large.height / large.width - 10) < 0.05);
 });
 
+test('an enlarged sibling leaves an animated vector source within the pixel budget', async () => {
+  const boxes: number[][] = [];
+  class Animated extends TestPdfDecoder {
+    override async inspect(bytes: Buffer) {
+      const info = await super.inspect(bytes);
+      return { ...info, pages: 30, animated: true };
+    }
+    override async render(
+      ...[bytes, box, opts]: Parameters<SharpDecoder['render']>
+    ) {
+      boxes.push([box.width, box.height, opts.frames]);
+      const { data, info } = await super.render(bytes, box);
+      return {
+        data: Buffer.concat(Array.from({ length: opts.frames }, () => data)),
+        info: { ...info, frames: opts.frames },
+      };
+    }
+  }
+  const world = (hero: boolean) =>
+    profileWorld({
+      body: fakePdf(200, 200, red),
+      profiles: {
+        card: { mode: 'inside', width: 400, upscale: true, formats: ['webp'] },
+        ...(hero
+          ? {
+              hero: {
+                mode: 'inside',
+                width: 1400,
+                upscale: true,
+                formats: ['jpeg'],
+              },
+            }
+          : {}),
+      },
+      decoders: [new Animated()],
+      config: { ...config, animated: true },
+    });
+  const { images, doc } = await world(true);
+  assert.ok((await images.ensure('m', 'card')).ready);
+  assert.ok((await images.ensure('m', 'hero')).ready);
+  const [card, hero] = boxes;
+  assert.equal(card?.[2], 30);
+  // The box does not depend on what is requested.
+  assert.deepEqual(hero?.slice(0, 2), card?.slice(0, 2));
+  assert.equal(doc.previews?.length, 2);
+});
+
 test('an enlarged render that fails leaves the smaller profiles of its batch ready', async () => {
   class Heavy extends TestPdfDecoder {
     override async render(...args: Parameters<TestPdfDecoder['render']>) {
