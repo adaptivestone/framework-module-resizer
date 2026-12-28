@@ -603,8 +603,9 @@ async function gated<Q extends PlainTaskQueue = PlainTaskQueue>(
   return queued(Queue, { ...longBackoff, ...timing }, { gateOwner: 'g1' });
 }
 
-// A heartbeat every 200 ms; a running task holds its gate for 600 ms.
-const heartbeats = { leaseMs: 400 };
+// A heartbeat every 400 ms, which leaves a stalled machine as long to send it; a running task holds
+// its gate for 1200 ms.
+const heartbeats = { leaseMs: 800 };
 const heldFor = (locks: ClockLocks) =>
   (locks.entry(key)?.expiresAt ?? 0) - Date.now();
 
@@ -645,7 +646,7 @@ describe('a gate lock that lapsed', () => {
 });
 
 describe('a late answer never undoes the end of a task', () => {
-  // The gate bound is min(leaseMs, 30 s): 400 ms here; the heartbeat runs every 200 ms.
+  // The gate bound is min(leaseMs, 30 s): 800 ms here; the heartbeat runs every 400 ms.
   const gatedTask = (timing: object = {}) =>
     queued(
       PlainTaskQueue,
@@ -667,7 +668,7 @@ describe('a late answer never undoes the end of a task', () => {
       const call = calls;
       if (call === 2) {
         // The first heartbeat's extend is applied after the cooldown hold (past the bound).
-        await delay(600);
+        await delay(1200);
       }
       const held = await base.extend(...args);
       if (call === 2) {
@@ -685,7 +686,7 @@ describe('a late answer never undoes the end of a task', () => {
     const seen = await run(
       tasks,
       async () => {
-        await delay(300); // one heartbeat runs while the task does
+        await delay(600); // one heartbeat runs while the task does
         throw final();
       },
       status(tasks, 'dead'),
@@ -699,7 +700,7 @@ describe('a late answer never undoes the end of a task', () => {
     const lock = base.entry(key);
     assert.equal(lock?.owner, 'g1');
     const left = (lock?.expiresAt ?? 0) - Date.now();
-    // The cooldown, not the 600 ms the late heartbeat extend set.
+    // The cooldown, not the 1200 ms the late heartbeat extend set.
     assert.ok(left > 25_000 && left <= 30_000, `held for ${left} ms`);
   });
 
@@ -795,7 +796,7 @@ describe('a late answer never undoes the end of a task', () => {
     });
 
     // The first renewal is in flight when the handler resolves. It reports the lease lost 50 ms
-    // later, or the worker stops waiting for it at the gate bound (400 ms) first.
+    // later, or the worker stops waiting for it at the gate bound (800 ms) first.
     for (const [what, answers] of [
       ['reports the lease lost after the handler resolved', true],
       ['has not answered at the gate bound', false],
@@ -1461,7 +1462,7 @@ describe('side by side', { concurrency: true }, () => {
     });
 
     test('a task whose lease was lost before the shutdown is neither released nor failed', async () => {
-      const tasks = await queued(ReleasingTaskQueue, { leaseMs: 400 });
+      const tasks = await queued(ReleasingTaskQueue, heartbeats);
       // Another worker took the task over.
       tasks.renew = async () => {
         tasks.rows[0].token = 'another-worker';
@@ -1536,12 +1537,10 @@ describe('side by side', { concurrency: true }, () => {
     });
 
     test('a handler that ignores the stop is detached at the deadline: no queue, gate or renewal call and no event, then or later', async () => {
-      // A 200 ms heartbeat: renewals and gate extends go on while the grace runs.
-      const tasks = await queued(
-        ReleasingTaskQueue,
-        { leaseMs: 400 },
-        { gateOwner: 'g1' },
-      );
+      // A 400 ms heartbeat: renewals and gate extends go on while the grace runs.
+      const tasks = await queued(ReleasingTaskQueue, heartbeats, {
+        gateOwner: 'g1',
+      });
       const locks = clockLocks();
       const got: HandleOpts[] = [];
       const late: string[] = [];
@@ -1572,20 +1571,20 @@ describe('side by side', { concurrency: true }, () => {
           return finish.promise;
         },
         started,
-        { stopGraceMs: 300, ...gatedBy(locks) },
+        { stopGraceMs: 600, ...gatedBy(locks) },
       );
       assert.ok(seen.tookMs < 5000, `run() resolved after ${seen.tookMs} ms`);
       assert.equal(got[0].stop?.aborted, true);
       assert.equal(got[0].detached?.aborted, true);
       finish.resolve(); // the detached work ends after the deadline
-      await delay(300); // longer than a heartbeat
+      await delay(500); // longer than a heartbeat
       assert.deepEqual(late, []);
       assert.deepEqual(seen.events, []);
       assert.equal(tasks.rows[0].status, 'processing');
       assert.equal(tasks.rows[0].attempts, 1);
       assert.match(
         seen.warns.join('\n'),
-        /task task-1 was still running at the stop deadline \(stopGraceMs 300 ms\) — detached/,
+        /task task-1 was still running at the stop deadline \(stopGraceMs 600 ms\) — detached/,
       );
     });
 
@@ -1708,14 +1707,17 @@ describe('side by side', { concurrency: true }, () => {
         tasks,
         async () => {
           left.push(heldFor(locks));
-          await delay(750); // past the first hold (600 ms): only heartbeats keep it
+          await delay(1500); // past the first hold (1200 ms): only heartbeats keep it
           left.push(heldFor(locks));
         },
         status(tasks, 'completed'),
         gatedBy(locks),
       );
-      assert.ok(left[0] <= 600, `held for ${left[0]} ms when the task started`);
-      assert.ok(left[1] > 0, `held for ${left[1]} ms after 750 ms`);
+      assert.ok(
+        left[0] <= 1200,
+        `held for ${left[0]} ms when the task started`,
+      );
+      assert.ok(left[1] > 0, `held for ${left[1]} ms after 1500 ms`);
       assert.equal(locks.entry(key), undefined, 'released on completion');
     });
 
@@ -1800,7 +1802,7 @@ describe('side by side', { concurrency: true }, () => {
           if (task.mediaId === 'm2') {
             throw final();
           }
-          await delay(300); // past a heartbeat
+          await delay(600); // past a heartbeat
         },
         status(tasks, 'dead', 1),
         gatedBy(locks),
@@ -1876,7 +1878,7 @@ describe('side by side', { concurrency: true }, () => {
     }
 
     test('a slow lock store gets one heartbeat extend at a time, and the release follows the task', async () => {
-      // Each extend takes longer than a heartbeat (200 ms), and less than the gate bound (400 ms).
+      // Each extend takes longer than a heartbeat (400 ms), and less than the gate bound (800 ms).
       const base = clockLocks();
       let extends_ = 0;
       let pending = 0;
@@ -1888,22 +1890,22 @@ describe('side by side', { concurrency: true }, () => {
           pending += 1;
           most = Math.max(most, pending);
           const held = await base.extend(...args);
-          await delay(300);
+          await delay(600);
           pending -= 1;
           return held;
         },
         release: base.release,
       };
-      const tasks = await gated(slow, heartbeats);
+      const tasks = await gated(slow, { ...heartbeats, taskTimeoutMs: 60_000 });
       await run(
         tasks,
-        () => delay(1200),
+        () => delay(2400),
         status(tasks, 'completed'),
         gatedBy(slow),
       );
       assert.equal(most, 1, 'one extend at a time');
-      // The extends run one after another: 1 + 1200 / 300 = 5 at most. One queued per heartbeat
-      // would make about 1 + 1200 / 200 = 7.
+      // The extends run one after another: 1 + 2400 / 600 = 5 at most. One queued per heartbeat
+      // would make about 1 + 2400 / 400 = 7.
       assert.ok(extends_ >= 2 && extends_ <= 5, `${extends_} extends`);
       assert.equal(base.entry(key), undefined, 'released');
     });
@@ -1917,8 +1919,8 @@ describe('side by side', { concurrency: true }, () => {
     });
 
     test('each task completes about one bound after its handler, and the loop keeps consuming', async () => {
-      // The gate bound is min(leaseMs, 30 s): 600 ms here.
-      const leaseMs = 600;
+      // The gate bound is min(leaseMs, 30 s): 1 s here.
+      const leaseMs = 1000;
       const tasks = await queued(
         PlainTaskQueue,
         { leaseMs },
@@ -1980,7 +1982,7 @@ describe('side by side', { concurrency: true }, () => {
     });
 
     test('run() resolves within one bound after the shutdown', async () => {
-      const leaseMs = 600;
+      const leaseMs = 1000;
       const tasks = await queued(
         ReleasingTaskQueue,
         { leaseMs },
