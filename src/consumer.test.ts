@@ -1316,6 +1316,27 @@ test('a deadline past the longest timer still waits', async () => {
   assert.equal(first, 'waiting');
 });
 
+// Outside the group below: it blocks the event loop.
+test('a lease that ran out while the handler blocked the event loop is lost: the task is not completed', async () => {
+  const tasks = await queued(MemoryTaskQueue, { leaseMs: 100 });
+  let completed = 0;
+  tasks.complete = async () => {
+    completed++;
+    return true;
+  };
+  const seen = await run(
+    tasks,
+    async () => {
+      const until = performance.now() + 150;
+      while (performance.now() < until); // no timer can fire
+    },
+    ({ warns, events }) => warns.length > 0 || events.length > 0,
+  );
+  assert.equal(completed, 0);
+  assert.deepEqual(seen.events, []);
+  assert.match(seen.warns[0], /task task-1 lost its lease/);
+});
+
 // These groups mostly wait, count no timers and mock no clock or console, so they run at one time.
 describe('side by side', { concurrency: true }, () => {
   describe('Consumer shutdown', () => {

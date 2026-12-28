@@ -741,7 +741,6 @@ export class Consumer {
         if (!leaseLost) {
           return false;
         }
-        taskController.abort();
         const failure =
           handlerError === undefined ? '' : `: ${causeText(handlerError)}`;
         logNeverThrow(
