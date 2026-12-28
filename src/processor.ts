@@ -13,6 +13,7 @@ import {
 import type {
   DecodeBox,
   Raster,
+  RasterSizing,
   RenderOptions,
   SourceDecoder,
   SourceInfo,
@@ -1277,33 +1278,43 @@ export class Processor {
       (size.width > Math.max(1, Math.round(info.width)) ||
         size.height > Math.max(1, Math.round(info.height)));
 
-    // Every sampling pass must be stable across request subsets and cache hits.
+    // The raw pixels a preview made from a decode of `box` holds, and the most it may hold.
+    const memoryLimit = limits.previewMemoryBytes ?? Number.POSITIVE_INFINITY;
+    const memoryIn = (plan: VariantPlan, box: DecodeBox) =>
+      previewMemory(plan, box, steps.length > 0);
+    const boxOf = (
+      from: SourceInfo,
+      sharing: readonly VariantPlan[],
+      atLeastOwnSize: boolean,
+    ) =>
+      decodeBox(from, sharing, {
+        atLeastOwnSize,
+        pixelBudget: Math.floor(
+          Math.min(limits.sourcePixels, limits.inputPixels) /
+            framesToDecode(sharing),
+        ),
+      });
+    // Every sampling pass must be stable across request subsets and cache hits. So the box comes
+    // from all the profiles of the pipeline, apart from those that are over the memory limit.
     // Raster beforeSteps see the full source. Size their reduction from the step
     // result, since a crop can change which profile needs the largest scale.
     const pipelineBox = (
-      source: SourceInfo,
+      from: SourceInfo,
       atLeastOwnSize: boolean,
+      memoryOf: (plan: VariantPlan) => number,
       ofEnlarged = false,
-    ) => {
-      const siblings = planVariants(
-        source,
-        catalog.forDecode(pipelineName),
-        rules,
-      ).filter((plan) => enlarged(plan) === ofEnlarged);
-      const budget = Math.min(limits.sourcePixels, limits.inputPixels);
-      return decodeBox(source, siblings, {
+    ) =>
+      boxOf(
+        from,
+        catalog
+          .forDecode(pipelineName)
+          .flatMap((variant) => planVariants(from, [variant], rules))
+          .filter(
+            (plan) =>
+              enlarged(plan) === ofEnlarged && memoryOf(plan) <= memoryLimit,
+          ),
         atLeastOwnSize,
-        // The frames any of them may ask for, so that the box is the same for every request.
-        pixelBudget: Math.floor(budget / framesToDecode(siblings)),
-      });
-    };
-    // Resampling a GIF stack in the decoder can change the first frame when more
-    // pages are requested. Let renderSize resize each budgeted frame separately.
-    const boxFor = (pass: readonly VariantPlan[]) =>
-      !info.vector &&
-      (beforeSteps.length > 0 || (rules.animate && info.animated))
-        ? { width: info.width, height: info.height }
-        : pipelineBox(info, beforeSteps.length > 0, pass.some(enlarged));
+      );
     const variantFailed = (
       plan: VariantPlan,
       err: unknown,
@@ -1332,15 +1343,11 @@ export class Processor {
         errorCodeLabel(failure),
       );
     };
-    const memoryLimit = limits.previewMemoryBytes;
     /** Fails each pending variant that needs more raw pixels than the limit, and plans the rest. */
     const refuseOverLimit = (
       from: SourceInfo,
       memoryOf: (plan: VariantPlan) => number,
     ) => {
-      if (memoryLimit === undefined) {
-        return;
-      }
       const started = performance.now();
       pending = pending.filter((variant) => {
         // Planned on its own: beside an animated format of its size a still counts as animated.
@@ -1358,41 +1365,80 @@ export class Processor {
       });
       plans = planVariants(from, pending, rules);
     };
-    const { decoder } = source;
-    refuseOverLimit(info, (plan) => {
-      const box = boxFor([plan]);
+    const hasBeforeSteps = beforeSteps.length > 0;
+    // Resampling a GIF stack in the decoder can change the first frame when more
+    // pages are requested. Let renderSize resize each budgeted frame separately.
+    const wholeSource =
+      !info.vector && (hasBeforeSteps || (rules.animate && info.animated))
+        ? { width: info.width, height: info.height }
+        : undefined;
+    const decoder: SourceDecoder & Partial<RasterSizing> = source.decoder;
+    const decodeMemory = (plan: VariantPlan, box: DecodeBox) => {
       const decoded = decoder.rasterSize?.(box, info, limits) ?? box;
       // The beforeSteps hold a second copy, and decide the size the previews are made from.
-      return beforeSteps.length > 0
+      return hasBeforeSteps
         ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height
-        : previewMemory(plan, decoded, steps.length > 0);
-    });
+        : memoryIn(plan, decoded);
+    };
+    const ownBox = (plan: VariantPlan) =>
+      wholeSource ?? boxOf(info, [plan], hasBeforeSteps);
+    const ownMemory = (plan: VariantPlan) => decodeMemory(plan, ownBox(plan));
+    refuseOverLimit(info, ownMemory);
     if (pending.length === 0) {
       return await measuredOnly();
     }
-    const passes = [
-      plans.filter((plan) => !enlarged(plan)),
-      plans.filter(enlarged),
-    ].filter((pass) => pass.length > 0);
-    const decode = (loaded: LoadedSource, pass: readonly VariantPlan[]) =>
+    // The outputs that share one decode. Within the memory limit that is every output of a kind.
+    // Otherwise a preview that does not fit beside the shared raster has a decode of its own, and a
+    // still does not wait beside the frames of an animation.
+    let passes: { box: DecodeBox; plans: VariantPlan[] }[] = [];
+    for (const kind of [false, true]) {
+      const members = plans.filter((plan) => enlarged(plan) === kind);
+      if (members.length === 0) {
+        continue;
+      }
+      const shared =
+        wholeSource ?? pipelineBox(info, hasBeforeSteps, ownMemory, kind);
+      const groups = new Map<
+        string,
+        { box: DecodeBox; plans: VariantPlan[] }
+      >();
+      for (const plan of members) {
+        const box =
+          decodeMemory(plan, shared) <= memoryLimit ? shared : ownBox(plan);
+        const frames =
+          memoryLimit === Number.POSITIVE_INFINITY ? 0 : plan.size.frames;
+        const key = `${box.width}x${box.height}x${frames ?? 1}`;
+        const group = groups.get(key);
+        if (group) {
+          group.plans.push(plan);
+        } else {
+          groups.set(key, { box, plans: [plan] });
+        }
+      }
+      passes.push(...groups.values());
+    }
+    const decode = (
+      loaded: LoadedSource,
+      pass: { box: DecodeBox; plans: readonly VariantPlan[] },
+    ) =>
       decodeSource(
         loaded,
-        boxFor(pass),
+        pass.box,
         {
           limits,
           signal,
           source: info,
-          frames: framesToDecode(pass),
+          frames: framesToDecode(pass.plans),
         },
         mediaId,
       );
-    let raster: Raster | undefined = await decode(source, passes[0] ?? plans);
+    let raster: Raster | undefined = await decode(source, passes[0]);
     if (passes.length < 2) {
       // The encoded original is not read again: drop it before the pixel work.
       source = undefined;
     }
 
-    if (beforeSteps.length > 0) {
+    if (hasBeforeSteps) {
       const rendered = {
         width: raster.info.width,
         height: raster.info.height,
@@ -1432,9 +1478,16 @@ export class Processor {
         plans = planVariants(planned, pending, rules);
       }
       // Vectors already use the pipeline's raster size. Keep their full step result.
-      const box = info.vector ? { width, height } : pipelineBox(planned, false);
+      const alone = (plan: VariantPlan) =>
+        memoryIn(
+          plan,
+          info.vector ? { width, height } : boxOf(planned, [plan], false),
+        );
+      const box = info.vector
+        ? { width, height }
+        : pipelineBox(planned, false, alone);
       refuseOverLimit(planned, (plan) =>
-        previewMemory(plan, box, steps.length > 0),
+        Math.max(alone(plan), memoryIn(plan, box)),
       );
       if (pending.length === 0) {
         return await measuredOnly();
@@ -1442,6 +1495,8 @@ export class Processor {
       if (!info.vector) {
         raster = await reduceToBox(raster, box, engine, engineOptions);
       }
+      // The beforeSteps run once, so there is one raster for all.
+      passes = [{ box, plans }];
     }
 
     const encodeOptions = {
@@ -1517,8 +1572,7 @@ export class Processor {
           pixelBudget: Math.min(
             limits.sourcePixels,
             limits.inputPixels,
-            (memoryLimit ?? Number.POSITIVE_INFINITY) / RAW_PIXEL_BYTES -
-              sized.sourcePixels,
+            memoryLimit / RAW_PIXEL_BYTES - sized.sourcePixels,
           ),
           steps: steps.length > 0,
           signal,
@@ -1531,25 +1585,29 @@ export class Processor {
     // pass, the persist and the observers below do not keep the pixels alive.
     const sizedOf = (pass: readonly VariantPlan[], pixels: Raster) =>
       new SizedRasters(pixels, pass, engine, engineOptions);
-    // The beforeSteps may have planned anew, and then there is one pass.
-    const [first = plans, second] = splits ? passes : [plans];
-    const sized = sizedOf(first, raster);
+    const [first, ...others] = passes;
+    const sized = sizedOf(first.plans, raster);
     raster = undefined;
-    await renderPass(first, sized);
-    if (second && source && !signal?.aborted) {
+    await renderPass(first.plans, sized);
+    for (const pass of others) {
+      if (!source || signal?.aborted) {
+        break;
+      }
       const started = performance.now();
-      let enlargedSized: SizedRasters | undefined;
+      let next: SizedRasters | undefined;
       try {
-        enlargedSized = sizedOf(second, await decode(source, second));
+        next = sizedOf(pass.plans, await decode(source, pass));
       } catch (err) {
-        // The first pass is rendered: keep it, and report only the enlarged outputs as failed.
-        for (const plan of second) {
+        // What is rendered stays: report only the outputs of this decode as failed.
+        for (const plan of pass.plans) {
           variantFailed(plan, err, started);
         }
       }
-      source = undefined;
-      if (enlargedSized) {
-        await renderPass(second, enlargedSized);
+      if (pass === others.at(-1)) {
+        source = undefined;
+      }
+      if (next) {
+        await renderPass(pass.plans, next);
       }
     }
     // The rows in request order, whatever order the pool finished them in.

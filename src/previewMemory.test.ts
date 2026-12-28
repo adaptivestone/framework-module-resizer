@@ -151,18 +151,25 @@ async function assertNeeds(
 
 test('limits.previewMemoryBytes counts the copies that pipeline steps hold', async () => {
   const step = (raster: Raster) => raster;
-  const cases: [Pipeline, number, number][] = [
-    [{ beforeSteps: [step] }, 50, 4 * 2 * 100 * 100],
-    [{ steps: [step] }, 50, 4 * (100 * 100 + 3 * 50 * 50)],
-    [{ steps: [step] }, 100, 4 * (100 * 100 + 2 * 100 * 100)],
+  const inside = (width: number) =>
+    ({ mode: 'inside', width, formats: ['jpeg'] }) as const;
+  // Cropped from a 50×50 decode, so the preview is a raster of its own.
+  const cropped = {
+    mode: 'cover',
+    width: 50,
+    height: 25,
+    formats: ['jpeg'],
+  } as const;
+  const cases: [Pipeline, ProfileCatalog[string], number][] = [
+    [{ beforeSteps: [step] }, inside(50), 4 * 2 * 100 * 100],
+    [{}, cropped, 4 * (50 * 50 + 50 * 25)],
+    [{ steps: [step] }, cropped, 4 * (50 * 50 + 3 * 50 * 25)],
+    [{ steps: [step] }, inside(100), 4 * (100 * 100 + 2 * 100 * 100)],
   ];
-  for (const [pipeline, width, needed] of cases) {
+  for (const [pipeline, profile, needed] of cases) {
     await assertNeeds(needed, 'p', {
       body: await png(100, 100),
-      profiles: {
-        p: { mode: 'inside', width, formats: ['jpeg'] },
-        own: { mode: 'inside', width: 100, formats: ['jpeg'] },
-      },
+      profiles: { p: profile },
       pipelines: { default: pipeline },
     });
   }
@@ -223,6 +230,97 @@ test('limits.previewMemoryBytes refuses an enlarged SVG and keeps the smaller pr
     refused,
     ['created'],
   ]);
+});
+
+test('a profile over limits.previewMemoryBytes does not take the lighter ones of its pipeline down', async () => {
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>',
+  );
+  const up = (width: number) =>
+    ({ mode: 'inside', width, upscale: true, formats: ['jpeg'] }) as const;
+  const step = (raster: Raster) => raster;
+  const cases: [Buffer, ProfileCatalog, number, Pipeline][] = [
+    [
+      await png(400, 300),
+      {
+        light: { mode: 'cover', width: 36, height: 27, formats: ['jpeg'] },
+        heavy: { mode: 'inside', width: 300, formats: ['jpeg'] },
+      },
+      100_000,
+      {},
+    ],
+    [svg, { light: up(200), heavy: up(400) }, 200_000, {}],
+    [svg, { light: up(200), heavy: up(400) }, 400_000, { beforeSteps: [step] }],
+    [
+      await png(100, 100),
+      { light: up(50), heavy: up(1000) },
+      100_000,
+      { beforeSteps: [step] },
+    ],
+  ];
+  for (const [body, catalog, previewMemoryBytes, pipeline] of cases) {
+    const make = () =>
+      profileWorld({
+        body,
+        profiles: catalog,
+        pipelines: { default: pipeline },
+        config: { limits: { previewMemoryBytes } },
+      });
+    assert.deepEqual(await outcomes(await make(), ['light', 'heavy']), [
+      ['created'],
+      refused,
+    ]);
+    assert.deepEqual(await outcomes(await make(), ['light']), [['created']]);
+  }
+});
+
+test('a preview that does not fit beside the shared raster is decoded on its own', async () => {
+  // The gallery is the shared 300×225 raster itself, so it needs no pixels of its own.
+  const boxes: number[] = [];
+  class BoxDecoder extends SharpDecoder {
+    override render(bytes: Buffer, box: DecodeBox, opts: RenderOptions) {
+      boxes.push(box.width);
+      return super.render(bytes, box, opts);
+    }
+  }
+  const world = await profileWorld({
+    body: await png(400, 300),
+    profiles: {
+      card: { mode: 'cover', width: 36, height: 27, formats: ['jpeg'] },
+      gallery: { mode: 'inside', width: 300, formats: ['jpeg'] },
+    },
+    decoders: [new BoxDecoder()],
+    config: { limits: { previewMemoryBytes: 4 * 300 * 225 } },
+  });
+  boxes.length = 0;
+  assert.deepEqual(await outcomes(world, ['card', 'gallery']), [
+    ['created'],
+    ['created'],
+  ]);
+  assert.deepEqual(boxes, [36, 300]);
+});
+
+test('a large still does not wait in memory beside the frames of an animation', async () => {
+  const decoded = async (previewMemoryBytes?: number) => {
+    const decoder = new CountingDecoder();
+    const world = await profileWorld({
+      body: gif,
+      profiles: {
+        moving: profiles.moving,
+        large: { mode: 'inside', width: 300, upscale: true, formats: ['jpeg'] },
+      },
+      decoders: [decoder],
+      config: { animated: true, limits: { previewMemoryBytes } },
+    });
+    decoder.frames.length = 0;
+    assert.deepEqual(await outcomes(world, ['moving', 'large']), [
+      ['created'],
+      ['created'],
+    ]);
+    return decoder.frames;
+  };
+  assert.deepEqual(await decoded(), [FRAMES]);
+  assert.deepEqual(await decoded(MOVING_BYTES), [FRAMES, 1]);
 });
 
 test('previews that need more than limits.previewMemoryBytes together render in turn', async () => {

@@ -95,16 +95,18 @@ export abstract class SourceDecoder {
     opts: RenderOptions,
   ): Promise<Raster>;
 
-  /**
-   * Optional: the size `render` returns for this box, when that is not the box itself.
-   * `limits.previewMemoryBytes` counts it before anything is rendered.
-   */
-  rasterSize?(
+  /** Optional startup check: throw when the decoder cannot work (e.g. a missing engine). */
+  verify?(): void | Promise<void>;
+}
+
+/**
+ * Internal, for the built-in SVG decoder: the size `render` returns when it is not the box. It is
+ * not exported to hosts.
+ */
+export interface RasterSizing {
+  rasterSize(
     box: DecodeBox,
     source: SourceInfo,
     limits: ResizeLimits,
   ): DecodeBox;
-
-  /** Optional startup check: throw when the decoder cannot work (e.g. a missing engine). */
-  verify?(): void | Promise<void>;
 }

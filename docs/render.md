@@ -99,17 +99,19 @@ about 197 MB. The size of the decoded source depends on its kind:
 - With `animated: true` an animated source is decoded at its own size, on a pipeline without
   `steps`. So is any source with `beforeSteps`.
 - An SVG is drawn at its own size or larger, even for a small preview.
-- Any other photo is decoded near the size of the largest profile on its pipeline.
+- Any other photo is decoded near the size of the largest profile on its pipeline that is within the
+  limit. A preview that does not fit beside that raster is decoded on its own.
 
 A preview of exactly the decoded size needs no pixels of its own. Pipeline steps hold copies. The
 `steps` add an input and a result of the preview's size. With `beforeSteps` the decoded source
 counts twice. Each preview is then checked after them, from the size they return. What a step
-allocates or returns is not counted itself.
+allocates or returns is not counted itself. The previews after `beforeSteps` share one raster, so
+next to a large profile a preview can need more than it would alone.
 
 A preview over the limit fails with `RESIZE_SOURCE_TOO_LARGE` and is not retried. The others are
 still made, so a JPEG of a refused animation is stored. The frame count is the one left after
 `limits.animationFrames` and the pixel budget. Previews that would need more than the limit together
-render in turn.
+render in turn, and a still is decoded apart from an animation.
 
 The limit covers raw pixels, not the whole process. Encoders need memory of their own, and it
 depends on the format. In our measurements an animated WebP took up to a quarter more than the

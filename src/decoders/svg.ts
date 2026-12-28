@@ -7,6 +7,7 @@ import sharp, { type Metadata } from 'sharp';
 import {
   type DecodeBox,
   type Raster,
+  type RasterSizing,
   type RenderOptions,
   SourceDecoder,
   type SourceInfo,
@@ -39,7 +40,7 @@ function rasterSizeFor(
   return size;
 }
 
-export class SvgDecoder extends SourceDecoder {
+export class SvgDecoder extends SourceDecoder implements RasterSizing {
   readonly formats = Object.freeze(['svg'] as const);
 
   async inspect(bytes: Buffer, limits: ResizeLimits): Promise<SourceInfo> {
@@ -92,7 +93,7 @@ export class SvgDecoder extends SourceDecoder {
   }
 
   /** Never below the natural size, and rounded up to whole pixels when it is enlarged. */
-  override rasterSize(
+  rasterSize(
     box: DecodeBox,
     source: SourceInfo,
     limits: ResizeLimits,
