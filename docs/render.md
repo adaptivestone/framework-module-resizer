@@ -96,14 +96,15 @@ renderer predicts it from the header, before it decodes a pixel:
 A 160×160 animated preview of a 1000×1000 GIF with 48 frames needs 4 × 48 × (1,000,000 + 25,600),
 about 197 MB. The size of the decoded source depends on its kind:
 
-- With `animated: true` an animated source is decoded at its own size. So is any source with
-  `beforeSteps`.
+- With `animated: true` an animated source is decoded at its own size, on a pipeline without
+  `steps`. So is any source with `beforeSteps`.
 - An SVG is drawn at its own size or larger, even for a small preview.
 - Any other photo is decoded near the size of the largest profile on its pipeline.
 
 A preview of exactly the decoded size needs no pixels of its own. Pipeline steps hold copies. The
 `steps` add an input and a result of the preview's size. With `beforeSteps` the decoded source
-counts twice, and each preview is checked after them, on the size they return.
+counts twice. Each preview is then checked after them, from the size they return. What a step
+allocates or returns is not counted itself.
 
 A preview over the limit fails with `RESIZE_SOURCE_TOO_LARGE` and is not retried. The others are
 still made, so a JPEG of a refused animation is stored. The frame count is the one left after
@@ -112,7 +113,7 @@ render in turn.
 
 The limit covers raw pixels, not the whole process. Encoders need memory of their own, and it
 depends on the format. In our measurements an animated WebP took up to a quarter more than the
-prediction. A 4000-pixel photo took about 150 MB as JPEG or WebP and 440 MB as AVIF, for a
+prediction. A 4000-pixel photo took up to 160 MB as JPEG or WebP and 440 MB as AVIF, for a
 prediction of 43 MB. Leave room for that, for the original's bytes, and for each task or inline
 `ensure()` that runs at the same time.
 

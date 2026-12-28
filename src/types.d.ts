@@ -279,7 +279,7 @@ export interface ResizeLimits {
   sourceBytes: number; // default 268_435_456 — largest original a worker or adoptOriginal() reads into memory
   resultDimension: number; // default 5000 — cap on each output dimension
   animationFrames: number; // default 64 — cap decoded frames (animation-bomb guard)
-  previewMemoryBytes?: number; // no default — a preview predicted to hold more raw pixels than this is refused before the decode with RESIZE_SOURCE_TOO_LARGE; not signed
+  previewMemoryBytes?: number; // no default — a preview predicted to hold more raw pixels than this is refused with RESIZE_SOURCE_TOO_LARGE, before the decode unless beforeSteps decide its size; not signed
   processingTimeoutSeconds: number; // default 30, at most 3600 — timeout per decode, resize and encode operation, also on a variantStep's rasterToSharp chain from a raster the module handed over or made from one through sharpToRaster (one read back from a .clone() has none)
   failOn: ResizeFailOn; // default 'error' — a source refused at this level is RESIZE_SOURCE_DAMAGED; not signed
 }
