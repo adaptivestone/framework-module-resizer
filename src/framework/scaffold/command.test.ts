@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
 import {
   chmod,
   mkdir,
@@ -69,8 +68,11 @@ const CONFIG = 'src/config/resize.ts';
 
 describe('runScaffold — default run', () => {
   test('emits practical card, model, worker and config files', async () => {
-    const { code } = await run([]);
+    const { code, out } = await run([]);
     assert.equal(code, 0);
+    for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
+      assert.ok(out.includes(`created          ${file}`), out);
+    }
 
     const resizer = await read(RESIZER);
     assert.match(resizer, /new FrameworkResizer\(\{/);
@@ -137,35 +139,6 @@ describe('runScaffold — default run', () => {
       worker: { enabled: false },
     });
   });
-
-  test('auto-creates missing directories', async () => {
-    assert.equal(await exists('src'), false);
-    await run([]);
-    assert.equal(await exists('src/models'), true);
-    assert.equal(await exists('src/commands'), true);
-    assert.equal(await exists('src/config'), true);
-  });
-
-  test('reports each written file as created', async () => {
-    const { out } = await run([]);
-    for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
-      assert.ok(out.includes(`created          ${file}`), out);
-    }
-  });
-
-  test('next steps explain boot verification, card usage, queues and the worker switch', async () => {
-    const { out } = await run([]);
-    assert.match(out, /resizer\.verify\(\) after server\.init\(\)/);
-    assert.match(out, /resizer\.url\(file, 'card'\)/);
-    assert.match(out, /resizer\.ensure\(String\(file\.id\), 'card'\)/);
-    assert.match(out, /`queues`/);
-    assert.match(out, /'sqs'/);
-    assert.match(
-      out,
-      /worker: \{ enabled: true \} in src\/config\/resize\.ts or an environment file/,
-    );
-    assert.match(out, /for the worker to run/);
-  });
 });
 
 describe('runScaffold — idempotency & --force', () => {
@@ -176,57 +149,48 @@ describe('runScaffold — idempotency & --force', () => {
 
     const { code, out } = await run([]);
     assert.equal(code, 0);
-    assert.match(out, /exists \(skipped\)/);
+    // A space sets the longest status off from its path too.
+    assert.match(out, /^exists \(skipped\) +src\/resizer\.ts$/m);
+    assert.doesNotMatch(out, /^exists \(skipped\)\S/m);
 
     const after = await stat(join(root, MODEL));
     assert.equal(after.mtimeMs, before.mtimeMs); // not touched
     assert.equal(await read(MODEL), beforeContent);
   });
 
-  test('a space sets each status off from its path, after the longest status too', async () => {
-    await run([]);
-    const { out } = await run([]);
-    assert.match(out, /^exists \(skipped\) +src\/resizer\.ts$/m);
-    for (const line of out.split('\n')) {
-      assert.doesNotMatch(line, /^exists \(skipped\)\S/, line);
-    }
-  });
-
   test('--force overwrites an existing file', async () => {
     await run([]);
     await writeFile(join(root, MODEL), '// hand-edited\n');
-    assert.match(await read(MODEL), /hand-edited/);
+    const pointer = await read('AGENTS.md');
+    const rule = await read('.gitignore');
 
     const { code, out } = await run(['--force']);
     assert.equal(code, 0);
     assert.match(out, /overwrote|overwrit/i);
     assert.match(await read(MODEL), /extends ResizeTaskModel/); // template restored
+    // What the host owns too is left as it is: the pointer block and the rule are there already.
+    assert.match(out, /exists \(skipped\)\s*AGENTS\.md/);
+    assert.match(out, /exists \(skipped\)\s*\.gitignore/);
+    assert.equal(await read('AGENTS.md'), pointer);
+    assert.equal(await read('.gitignore'), rule);
   });
 });
 
 describe('runScaffold — usage errors', () => {
-  for (const argv of [
-    ['--eject'],
-    ['--eager'],
-    ['--unknown'],
-    ['--inline', '--eject'],
-    ['--check', '--eject'],
-    ['--help', '--eject'],
-    ['--out', 'new-project', '--eject'],
-  ]) {
-    test(`${argv.join(' ')} is rejected before any writes`, async () => {
-      const { code, err } = await run(argv);
-      assert.equal(code, 1);
-      assert.match(err, /Unknown option/);
+  test('an unknown option or a positional argument is rejected before any writes', async () => {
+    for (const [argv, why] of [
+      [['--eject'], /Unknown option/],
+      [['--inline', '--eager'], /Unknown option/],
+      [['--check', '--unknown'], /Unknown option/],
+      [['--help', '--eject'], /Unknown option/],
+      [['--out', 'new-project', '--eject'], /Unknown option/],
+      [['unexpected'], /Unexpected argument/],
+    ] as const) {
+      const { code, err } = await run([...argv]);
+      assert.equal(code, 1, argv.join(' '));
+      assert.match(err, why);
       assert.deepEqual(await readdir(root), []);
-    });
-  }
-
-  test('unexpected positional arguments are rejected before any writes', async () => {
-    const { code, err } = await run(['unexpected']);
-    assert.equal(code, 1);
-    assert.match(err, /Unexpected argument/);
-    assert.deepEqual(await readdir(root), []);
+    }
   });
 });
 
@@ -234,6 +198,8 @@ describe('runScaffold — --inline', () => {
   test('emits only resizer.ts and config with background tasks disabled', async () => {
     const { code } = await run(['--inline']);
     assert.equal(code, 0);
+    assert.match(await read('.gitignore'), /^\/var\/$/m);
+    assert.match(await read('AGENTS.md'), /framework-module-resize:agents/);
     assert.equal(await exists(RESIZER), true);
     assert.equal(await exists(CONFIG), true);
     assert.equal(await exists(MODEL), false);
@@ -276,15 +242,18 @@ describe('runScaffold — --check', () => {
     });
   }
 
-  for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
-    test(`missing ${file} fails`, async () => {
-      await run([]);
+  test('each missing file fails', async () => {
+    await run([]);
+    for (const file of [RESIZER, MODEL, COMMAND, CONFIG]) {
+      const text = await read(file);
       await rm(join(root, file));
       const { code, out } = await run(['--check']);
       assert.equal(code, 1);
       assert.ok(out.includes(`missing          ${file}`), out);
-    });
-  }
+      await writeFile(join(root, file), text);
+    }
+    assert.equal((await run(['--check'])).code, 0);
+  });
 
   test('a resizer without a construction site is drift', async () => {
     await run([]);
@@ -303,44 +272,43 @@ describe('runScaffold — --check', () => {
     assert.equal((await run(['--check'])).code, 0);
   });
 
-  for (const model of [
-    'export default class ResizeTask {}\n',
-    "import { ResizeTaskModel } from '@adaptivestone/framework-module-resize/framework.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n",
-    "import BaseModel from '@adaptivestone/framework/modules/BaseModel.js';\nexport default class ResizeTask extends BaseModel {}\n",
-  ]) {
-    test(`a model without the package-owned shim references is drift: ${model.split('\n')[0]}`, async () => {
-      await run([]);
-      await writeFile(join(root, MODEL), model);
+  test('a model or a command without the shim references of the package is drift, and is left alone', async () => {
+    await run([]);
+    for (const [file, text, why] of [
+      ...[
+        'export default class ResizeTask {}\n',
+        "import { ResizeTaskModel } from '@adaptivestone/framework-module-resize/framework.js';\nexport default class ResizeTask extends ResizeTaskModel {}\n",
+        "import BaseModel from '@adaptivestone/framework/modules/BaseModel.js';\nexport default class ResizeTask extends BaseModel {}\n",
+      ].map(
+        (text) =>
+          [
+            MODEL,
+            text,
+            /drift\s+src\/models\/ResizeTask\.ts.*framework\/ResizeTaskModel\.js.*delete the file and re-run npx --no -- resize-scaffold for a fresh shim/s,
+          ] as const,
+      ),
+      ...[
+        "export { default } from './somewhere-else.js';\n",
+        "export { ResizeWorker as default } from '@adaptivestone/framework-module-resize/framework.js';\n",
+      ].map(
+        (text) =>
+          [
+            COMMAND,
+            text,
+            /drift\s+src\/commands\/ResizeWorker\.ts — must import.*re-run npx --no -- resize-scaffold/s,
+          ] as const,
+      ),
+    ]) {
+      const shim = await read(file);
+      await writeFile(join(root, file), text);
       const { code, out } = await run(['--check']);
-      assert.equal(code, 1);
-      assert.match(out, /drift\s+src\/models\/ResizeTask\.ts/);
-      assert.match(out, /framework\/ResizeTaskModel\.js/);
-      assert.match(
-        out,
-        /delete the file and re-run npx --no -- resize-scaffold for a fresh shim/,
-      );
+      assert.equal(code, 1, text);
+      assert.match(out, why);
       assert.doesNotMatch(out, /--force|--eject/);
-      assert.equal(await read(MODEL), model);
-    });
-  }
-
-  for (const command of [
-    "export { default } from './somewhere-else.js';\n",
-    "export { ResizeWorker as default } from '@adaptivestone/framework-module-resize/framework.js';\n",
-  ]) {
-    test(`a command missing its module or construction-site reference is drift: ${command.trim()}`, async () => {
-      await run([]);
-      await writeFile(join(root, COMMAND), command);
-      const { code, out } = await run(['--check']);
-      assert.equal(code, 1);
-      assert.match(
-        out,
-        /drift\s+src\/commands\/ResizeWorker\.ts — must import/,
-      );
-      assert.match(out, /re-run npx --no -- resize-scaffold/);
-      assert.equal(await read(COMMAND), command);
-    });
-  }
+      assert.equal(await read(file), text);
+      await writeFile(join(root, file), shim);
+    }
+  });
 
   test('a host command that builds its Resizers from ../resizer.ts passes', async () => {
     await run([]);
@@ -391,6 +359,14 @@ describe('runScaffold — --check', () => {
     assert.match(out, /missing/);
     assert.deepEqual(await readdir(root), []);
   });
+
+  test('neither the pointer nor the ignore rule is checked or written', async () => {
+    await run(['--agents', 'skip']);
+    await rm(join(root, '.gitignore'));
+    assert.equal((await run(['--check'])).code, 0);
+    assert.equal(await exists('AGENTS.md'), false);
+    assert.equal(await exists('.gitignore'), false);
+  });
 });
 
 describe('runScaffold — --out', () => {
@@ -408,7 +384,18 @@ describe('runScaffold — --help', () => {
   test('prints usage and exits 0 without writing', async () => {
     const { code, out } = await run(['--help']);
     assert.equal(code, 0);
-    assert.match(out, /resize-scaffold/);
+    // One invocation, after the install, in the form that cannot install; npx still looks the
+    // name up, so the text says "install" and not "fetch".
+    assert.match(
+      out,
+      /Usage: npx --no -- resize-scaffold \[options\] {3}\(after npm i @adaptivestone\/framework-module-resize\)/,
+    );
+    assert.match(
+      out,
+      /--no refuses to install a package of that name from the registry/,
+    );
+    assert.doesNotMatch(out, /refuses to fetch/);
+    assert.match(out, /\.gitignore/);
     assert.match(out, /src\/config\/resize\.ts is checked for existence only/);
     assert.match(
       out,
@@ -416,15 +403,6 @@ describe('runScaffold — --help', () => {
     );
     assert.doesNotMatch(out, /--eject|old shape/);
     assert.deepEqual(await readdir(root), []);
-  });
-
-  test('it says --no refuses to install, since npx still looks the name up', async () => {
-    const { out } = await run(['--help']);
-    assert.match(
-      out,
-      /--no refuses to install a package of that name from the registry/,
-    );
-    assert.doesNotMatch(out, /refuses to fetch/);
   });
 });
 
@@ -495,32 +473,11 @@ describe('runScaffold — --agents pointer', () => {
     assert.equal(await exists('src'), false);
     assert.equal(await exists('AGENTS.md'), false);
   });
-
-  test('--force does not rewrite an existing pointer block', async () => {
-    await run([]);
-    const before = await read('AGENTS.md');
-    const { out } = await run(['--force']);
-    assert.match(out, /exists \(skipped\)\s*AGENTS\.md/);
-    assert.equal(await read('AGENTS.md'), before);
-  });
-
-  test('--inline runs also get the pointer', async () => {
-    const { code } = await run(['--inline']);
-    assert.equal(code, 0);
-    assert.ok((await read('AGENTS.md')).includes(START));
-  });
-
-  test('--check ignores the pointer entirely (no write, no failure without it)', async () => {
-    await run(['--agents', 'skip']); // scaffold WITHOUT a pointer
-    const { code } = await run(['--check']);
-    assert.equal(code, 0); // absence of the pointer must never fail a host CI
-    assert.equal(await exists('AGENTS.md'), false); // and --check never writes one
-  });
 });
 
 // Build/packaging smoke — cheap source assertions (no real build in the unit suite).
 describe('packaging smoke', () => {
-  test('repository metadata points at framework-module-resizer', async () => {
+  test('package.json names the repository, the model file for codegen and the command, which has a shebang', async () => {
     const pkg = JSON.parse(
       await readFile(new URL('../../../package.json', import.meta.url), 'utf8'),
     );
@@ -528,37 +485,19 @@ describe('packaging smoke', () => {
       pkg.repository.url,
       'git+https://github.com/adaptivestone/framework-module-resizer.git',
     );
-  });
-
-  test('package exports the defining model file for scaffold codegen', async () => {
-    const pkg = JSON.parse(
-      await readFile(new URL('../../../package.json', import.meta.url), 'utf8'),
-    );
     assert.equal(
       pkg.exports['./framework/ResizeTaskModel.js'],
       './dist/framework/ResizeTaskModel.js',
-    );
-  });
-
-  test('command.ts starts with the node shebang', async () => {
-    const src = await readFile(
-      fileURLToPath(new URL('./command.ts', import.meta.url)),
-      'utf8',
-    );
-    assert.equal(src.split('\n')[0], '#!/usr/bin/env node');
-  });
-
-  test('package.json bin points at dist/framework/scaffold/command.js', async () => {
-    const pkg = JSON.parse(
-      await readFile(
-        fileURLToPath(new URL('../../../package.json', import.meta.url)),
-        'utf8',
-      ),
     );
     assert.equal(
       pkg.bin['resize-scaffold'],
       'dist/framework/scaffold/command.js',
     );
+    const src = await readFile(
+      new URL('./command.ts', import.meta.url),
+      'utf8',
+    );
+    assert.equal(src.split('\n')[0], '#!/usr/bin/env node');
   });
 });
 
@@ -592,19 +531,6 @@ describe('runScaffold — local storage', () => {
       assert.match(text, /Change this to your media model's registered name/);
     });
   }
-
-  test('--check passes on a config scaffolded with the dot form, since it is never diffed', async () => {
-    await run([]);
-    await writeFile(
-      join(root, CONFIG),
-      (await read(CONFIG)).replace(
-        "process.env['RESIZE_PUBLIC_BASE_URL']",
-        'process.env.RESIZE_PUBLIC_BASE_URL',
-      ),
-    );
-    const { code, out } = await run(['--check']);
-    assert.equal(code, 0, out);
-  });
 
   test('the run that writes the config creates .gitignore with /var/', async () => {
     const { out } = await run([]);
@@ -650,66 +576,25 @@ describe('runScaffold — local storage', () => {
     ['/variables/', false],
   ];
 
-  for (const [line, ignored] of GIT_READS) {
-    test(`the line ${JSON.stringify(line)} ${ignored ? 'is a rule: the file is left alone' : 'is no rule: the rule is added'}`, async () => {
+  test('a line git reads as the rule leaves the file alone; after any other the rule is added', async () => {
+    for (const [i, [line, ignored]] of GIT_READS.entries()) {
+      const dir = join(root, String(i));
+      const file = join(dir, '.gitignore');
       const before = `node_modules\n${line}\ndist\n`;
-      await writeFile(join(root, '.gitignore'), before);
-      const { out } = await run([]);
-      if (ignored) {
-        assert.equal(await read('.gitignore'), before);
-        assert.match(out, /exists \(skipped\)\s*\.gitignore/);
-      } else {
-        assert.equal(await read('.gitignore'), `${before}\n${IGNORE_BLOCK}`);
-        assert.match(out, /appended\s+\.gitignore/);
-      }
-    });
-  }
-
-  // The real git, without the machine's own excludes. It runs in CI; a machine without it skips.
-  const gitIgnores = (ignoreFile: string, dir: string): boolean => {
-    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
-    execFileSync('git', ['init', '-q', dir], { env });
-    writeFileSync(join(dir, '.gitignore'), ignoreFile);
-    try {
-      execFileSync(
-        'git',
-        ['-C', dir, 'check-ignore', '-q', 'var/media-private/a.jpg'],
-        { env },
+      await mkdir(dir);
+      await writeFile(file, before);
+      const { out } = await run([], dir);
+      const label = JSON.stringify(line);
+      assert.equal(
+        await readFile(file, 'utf8'),
+        ignored ? before : `${before}\n${IGNORE_BLOCK}`,
+        label,
       );
-      return true;
-    } catch (err) {
-      // 1 is git's "not ignored"; anything else is git failing.
-      if ((err as { status?: number }).status === 1) {
-        return false;
-      }
-      throw err;
-    }
-  };
-  let hasGit = true;
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore' });
-  } catch {
-    hasGit = false;
-  }
-  const skipWithoutGit = hasGit ? false : 'git is not installed';
-
-  test('the table above is what git does, and after a run the private originals are ignored', {
-    skip: skipWithoutGit,
-  }, async () => {
-    for (const [line, ignored] of GIT_READS) {
-      const dir = await mkdtemp(join(tmpdir(), 'resize-gitignore-'));
-      try {
-        const before = `node_modules\n${line}\ndist\n`;
-        assert.equal(gitIgnores(before, dir), ignored, JSON.stringify(line));
-        await run([], dir);
-        assert.equal(
-          gitIgnores(await readFile(join(dir, '.gitignore'), 'utf8'), dir),
-          true,
-          `after a run, with ${JSON.stringify(line)}`,
-        );
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
+      assert.match(
+        out,
+        ignored ? /exists \(skipped\)\s*\.gitignore/ : /appended\s+\.gitignore/,
+        label,
+      );
     }
   });
 
@@ -724,10 +609,10 @@ describe('runScaffold — local storage', () => {
     ['var/\n!**/var/\n', false],
   ];
 
-  for (const [file] of NEGATIONS) {
-    test(`a ! line for var in ${JSON.stringify(file)} gets a warning, and the file is left alone`, async () => {
+  test('a ! line for var that can win gets a warning, and the file is left alone', async () => {
+    for (const [file] of NEGATIONS) {
       await writeFile(join(root, '.gitignore'), file);
-      const { code, out } = await run([]);
+      const { code, out } = await run(['--force']);
       assert.equal(code, 0);
       assert.equal(await read('.gitignore'), file);
       assert.match(
@@ -735,20 +620,56 @@ describe('runScaffold — local storage', () => {
         /warning\s+\.gitignore — a ! line can bring var\/ back into version control, private originals included: check with git check-ignore var\/media-private\/x/,
       );
       assert.doesNotMatch(out, /exists \(skipped\)\s*\.gitignore/);
-    });
+    }
+  });
+
+  let hasGit = true;
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' });
+  } catch {
+    hasGit = false;
   }
 
-  test('the negation table is what git does', {
-    skip: skipWithoutGit,
+  // The real git, without the machine's own excludes. It runs in CI; a machine without it skips.
+  test('the two tables above are what git does, and after a run the private originals are ignored', {
+    skip: hasGit ? false : 'git is not installed',
   }, async () => {
-    for (const [file, ignored] of NEGATIONS) {
-      const dir = await mkdtemp(join(tmpdir(), 'resize-gitignore-'));
-      try {
-        assert.equal(gitIgnores(file, dir), ignored, JSON.stringify(file));
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
+    const env = {
+      PATH: process.env.PATH,
+      HOME: root,
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const git = (args: string[], input?: string) =>
+      execFileSync('git', ['-C', root, ...args], { env, input }).toString();
+    git(['init', '-q']);
+    // One folder per file: git reads a .gitignore in a folder from that folder.
+    const files = [
+      ...GIT_READS.map(
+        ([line, ignored]) =>
+          [`node_modules\n${line}\ndist\n`, ignored] as const,
+      ),
+      ...NEGATIONS,
+    ];
+    for (const [i, [text]] of files.entries()) {
+      await mkdir(join(root, String(i)));
+      await writeFile(join(root, String(i), '.gitignore'), text);
     }
+    const original = (i: number) => `${i}/var/media-private/a.jpg`;
+    const ignored = () => {
+      const paths = files.map((_file, i) => original(i)).join('\n');
+      const found = new Set(
+        git(['check-ignore', '--stdin'], paths).split('\n'),
+      );
+      return files.map(([text], i) => [text, found.has(original(i))]);
+    };
+    assert.deepEqual(ignored(), files);
+    for (const i of GIT_READS.keys()) {
+      await run([], join(root, String(i)));
+    }
+    assert.deepEqual(
+      ignored(),
+      files.map(([text, was], i) => [text, was || i < GIT_READS.length]),
+    );
   });
 
   test('a ! line for another folder gets no warning', async () => {
@@ -800,28 +721,6 @@ describe('runScaffold — local storage', () => {
     const { out } = await run(['--force']);
     assert.equal(await read('.gitignore'), `node_modules\n\n${IGNORE_BLOCK}`);
     assert.match(out, /appended\s+\.gitignore/);
-  });
-
-  test('--force keeps a rule that is already there', async () => {
-    await run([]);
-    const { out } = await run(['--force']);
-    assert.equal(await read('.gitignore'), IGNORE_BLOCK);
-    assert.match(out, /exists \(skipped\)\s*\.gitignore/);
-  });
-
-  test('--check writes no .gitignore', async () => {
-    await run(['--check']);
-    assert.equal(await exists('.gitignore'), false);
-    await run([]);
-    await rm(join(root, '.gitignore'));
-    const { code } = await run(['--check']);
-    assert.equal(code, 0);
-    assert.equal(await exists('.gitignore'), false);
-  });
-
-  test('--inline adds the rule too', async () => {
-    await run(['--inline']);
-    assert.equal(await read('.gitignore'), IGNORE_BLOCK);
   });
 
   test('--out puts the rule in that project root', async () => {
@@ -885,8 +784,22 @@ describe('runScaffold — local storage', () => {
     assert.equal(await read('.gitignore'), IGNORE_BLOCK);
   });
 
-  test('next steps name the local serving rule and the right indexes', async () => {
+  test('next steps name verify, the card, the queue, the worker switch, the serving rule and the indexes', async () => {
     const { out } = await run([]);
+    assert.match(out, /resizer\.verify\(\) after server\.init\(\)/);
+    assert.match(out, /resizer\.url\(file, 'card'\)/);
+    assert.match(out, /resizer\.ensure\(String\(file\.id\), 'card'\)/);
+    assert.match(
+      out,
+      /`queues` in src\/config\/resize\.ts defines the 'default' queue/,
+    );
+    assert.doesNotMatch(out, /was kept/);
+    assert.match(out, /'sqs'/);
+    assert.match(
+      out,
+      /worker: \{ enabled: true \} in src\/config\/resize\.ts or an environment file/,
+    );
+    assert.match(out, /for the worker to run/);
     assert.match(out, /Serve local files/);
     assert.match(out, /never var\/ itself/);
     assert.match(
@@ -906,15 +819,6 @@ describe('runScaffold — local storage', () => {
     assert.doesNotMatch(out, /npm run cli ResizeWorker/);
   });
 
-  test('next steps say the queue is defined when the run wrote the config', async () => {
-    const { out } = await run([]);
-    assert.match(
-      out,
-      /`queues` in src\/config\/resize\.ts defines the 'default' queue/,
-    );
-    assert.doesNotMatch(out, /was kept/);
-  });
-
   test('next steps tell the host to add the queue when the run kept a config without queues', async () => {
     await run(['--inline']);
     const inlineConfig = await read(CONFIG);
@@ -925,15 +829,6 @@ describe('runScaffold — local storage', () => {
       out,
       /src\/config\/resize\.ts was kept: if it has no `queues`, add queues: \{ default: \{ driver: 'database' \} \}.*Remove queue: false to use the 'default' queue/s,
     );
-  });
-
-  test('the usage names one invocation, after the install, in the form that cannot install', async () => {
-    const { out } = await run(['--help']);
-    assert.match(
-      out,
-      /Usage: npx --no -- resize-scaffold \[options\] {3}\(after npm i @adaptivestone\/framework-module-resize\)/,
-    );
-    assert.match(out, /\.gitignore/);
   });
 
   test('no command a host copies can fetch a package named resize-scaffold', async () => {

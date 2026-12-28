@@ -210,7 +210,7 @@ test('a render over limits.processingTimeoutSeconds is RESIZE_SVG_RENDER_TIMEOUT
       heavySvg,
       { width: 1000, height: 1000 },
       {
-        limits: { ...limits, processingTimeoutSeconds: 1 },
+        limits: { ...limits, processingTimeoutSeconds: 0.3 },
         source,
         frames: 1,
       },

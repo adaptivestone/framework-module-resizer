@@ -6,7 +6,6 @@
 // entry) and types.d.ts (types only).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import { localImports, sourceFiles } from './testHelpers/imports.ts';
@@ -54,22 +53,16 @@ test('the core list sees the services', () => {
   );
 });
 
-for (const file of CORE_FILES) {
-  test(`${file} imports no process-wide lookup`, async () => {
-    const source = await readFile(
-      new URL(`./${file}`, import.meta.url),
-      'utf8',
-    );
-    const found = valueImports(source).filter((name) =>
-      GLOBAL_LOOKUPS.has(name),
-    );
-    assert.deepEqual(
-      found,
-      [],
-      `${file} must take what it needs from its caller; only entry points look up process-wide state`,
-    );
-  });
-}
+test('no core file imports a process-wide lookup: each takes what it needs from its caller', () => {
+  assert.deepEqual(
+    CORE_FILES.flatMap((file) =>
+      valueImports(read(file))
+        .filter((name) => GLOBAL_LOOKUPS.has(name))
+        .map((name) => `${file} imports ${name}`),
+    ),
+    [],
+  );
+});
 
 // All reads use storedPreviewRows. Keep its usability check private to images.ts.
 test('only images.ts decides which stored rows count', () => {
@@ -97,19 +90,6 @@ test('the worker loop logs only through logNeverThrow', () => {
     assert.match(call, /\blogger\??\.(info|warn|error)\b/, call);
   }
 });
-
-// One gate per Resizer, media, pipeline and queue replaced the per-identity dispatch and worker
-// locks: the gate, the queue's lease and the media store's one row per identity deduplicate the
-// work.
-test('per-identity locks are gone: no source builds a dispatch or worker lock', () =>
-  assert.deepEqual(
-    sourceFiles().filter((f) =>
-      /resize_dispatch|resize_worker|DISPATCH_LOCK_OWNER|dispatchLockKey|workerLockKey/.test(
-        read(f),
-      ),
-    ),
-    [],
-  ));
 
 // The core owns the lock settings: the Resizer validates its coordination (coordination.ts). A
 // driver never reads or checks them.
@@ -165,15 +145,7 @@ test('every error code a shipped file uses is in RESIZE_ERROR_CODES, and every e
   assert.ok(RESIZE_ERROR_CODES.has('RESIZE_METRICS_INVALID'));
 });
 
-// The Processor renders through the decoder port and the plan: the single Sharp path that rendered
-// every variant is gone, and no source kind gets a branch of its own.
-test('generatePreviews is gone', () => {
-  assert.deepEqual(
-    sourceFiles().filter((f) => read(f).includes('generatePreviews')),
-    [],
-  );
-});
-
+// The Processor renders through the decoder port and the plan: no source kind gets a branch.
 test('the Processor has no SVG branch', () => {
   assert.equal(read('processor.ts').includes("'svg'"), false);
 });

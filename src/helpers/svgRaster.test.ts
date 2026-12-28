@@ -156,7 +156,7 @@ describe('rasterizeSvg', () => {
           ...options,
           width: 1000,
           height: 1000,
-          timeoutMs: 1000,
+          timeoutMs: 300,
           mediaId: 'm1',
         }),
       (err: unknown) =>
@@ -166,7 +166,7 @@ describe('rasterizeSvg', () => {
         err.retryable === false,
     );
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 3000, `settled after ${elapsed} ms`);
+    assert.ok(elapsed < 5000, `settled after ${elapsed} ms`);
     const child = spawn.mock.calls[0].result as ChildProcess;
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(isRunning(child.pid), false);

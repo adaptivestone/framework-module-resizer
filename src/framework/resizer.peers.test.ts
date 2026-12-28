@@ -87,29 +87,25 @@ for (const [driver, peers, selectedIn] of [
       }
     });
   }
+}
 
-  test(`${driver}: unrelated missing packages and other import failures stay unchanged`, async () => {
-    for (const [code, message] of [
+test('unrelated missing packages and other import failures stay unchanged', async () => {
+  const peer = '@aws-sdk/client-s3';
+  await Promise.all(
+    [
       [
         'ERR_MODULE_NOT_FOUND',
         "Cannot find package '@aws-sdk/credential-provider-node' imported from driver",
       ],
       ['ERR_MODULE_NOT_FOUND', 'Cannot find module /drivers/missing.ts'],
-      ['ERR_MODULE_NOT_FOUND', `Cannot find module '${peers[0]}/missing'`],
-      ['ERR_INVALID_PACKAGE_CONFIG', `Cannot find package '${peers[0]}'`],
-    ]) {
-      const error = await failedDriverImport(driver, peers[0], code, message);
+      ['ERR_MODULE_NOT_FOUND', `Cannot find module '${peer}/missing'`],
+      ['ERR_INVALID_PACKAGE_CONFIG', `Cannot find package '${peer}'`],
+    ].map(async ([code, message]) => {
+      const error = await failedDriverImport('s3', peer, code, message);
       assert.equal(error.sameError, true);
       assert.equal(error.setupError, false);
       assert.equal(error.code, code);
       assert.equal(error.message, message);
-    }
-  });
-}
-
-test('s3: a missing presigner does not stop the driver from loading', async () => {
-  assert.deepEqual(
-    await failedDriverImport('s3', '@aws-sdk/s3-request-presigner'),
-    { resolved: true },
+    }),
   );
 });

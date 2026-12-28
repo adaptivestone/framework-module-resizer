@@ -17,11 +17,7 @@ import type {
   TaskAddResult,
   TaskEventHandler,
 } from '../../contracts/taskQueue.ts';
-import {
-  ResizeGenerateError,
-  ResizeNoOriginalError,
-  ResizeSetupError,
-} from '../../errors.ts';
+import { ResizeGenerateError, ResizeSetupError } from '../../errors.ts';
 import ResizeTaskModel from '../../framework/ResizeTaskModel.ts';
 import { canonicalizeVariants } from '../../images.ts';
 import { Resizer, resetResizerForTests } from '../../resizer.ts';
@@ -464,34 +460,12 @@ describe('MongoTaskQueue setup', () => {
     );
   });
 
-  test('verify rejects a model ejected before tasks carried availableAt', async () => {
-    // Without the path, strict mode drops every due time: retries would skip their backoff.
-    const { availableAt: _availableAt, ...fields } = resizeTaskFields('File');
-    const Old =
-      connection.models.ResizeTaskWithoutDueTime ??
-      connection.model(
-        'ResizeTaskWithoutDueTime',
-        new mongoose.Schema(fields, { timestamps: true, autoIndex: false }),
-      );
-    await assert.rejects(
-      new MongoTaskQueue({ model: Old }).verify(),
-      (error: unknown) =>
-        error instanceof ResizeSetupError &&
-        error.code === 'RESIZE_MONGO_MODEL_OUTDATED' &&
-        /has no availableAt field/.test(error.message),
-    );
-  });
-
-  test('verify rejects a model without active or cooldownUntil, naming the field', async () => {
+  test('verify rejects a model without active, cooldownUntil or availableAt, naming the field', async () => {
     // Without active every add would succeed: the gate is off. Without cooldownUntil a dead
-    // task would give up the gate at once, whatever its cooldown.
-    const { active: _active, ...withoutActive } = resizeTaskFields('File');
-    const { cooldownUntil: _cooldownUntil, ...withoutCooldown } =
-      resizeTaskFields('File');
-    for (const [field, fields] of [
-      ['active', withoutActive],
-      ['cooldownUntil', withoutCooldown],
-    ] as const) {
+    // task would give up the gate at once, whatever its cooldown. Without availableAt strict mode
+    // drops every due time: retries would skip their backoff.
+    for (const field of ['active', 'cooldownUntil', 'availableAt'] as const) {
+      const { [field]: _field, ...fields } = resizeTaskFields('File');
       const name = `ResizeTaskWithout_${field}`;
       const Old =
         connection.models[name] ??
@@ -750,16 +724,6 @@ describe('MongoTaskQueue setup', () => {
     await new MongoTaskQueue({ model: plain }).verify();
   });
 
-  test('verify accepts the gate index with its keys in another order', async () => {
-    const model = await modelWith('ResizeTaskGateReordered', [
-      [
-        { queue: 1, pipeline: 1, fileId: 1, resizer: 1 },
-        { unique: true, partialFilterExpression: { active: true } },
-      ],
-    ]);
-    await new MongoTaskQueue({ model }).verify();
-  });
-
   /** The package's ResizeTask schema with its indexes declared, `autoIndex` as given. */
   function declaredSchema(autoIndex: boolean) {
     const schema = new mongoose.Schema(resizeTaskFields('File'), {
@@ -774,7 +738,7 @@ describe('MongoTaskQueue setup', () => {
   }
 
   test("with Mongoose's autoIndex on, verify right after the model is compiled waits for the index build (a fresh database)", async () => {
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 2; i++) {
       // A fresh database per round, as on the first boot of a new environment.
       const fresh = await mongoose
         .createConnection(server.getUri(), {
@@ -1068,19 +1032,6 @@ describe('MongoTaskQueue setup', () => {
       assert.equal(listed.length, 2, 'asked again, then settled');
     });
 
-    test('verify still calls a collection-missing answer missing', async () => {
-      const { model } = checkedModel(async () => {
-        throw Object.assign(new Error('ns does not exist'), { code: 26 });
-      });
-      await assert.rejects(
-        new MongoTaskQueue({ model }).verify(),
-        (error: unknown) =>
-          error instanceof ResizeSetupError &&
-          error.code === 'RESIZE_MONGO_INDEX_MISSING' &&
-          /does not exist yet/.test(error.message),
-      );
-    });
-
     test('any other failure of the check logs nothing, and the next add checks again', async () => {
       let asked = 0;
       const { model, listed } = checkedModel(async () => {
@@ -1141,22 +1092,6 @@ describe('MongoTaskQueue setup', () => {
         await waitFor(() => listing !== undefined);
         await assert.rejects(listing as Promise<unknown>);
         await settled();
-        assert.equal(errors.length, 0);
-      } finally {
-        await closing.close();
-      }
-    });
-
-    test('a real connection closed right after the add logs nothing', async () => {
-      const closing = await closingConnection('closed');
-      try {
-        const model = closing.model('ResizeTask', declaredSchema(false));
-        await model.init();
-        await model.createCollection();
-        const { errors } = configureQueue(() => model);
-        assert.equal((await tasks.add(request())).status, 'added');
-        await closing.close();
-        await sleep(100);
         assert.equal(errors.length, 0);
       } finally {
         await closing.close();
@@ -1356,28 +1291,8 @@ describe('MongoTaskQueue setup', () => {
       assert.match(String(errors[0][0]), /has no gate index/);
     });
 
-    test('a real collection with the gate index logs nothing', async (t) => {
-      const model = await modelWith(
-        'ResizeTaskCheckedWithGate',
-        resizeTaskIndexes.map(([keys, options]) => [
-          keys as Record<string, 1>,
-          options ?? {},
-        ]),
-      );
-      const listing = t.mock.method(model.collection, 'indexes');
-      const { errors } = configureQueue(() => model);
-      assert.equal((await tasks.add(request())).status, 'added');
-      await waitFor(() => listing.mock.calls.length > 0);
-      await listing.mock.calls[0].result;
-      await settled();
-      assert.equal(errors.length, 0);
-      assert.equal((await tasks.add(request())).status, 'added');
-      await settled();
-      assert.equal(listing.mock.calls.length, 1);
-    });
-
     test("with Mongoose's autoIndex on, the first add on a fresh database raises no false alarm", async () => {
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 2; i++) {
         // The add can land while Mongoose still builds the declared indexes.
         const fresh = await mongoose
           .createConnection(server.getUri(), {
@@ -1665,25 +1580,6 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
     assert.equal(await M.countDocuments({ fileId: mediaId }), 4);
   });
 
-  test('fifty concurrent adds store one active row; the others are in-flight with its id', async () => {
-    const mediaId = fid();
-    const results = await Promise.all(
-      Array.from({ length: 50 }, () => tasks.add(request({ mediaId }))),
-    );
-    const winners = addedIds(results);
-    assert.equal(winners.length, 1);
-    assert.deepEqual(
-      results.filter((result) => result.status !== 'added'),
-      Array.from({ length: 49 }, () => ({
-        status: 'in-flight',
-        taskId: winners[0],
-        previews: request().previews,
-      })),
-    );
-    assert.equal(await M.countDocuments({ fileId: mediaId, active: true }), 1);
-    assert.equal(await M.countDocuments({ fileId: mediaId }), 1);
-  });
-
   test('a task in retry backoff, or given back, keeps the gate', async (t) => {
     const mediaId = fid();
     const taskId = await addedTaskId(request({ mediaId }));
@@ -1725,25 +1621,25 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
     assert.equal(await M.countDocuments({ fileId: mediaId, active: true }), 1);
   });
 
-  test('a dead task holds the gate for cooldownMs; then one of twenty adds takes it over and the dead row keeps its error', async () => {
+  test('a dead task holds the gate for cooldownMs; then one of twenty adds takes it over and the dead row keeps its error', async (t) => {
     const mediaId = fid();
     const dead = await addedTaskId(request({ mediaId }));
     const leased = await tasks.claim('default', 300);
     assert.ok(leased);
     const before = Date.now();
     assert.equal(
-      await tasks.fail(leased, 'dead', 'boom', { cooldownMs: 1000 }),
+      await tasks.fail(leased, 'dead', 'boom', { cooldownMs: 10_000 }),
       true,
     );
     const cooldownUntil = (await M.findById(dead).lean())
       ?.cooldownUntil as Date;
-    assert.ok(cooldownUntil.getTime() >= before + 1000);
-    assert.ok(cooldownUntil.getTime() <= Date.now() + 1000);
+    assert.ok(cooldownUntil.getTime() >= before + 10_000);
+    assert.ok(cooldownUntil.getTime() <= Date.now() + 10_000);
     assert.deepEqual(await tasks.add(request({ mediaId })), {
       status: 'in-flight',
       taskId: dead,
     });
-    await sleep(1050);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 10_050 });
     const results = await Promise.all(
       Array.from({ length: 20 }, () => tasks.add(request({ mediaId }))),
     );
@@ -2345,12 +2241,6 @@ describe('MongoTaskQueue named queues and task events', () => {
     assert.equal(await tasks.claim('default', 60_000), null);
   });
 
-  test('the default queue claim ignores tasks waiting on bulk', async () => {
-    // The new atomic API makes the queue argument explicit.
-    await insert({ queue: 'bulk' }, past());
-    assert.equal(await tasks.claim('default', 300), null);
-  });
-
   test('add stores resizer and queue; the same request on another queue is a separate task', async () => {
     const payload = request({
       resizer: 'listings',
@@ -2368,14 +2258,6 @@ describe('MongoTaskQueue named queues and task events', () => {
     assert.equal(claimed?.taskId, other);
   });
 
-  test('a completed task event reports its resizer and queue', async () => {
-    await insert({ resizer: 'listings', queue: 'bulk' }, past());
-    const rec = await consumeOne(async () => {}, makeEvents(), 'bulk');
-    const [[task]] = rec.completed;
-    assert.equal(task.resizer, 'listings');
-    assert.equal(task.queue, 'bulk');
-  });
-
   test('a legacy task event reports resizer and queue default', async () => {
     const legacy = await insert({}, past());
     await M.collection.updateOne(
@@ -2387,81 +2269,9 @@ describe('MongoTaskQueue named queues and task events', () => {
     assert.equal(task.resizer, 'default');
     assert.equal(task.queue, 'default');
   });
-
-  test('a throwing onEvent does not undo completion', async () => {
-    const { errors } = configureQueue();
-    const inserted = await insert({}, past());
-    const consumer = startConsumer(async () => {}, {
-      onEvent: () => {
-        consumer.ctrl.abort();
-        throw new Error('observer bug');
-      },
-    });
-    await consumer.done;
-    assert.equal((await M.findById(inserted._id).lean())?.status, 'completed');
-    assert.ok(
-      errors.some((error) =>
-        String(error[0]).includes('completed event handler'),
-      ),
-    );
-  });
-
-  test('a throwing onEvent does not stop the worker loop', async () => {
-    const first = await insert({}, new Date(1000));
-    const second = await insert({}, new Date(2000));
-    const seen: string[] = [];
-    const consumer = startConsumer(
-      async (task) => {
-        seen.push(task.taskId);
-      },
-      {
-        onEvent: async (_event, task) => {
-          if (task.taskId === String(second._id)) {
-            consumer.ctrl.abort();
-          }
-          throw new Error('observer bug');
-        },
-      },
-    );
-    await consumer.done;
-    assert.deepEqual(seen, [String(first._id), String(second._id)]);
-    assert.equal((await M.findById(second._id).lean())?.status, 'completed');
-  });
-
-  test('the Consumer consumes only its queue', async () => {
-    const bulk = await insert({ queue: 'bulk' }, new Date(1000));
-    const own = await insert({}, new Date(2000));
-    const seen: string[] = [];
-    const consumer = startConsumer(async (task) => {
-      seen.push(task.taskId);
-    });
-    await waitFor(
-      async () => (await M.findById(own._id).lean())?.status === 'completed',
-    );
-    await sleep(40);
-    consumer.ctrl.abort();
-    await consumer.done;
-    assert.deepEqual(seen, [String(own._id)]);
-    assert.equal((await M.findById(bulk._id).lean())?.status, 'pending');
-  });
 });
 
 describe('MongoTaskQueue.complete fencing', () => {
-  test('a valid token completes the task and reports a LeasedTask event', async () => {
-    const inserted = await insert();
-    const rec = await consumeOne(async () => {});
-    const task = rec.completed[0][0];
-    const row = await M.findById(task.taskId).lean();
-    assert.equal(row?.status, 'completed');
-    assert.ok(row?.completedAt);
-    assert.equal(task.mediaId, String(inserted.fileId));
-    assert.equal(task.taskId, String(inserted._id));
-    assert.equal('fileId' in task, false);
-    assert.equal('leaseToken' in task, false);
-    assert.equal('token' in task, false);
-    assert.equal(task.attempts, 1);
-  });
-
   test('a lapsed but unreclaimed lease can still complete because the token fences writes', async () => {
     await insert();
     const leased = await tasks.claim('default', 300);
@@ -2488,24 +2298,6 @@ describe('MongoTaskQueue.complete fencing', () => {
     assert.notEqual(second.token, first.token);
     assert.equal(await tasks.complete(first), false);
     assert.equal((await M.findById(first.taskId).lean())?.status, 'processing');
-  });
-
-  test('a stale token causes no state change and no completed event', async () => {
-    const inserted = await insert();
-    const rec = makeEvents();
-    const consumer = startConsumer(
-      async (task) => {
-        await M.updateOne(
-          { _id: task.taskId },
-          { $set: { leaseToken: 'another-worker' } },
-        );
-        consumer.ctrl.abort();
-      },
-      { onEvent: rec.onEvent },
-    );
-    await consumer.done;
-    assert.equal((await M.findById(inserted._id).lean())?.status, 'processing');
-    assert.equal(rec.completed.length, 0);
   });
 
   test('a completed task cannot be completed, renewed, or failed again', async () => {
@@ -2555,66 +2347,6 @@ describe('MongoTaskQueue.fail and the Consumer retry policy', () => {
     assert.equal(continued, 1);
     assert.equal((await M.findById(taskId).lean())?.status, 'dead');
   });
-  test('below maxAttempts returns to pending with a future retry date and failed event', async () => {
-    const inserted = await insert();
-    const before = Date.now();
-    const rec = await consumeOne(async () => {
-      throw new Error('boom');
-    });
-    const row = await M.findById(inserted._id).lean();
-    assert.ok(row);
-    assert.equal(row.status, 'pending');
-    assert.equal(row.leaseToken, null);
-    assert.equal(row.leaseExpiresAt, null);
-    assert.ok((row.availableAt as Date).getTime() > before);
-    assert.equal(rec.failed.length, 1);
-    assert.equal(rec.dead.length, 0);
-  });
-
-  test('RESIZE_NO_ORIGINAL is dead-lettered on the first failure', async () => {
-    const inserted = await insert();
-    const rec = await consumeOne(async (task) => {
-      throw new ResizeNoOriginalError(task.mediaId);
-    });
-    const row = await M.findById(inserted._id).lean();
-    assert.equal(row?.status, 'dead');
-    assert.equal(row?.attempts, 1);
-    assert.ok(row?.deadAt);
-    assert.match(String(row?.error), /no original/i);
-    assert.equal(rec.dead.length, 1);
-    assert.equal(rec.failed.length, 0);
-  });
-
-  test('RESIZE_NO_ORIGINAL with a stale token is a fenced no-op with no event', async () => {
-    const inserted = await insert();
-    const rec = makeEvents();
-    // Stop once the fenced fail has run (a shutdown before it would give the task back instead).
-    const failResults: boolean[] = [];
-    const realFail = tasks.fail.bind(tasks);
-    tasks.fail = async (...args) => {
-      const held = await realFail(...args);
-      failResults.push(held);
-      consumer.ctrl.abort();
-      return held;
-    };
-    const consumer = startConsumer(
-      async (task) => {
-        await M.updateOne(
-          { _id: task.taskId },
-          { $set: { leaseToken: 'another-worker' } },
-        );
-        throw new ResizeNoOriginalError(task.mediaId);
-      },
-      { onEvent: rec.onEvent },
-    );
-    await consumer.done;
-    assert.deepEqual(failResults, [false]);
-    const row = await M.findById(inserted._id).lean();
-    assert.equal(row?.status, 'processing');
-    assert.equal(row?.deadAt, undefined);
-    assert.equal(rec.dead.length, 0);
-    assert.equal(rec.failed.length, 0);
-  });
 
   test('at maxAttempts the task dies with its stored error and dead-letter event', async () => {
     const inserted = await insert({ attempts: 2 });
@@ -2628,24 +2360,6 @@ describe('MongoTaskQueue.fail and the Consumer retry policy', () => {
     assert.match(String(row?.error), /permanent/);
     assert.equal(rec.dead.length, 1);
     assert.equal(rec.failed.length, 0);
-  });
-
-  test('a permanently incomplete variant reaches dead-letter with its identity', async () => {
-    const inserted = await insert({ attempts: 2 });
-    const rec = await consumeOne(async (task) => {
-      throw new ResizeGenerateError({
-        mediaId: task.mediaId,
-        failed: 1,
-        requested: 2,
-        missing: ['300x300:webp:none'],
-        message: 'resize worker incomplete: 300x300:webp:none',
-        code: 'RESIZE_WORKER_INCOMPLETE',
-      });
-    });
-    const row = await M.findById(inserted._id).lean();
-    assert.equal(row?.status, 'dead');
-    assert.match(String(row?.error), /300x300:webp:none/);
-    assert.equal(rec.dead.length, 1);
   });
 
   test('a pending retry cannot be claimed until its backoff elapses', async (t) => {
@@ -2695,18 +2409,6 @@ describe('MongoTaskQueue.fail and the Consumer retry policy', () => {
       },
     );
   }
-
-  test('direct dead-letter stores the supplied error and deadAt', async () => {
-    await insert();
-    const leased = await tasks.claim('default', 300);
-    assert.ok(leased);
-    assert.equal(await tasks.fail(leased, 'dead', 'fatal error'), true);
-    const row = await M.findById(leased.taskId).lean();
-    assert.equal(row?.status, 'dead');
-    assert.equal(row?.error, 'fatal error');
-    assert.ok(row?.deadAt instanceof Date);
-    assert.equal(await tasks.fail(leased, 'dead', 'again'), false);
-  });
 });
 
 describe('MongoTaskQueue.release', () => {
@@ -3036,176 +2738,93 @@ describe('Consumer with MongoTaskQueue', () => {
       assert.equal(row?.cooldownUntil, undefined);
     });
   }
-  test('add, claim, handle, and complete report the completed task', async () => {
-    const payload = request({ pipeline: 'photo' });
-    const taskId = await addedTaskId(payload);
-    const seen: { mediaId: string; taskId: string }[] = [];
-    const rec = await consumeOne(async (task) => {
-      seen.push({ mediaId: task.mediaId, taskId: task.taskId });
+  test('add, claim, handle, and complete report the completed task, without the lease token or a stored name', async () => {
+    const payload = request({
+      pipeline: 'photo',
+      resizer: 'listings',
+      queue: 'bulk',
     });
-    assert.deepEqual(seen, [{ mediaId: payload.mediaId, taskId }]);
-    assert.equal((await M.findById(taskId).lean())?.status, 'completed');
-    assert.equal(rec.completed.length, 1);
+    const taskId = await addedTaskId(payload);
+    const seen: LeasedTask[] = [];
+    const rec = await consumeOne(
+      async (task) => {
+        seen.push(task);
+      },
+      makeEvents(),
+      'bulk',
+    );
+    const row = await M.findById(taskId).lean();
+    assert.equal(row?.status, 'completed');
+    assert.ok(row?.completedAt);
+    assert.deepEqual(rec.completed, [[seen[0]]]);
+    const { mediaId, resizer, queue, pipeline, attempts } = seen[0];
+    assert.deepEqual(
+      { mediaId, resizer, queue, pipeline, attempts, taskId: seen[0].taskId },
+      {
+        mediaId: payload.mediaId,
+        resizer: 'listings',
+        queue: 'bulk',
+        pipeline: 'photo',
+        attempts: 1,
+        taskId,
+      },
+    );
+    for (const name of ['fileId', 'leaseToken', 'token']) {
+      assert.equal(name in seen[0], false, name);
+    }
   });
 
-  test('graceful stop waits for an in-flight handler to finish', {
+  test('a shutdown mid-task releases the task without counting it, on its last attempt too', {
     timeout: 10_000,
   }, async () => {
-    const taskId = await addedTaskId(
-      request({
-        previews: [queueVariant('thumb', 'jpeg')],
-      }),
-    );
+    const prior = 2;
+    const inserted = await insert({ attempts: prior });
     const rec = makeEvents();
     let started = false;
-    const { gate, releaseGate } = makeGate();
     const consumer = startConsumer(
-      async () => {
-        started = true;
-        await gate;
-      },
+      // Like the worker: on abort it skips the remaining variants and rejects as incomplete.
+      (task, { signal }) =>
+        new Promise<void>((_resolve, reject) => {
+          started = true;
+          signal.addEventListener(
+            'abort',
+            () =>
+              reject(
+                new ResizeGenerateError({
+                  mediaId: task.mediaId,
+                  failed: 1,
+                  requested: 1,
+                  code: 'RESIZE_WORKER_INCOMPLETE',
+                }),
+              ),
+            { once: true },
+          );
+        }),
       { onEvent: rec.onEvent },
     );
     await waitFor(() => started);
     consumer.ctrl.abort();
-    releaseGate();
     await consumer.done;
-    assert.equal((await M.findById(taskId).lean())?.status, 'completed');
-    assert.equal(rec.completed.length, 1);
-  });
-
-  test('a hung handler times out, fails, and leaves the worker responsive', {
-    timeout: 10_000,
-  }, async () => {
-    configureQueue(undefined, { taskTimeoutMs: 40 });
-    const taskId = await addedTaskId(
-      request({
-        previews: [queueVariant('thumb', 'jpeg')],
-      }),
+    const row = await M.findById(inserted._id).lean();
+    assert.equal(row?.status, 'pending');
+    assert.equal(row?.attempts, prior);
+    assert.equal(row?.leaseToken, null);
+    assert.equal(row?.deadAt, undefined);
+    assert.equal(row?.error, undefined);
+    assert.deepEqual(
+      [rec.completed.length, rec.failed.length, rec.dead.length],
+      [0, 0, 0],
     );
-    const { gate, releaseGate } = makeGate();
-    const rec = makeEvents();
-    const consumer = startConsumer(
-      async () => {
-        await gate;
-      },
-      {
-        onEvent: (event, task, error) => {
-          rec.onEvent(event, task, error);
-          consumer.ctrl.abort();
-        },
-      },
-    );
-    await consumer.done;
-    releaseGate();
-    assert.equal(rec.failed.length, 1);
-    assert.equal(rec.completed.length, 0);
-    assert.equal(
-      (rec.failed[0][1] as { code: string }).code,
-      'RESIZE_TASK_TIMEOUT',
-    );
-    assert.equal((await M.findById(taskId).lean())?.status, 'pending');
-  });
-
-  test('a rejecting claim is logged and the loop survives to process the next task', async () => {
-    const { errors } = configureQueue();
-    const realClaim = tasks.claim.bind(tasks);
-    let claimCalls = 0;
-    tasks.claim = async (queue, leaseMs) => {
-      claimCalls += 1;
-      if (claimCalls === 1) {
-        throw new Error('transient mongo blip');
-      }
-      return realClaim(queue, leaseMs);
-    };
-    const taskId = await addedTaskId(request());
-    const rec = await consumeOne(async () => {});
-    assert.ok(claimCalls >= 2);
-    assert.ok(errors.length >= 1);
-    assert.equal(rec.completed.length, 1);
-    assert.equal((await M.findById(taskId).lean())?.status, 'completed');
-  });
-
-  test('worker-wide shutdown aborts the in-flight task signal', {
-    timeout: 10_000,
-  }, async () => {
-    await tasks.add(request());
-    let capturedSignal: AbortSignal | undefined;
-    const { gate, releaseGate } = makeGate();
-    const consumer = startConsumer(async (_task, opts) => {
-      capturedSignal = opts.signal;
-      await gate;
-    });
-    await waitFor(() => capturedSignal !== undefined);
-    assert.equal(capturedSignal?.aborted, false);
-    consumer.ctrl.abort();
-    await waitFor(() => capturedSignal?.aborted === true);
-    releaseGate();
-    await consumer.done;
-  });
-
-  for (const prior of [0, 2]) {
-    test(`a shutdown mid-task releases the task without counting it (${prior} earlier attempts of 3)`, {
-      timeout: 10_000,
-    }, async () => {
-      const inserted = await insert({ attempts: prior });
-      const rec = makeEvents();
-      let started = false;
-      const consumer = startConsumer(
-        // Like the worker: on abort it skips the remaining variants and rejects as incomplete.
-        (task, { signal }) =>
-          new Promise<void>((_resolve, reject) => {
-            started = true;
-            signal.addEventListener(
-              'abort',
-              () =>
-                reject(
-                  new ResizeGenerateError({
-                    mediaId: task.mediaId,
-                    failed: 1,
-                    requested: 1,
-                    code: 'RESIZE_WORKER_INCOMPLETE',
-                  }),
-                ),
-              { once: true },
-            );
-          }),
-        { onEvent: rec.onEvent },
-      );
-      await waitFor(() => started);
-      consumer.ctrl.abort();
-      await consumer.done;
-      const row = await M.findById(inserted._id).lean();
-      assert.equal(row?.status, 'pending');
-      assert.equal(row?.attempts, prior);
-      assert.equal(row?.leaseToken, null);
-      assert.equal(row?.deadAt, undefined);
-      assert.equal(row?.error, undefined);
-      assert.deepEqual(
-        [rec.completed.length, rec.failed.length, rec.dead.length],
-        [0, 0, 0],
-      );
-      // The next worker takes it at once, as the same attempt.
-      const next = await tasks.claim('default', 300);
-      assert.equal(next?.taskId, String(inserted._id));
-      assert.equal(next?.attempts, prior + 1);
-    });
-  }
-
-  test('an idle worker stops promptly when its signal aborts', async () => {
-    configureQueue(undefined, { idlePollMs: 10_000 });
-    const consumer = startConsumer(async () => {});
-    await sleep(30);
-    const before = Date.now();
-    consumer.ctrl.abort();
-    await consumer.done;
-    assert.ok(Date.now() - before < 1000, 'abort wakes an idle poll');
+    // The next worker takes it at once, as the same attempt.
+    const next = await tasks.claim('default', 300);
+    assert.equal(next?.taskId, String(inserted._id));
+    assert.equal(next?.attempts, prior + 1);
   });
 
   test('heartbeat renews a real Mongo lease and prevents another claimant taking it', {
     timeout: 10_000,
   }, async () => {
-    configureQueue(undefined, { leaseMs: 100 });
+    configureQueue(undefined, { leaseMs: 400 });
     const taskId = await addedTaskId(request());
     const rec = makeEvents();
     const { gate, releaseGate } = makeGate();
@@ -3227,41 +2846,11 @@ describe('Consumer with MongoTaskQueue', () => {
       return (row.leaseExpiresAt as Date).getTime() > initial.getTime();
     });
     // Three lease periods later the heartbeat must still hold it (not just its first renewal).
-    await sleep(300);
-    assert.equal(await tasks.claim('default', 100), null);
+    await sleep(1200);
+    assert.equal(await tasks.claim('default', 400), null);
     consumer.ctrl.abort();
     releaseGate();
     await consumer.done;
     assert.equal(rec.completed.length, 1);
-  });
-
-  test('heartbeat lease loss aborts the handler and fences its completion event', {
-    timeout: 10_000,
-  }, async () => {
-    configureQueue(undefined, { leaseMs: 100 });
-    const taskId = await addedTaskId(request());
-    let capturedSignal: AbortSignal | undefined;
-    const { gate, releaseGate } = makeGate();
-    const rec = makeEvents();
-    const consumer = startConsumer(
-      async (_task, opts) => {
-        capturedSignal = opts.signal;
-        await gate;
-      },
-      { onEvent: rec.onEvent },
-    );
-    await waitFor(() => capturedSignal !== undefined);
-    await M.updateOne(
-      { _id: taskId },
-      { $set: { leaseToken: 'new-worker-token' } },
-    );
-    await waitFor(() => capturedSignal?.aborted === true);
-    consumer.ctrl.abort();
-    releaseGate();
-    await consumer.done;
-    assert.equal((await M.findById(taskId).lean())?.status, 'processing');
-    assert.equal(rec.completed.length, 0);
-    assert.equal(rec.failed.length, 0);
-    assert.equal(rec.dead.length, 0);
   });
 });

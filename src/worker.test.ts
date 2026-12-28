@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { afterEach, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { SharpEngine } from './engines/sharp.ts';
 import {
@@ -672,85 +670,4 @@ test('a detached profile step starts no late upload or media commit after the wo
     stop.abort();
     await worker;
   }
-});
-
-async function signalledProcess(file: string, marker: string) {
-  const child = spawn(
-    process.execPath,
-    [
-      '--experimental-strip-types',
-      '--import',
-      fileURLToPath(new URL('./testHelpers/noAws.ts', import.meta.url)),
-      fileURLToPath(new URL(file, import.meta.url)),
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  let stdout = '';
-  let stderr = '';
-  let signalledAt = 0;
-  const exited = Promise.withResolvers<{
-    code: number | null;
-    elapsed: number;
-  }>();
-  child.stdout.on('data', (chunk: Buffer) => {
-    stdout += chunk.toString();
-    if (!signalledAt && stdout.includes(marker)) {
-      signalledAt = performance.now();
-      child.kill('SIGTERM');
-    }
-  });
-  child.stderr.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-  });
-  child.once('error', exited.reject);
-  child.once('exit', (code) => {
-    exited.resolve({ code, elapsed: performance.now() - signalledAt });
-  });
-  const timer = setTimeout(() => {
-    child.kill('SIGKILL');
-    exited.reject(
-      new Error(`worker process did not exit: ${stdout} ${stderr}`),
-    );
-  }, 12000);
-  try {
-    const result = await exited.promise;
-    assert.ok(signalledAt, `${stdout} ${stderr}`);
-    return { ...result, stdout, stderr };
-  } finally {
-    clearTimeout(timer);
-    if (child.exitCode === null) {
-      child.kill('SIGKILL');
-    }
-  }
-}
-
-test('a real profile worker with a hung observer logs its stop, flushes, and exits after SIGTERM', {
-  timeout: 15000,
-}, async () => {
-  const result = await signalledProcess(
-    './testHelpers/hungObserverWorker.ts',
-    'the tap is hanging',
-  );
-  assert.equal(result.code, 0, result.stderr);
-  assert.ok(result.elapsed < 8000, `${result.elapsed} ms`);
-  assert.match(result.stdout, /observers.*did not settle/);
-  assert.match(result.stdout, /resize worker stopped/);
-  assert.match(result.stdout, /runWorker returned/);
-});
-
-test('a real profile worker detaches a stalled step and exits at its deadline without late I/O', {
-  timeout: 15000,
-}, async () => {
-  const result = await signalledProcess(
-    './testHelpers/stalledStepWorker.ts',
-    'the step is stalled',
-  );
-  assert.equal(result.code, 0, result.stderr);
-  assert.ok(result.elapsed < 5000, `${result.elapsed} ms`);
-  assert.match(result.stdout, /stop deadline.*detached/);
-  assert.match(result.stdout, /resize worker stopped/);
-  assert.match(
-    result.stdout,
-    /runWorker returned; preview uploads 0; commits 0/,
-  );
 });

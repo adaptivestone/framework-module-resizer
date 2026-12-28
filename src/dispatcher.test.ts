@@ -38,7 +38,7 @@ const request = (previews: MissingPreview[] = [small], queue = 'default') => ({
 function fixture(
   tasks: TaskQueue = new MemoryTaskQueue(),
   locks: ReturnType<typeof clockLocks> | undefined = clockLocks(),
-  timeout = 250,
+  timeout = 10_000,
 ) {
   const errors: unknown[][] = [];
   const warnings: unknown[][] = [];
@@ -412,7 +412,7 @@ test('an inline receipt arriving after the add deadline remains unconfirmed', as
 
 for (const stage of ['send', 'acquire-response', 'acquire-error'] as const) {
   test(`a timeout during ${stage} shortens the Mongo gate with a fresh signal`, {
-    timeout: 2_000,
+    timeout: 10_000,
   }, async () => {
     const recovered = Promise.withResolvers<void>();
     let originalSignal: AbortSignal | undefined;

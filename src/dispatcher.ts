@@ -21,10 +21,7 @@ import {
   unavailableText,
 } from './routing.ts';
 import type { QueueTiming } from './timing.ts';
-import type {
-  MissingPreview,
-  ResizeLogger,
-} from './types.d.ts';
+import type { MissingPreview, ResizeLogger } from './types.d.ts';
 
 export interface DispatcherDeps {
   tasks: TaskQueue; // the Resizer's task queue; each call uses the carrier of its queue on it
