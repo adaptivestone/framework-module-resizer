@@ -55,7 +55,6 @@ interface EnqueueIssue {
     | 'RESIZE_ENQUEUE_QUEUE_FAILED'
     | 'RESIZE_ENQUEUE_UNCONFIRMED'
     | 'RESIZE_TASK_IN_FLIGHT' // a task of this media, pipeline and queue is active or cooling down
-    | 'RESIZE_PIPELINE_UNKNOWN' // the pipeline is not registered on this Resizer
     | 'RESIZE_QUEUE_NOT_SERVED';
   // The code of the error behind the issue when that code is not one of the above, e.g.
   // RESIZE_PEER_MISSING or a custom driver's code behind RESIZE_ENQUEUE_QUEUE_FAILED,
@@ -134,7 +133,6 @@ const ISSUE_CODES: ReadonlySet<string> = new Set(
     RESIZE_ENQUEUE_QUEUE_FAILED: true,
     RESIZE_ENQUEUE_UNCONFIRMED: true,
     RESIZE_TASK_IN_FLIGHT: true,
-    RESIZE_PIPELINE_UNKNOWN: true,
     RESIZE_QUEUE_NOT_SERVED: true,
   } satisfies Record<EnqueueIssue['code'], true>),
 );
@@ -365,8 +363,7 @@ export class Dispatcher {
    *   that time; otherwise the lock lapses and a later read queues the task, unless the add was
    *   `unconfirmed` with `retryable: false`: calling again cannot help until someone fixes what
    *   `causeCode` names.
-   * An `in-flight` outcome carries the carrier, which ensure asks for the active task unless add
-   * supplied its complete runnable payload. Never rejects.
+   * Never rejects.
    */
   async #dispatch(
     req: DispatchRequest,

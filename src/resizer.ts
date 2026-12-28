@@ -749,7 +749,7 @@ export class Resizer<Name extends string = string> {
 
   /**
    * Whether this Resizer deletes the files its writes leave unreferenced: the option, else the
-   * config's `cleanup`, else true.
+   * config's `cleanup`, else false.
    */
   #cleanup(): boolean {
     return this.#cleanupOption ?? this.config.cleanup ?? false;

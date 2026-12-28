@@ -4,7 +4,7 @@ import type { LeasedTask } from './taskQueue.ts';
 
 export interface HookSignatures {
   onPreviewGenerated: (preview: Preview) => unknown;
-  /** Cleanup is already scheduled. The observer must not delete the file. */
+  /** With `cleanup` on, the file is already scheduled for deletion: do not delete it here. */
   onPreviewReplaced: (removed: Preview) => unknown;
   afterTaskComplete: (task: LeasedTask) => unknown;
   onTaskFailed: (task: LeasedTask, error: unknown) => unknown;
