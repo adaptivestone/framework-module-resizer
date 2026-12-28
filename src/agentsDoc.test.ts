@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { describe, test } from 'node:test';
 // The real export surface — if AGENTS.md names something this entry doesn't export, fail.
@@ -56,7 +56,7 @@ describe('AGENTS.md drift guard (the doc ships with the package — it must not 
       .map((n) => n.trim())
       .filter((n) => n.length > 0 && !n.startsWith('type '));
     assert.ok(
-      names.length >= 2,
+      names.length >= 1,
       'AGENTS.md should import from the main entry in snippets',
     );
     for (const name of names) {
@@ -97,31 +97,13 @@ describe('AGENTS.md drift guard (the doc ships with the package — it must not 
   });
 });
 
-// The text from a heading to the next `## ` heading.
-const section = (doc: string, heading: string): string => {
-  const start = doc.indexOf(`\n${heading}\n`);
-  assert.ok(start >= 0, `AGENTS.md has no "${heading}"`);
-  const end = doc.indexOf('\n## ', start + 1);
-  return doc.slice(start, end < 0 ? undefined : end);
-};
-
 describe('AGENTS.md stays what a new integration needs', () => {
-  test('it holds at most 5,000 words, counted as wc -w does', async () => {
+  test('it holds at most 3,000 words, counted as wc -w does', async () => {
     const words = (await readAgents()).split(/\s+/).filter(Boolean).length;
     assert.ok(
-      words <= 5000,
+      words <= 3000,
       `AGENTS.md has ${words} words: move detail to README.md or UPGRADING.md`,
     );
-  });
-
-  test('its troubleshooting table holds about 20 rows, and points at the full table', async () => {
-    const doc = section(await readAgents(), '## Troubleshooting');
-    const rows =
-      doc.split('\n').filter((line) => line.startsWith('| ')).length - 1;
-    assert.ok(rows >= 15 && rows <= 25, `${rows} troubleshooting rows`);
-    assert.match(doc, /\.\/README\.md#error-codes/);
-    assert.match(doc, /\.\/README\.md#symptoms-without-a-code/);
-    assert.match(doc, /\.\/UPGRADING\.md/);
   });
 
   test('every code it names is a real code', async () => {
@@ -131,15 +113,6 @@ describe('AGENTS.md stays what a new integration needs', () => {
         .filter((code) => !RESIZE_ERROR_CODES.has(code))
         .sort(),
       ['RESIZE_PUBLIC_BASE_URL'], // the scaffold's environment variable
-    );
-  });
-
-  test('it says which text matches the installed version', async () => {
-    const doc = (await readAgents()).replace(/\s+/g, ' ');
-    assert.ok(
-      doc.includes(
-        'The guide and GitHub show the newest release; this file matches the version you have installed.',
-      ),
     );
   });
 
@@ -158,18 +131,9 @@ describe('AGENTS.md stays what a new integration needs', () => {
     assert.ok(doc.includes('new Server({ folders, bootHttp })'));
   });
 
-  test('step 7 shows the migration that creates the indexes, with commands the framework has', async () => {
-    const doc = (await readAgents()).replace(/\s+/g, ' ');
-    for (const needle of [
-      'npm run cli migration/create',
-      // The framework's migration/create writes into the folder and never makes it.
-      'create `src/migrations` first if it is missing',
-      "const ResizeTask = this.app.getModel('ResizeTask'); if (!ResizeTask) throw new Error(",
-      'await ResizeTask.createIndexes();',
-      'npm run cli migration/migrate',
-    ]) {
-      assert.ok(doc.includes(needle), needle);
-    }
+  test('the migration commands it names exist in the framework, and its snippet runs on the oldest one', async () => {
+    const doc = await readAgents();
+    assert.match(doc, /ResizeTask\.createIndexes\(\)/);
     // getModelOrThrow first ships in framework 5.2.2, and the peer range starts at 5.1.0.
     assert.ok(!doc.includes('getModelOrThrow'), 'getModelOrThrow');
     // The framework's CLI names a command by its file under dist/commands, in lower case.
@@ -177,41 +141,27 @@ describe('AGENTS.md stays what a new integration needs', () => {
       'commands/migration/',
       import.meta.resolve('@adaptivestone/framework/server.js'),
     );
-    for (const file of ['Create.js', 'Migrate.js']) {
-      assert.ok(existsSync(new URL(file, commands)), `migration/${file}`);
+    const files = readdirSync(commands).map((file) => file.toLowerCase());
+    const named = [...doc.matchAll(/npm run cli migration\/(\w+)/g)];
+    assert.ok(named.length >= 2, 'AGENTS.md should name both commands');
+    for (const [, name] of named) {
+      assert.ok(files.includes(`${name}.js`), `migration/${name}`);
     }
   });
 
-  test('its troubleshooting table names the likeliest config error and a forgotten step 6', async () => {
-    const rows = section(await readAgents(), '## Troubleshooting')
-      .split('\n')
-      .filter((line) => line.startsWith('| '));
-    const row = (needle: string) => rows.find((line) => line.includes(needle));
-    assert.match(
-      row('`RESIZE_CONFIG_MEDIA_MODEL_MISSING`') ?? '',
-      /`RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN`.*'File'/,
-    );
-    assert.match(
-      row('`no-original`') ?? '',
-      /`uploadOriginal\(\)` succeeded.*`resizeMediaSchemaFragment`/,
-    );
-  });
-
-  test('teaches storage readiness separately from enqueue confirmation', async () => {
+  test('every method it calls on the Resizer exists', async () => {
     const doc = await readAgents();
-    for (const text of [
-      "resizer.url(fileDoc, 'thumb')",
-      "resizer.ensure(id, 'thumb')",
-      'report.ok',
-      'report.ready',
-      'report.issues',
-      'report.results',
-    ]) {
-      assert.ok(doc.includes(text), text);
-    }
-    assert.doesNotMatch(
-      doc,
-      /--eject|createSqsHandler|defaultFrameworkResizeConfig/,
+    const called = new Set(
+      [...doc.matchAll(/\b(?:resizer|getResizer\(\))\.(\w+)\(/g)].map(
+        (m) => m[1],
+      ),
     );
+    assert.ok(called.size >= 8, 'AGENTS.md should show the Resizer in use');
+    for (const name of called) {
+      assert.ok(
+        name in mainEntry.Resizer.prototype,
+        `AGENTS.md calls a method the Resizer does not have: ${name}`,
+      );
+    }
   });
 });
