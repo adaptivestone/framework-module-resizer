@@ -36,8 +36,8 @@ An SVG is rasterized at its natural size for every profile that needs no more. T
 enlarge it share a second raster, sized for the largest of them. So an enlarged profile never
 changes or slows a smaller one, and if it fails the smaller ones are still stored. A request for
 both kinds renders the SVG twice. With `beforeSteps`, which run once, one raster of at least the
-natural size serves all profiles. A source sized in fractions of a pixel can get a raster a few
-pixels larger, because its previews round a side up.
+natural size serves all profiles. A source sized in fractions of a pixel can get a larger raster,
+because its previews round a side up: 17×66 for 16.5×64, and 1333×2 for a thin 1000×1.5.
 
 An enlarged scale is subject to side and pixel limits. For a source sized in whole pixels it is
 rounded up until both sides are whole pixels, because a partly covered edge pixel shows as a light

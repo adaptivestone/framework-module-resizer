@@ -15,7 +15,9 @@ use document arrays, arrays of `Mixed` or a `Mixed` field. Cleanup rows carry `i
 declare fields matching the storage driver. Check a custom locator with an actual write
 and read because schema verification cannot infer the driver's keys or scalar type. If the
 preview schema declares `actualWidth` or `actualHeight`, use `Number`, `Double`, `Int32` or
-`Mixed`. These optional paths may be absent in older schemas.
+`Mixed`. These optional paths may be absent in older schemas. `read` returns numbers for all of
+them. The `preview` in an `ensure` report is the stored row itself, so with `Double` convert its
+dimensions with `Number()`.
 
 `loadMedia` returns `LoadedMedia | null`. Keep `previews: []` on a new record and preserve
 `resizeGenerations` when loading. An explicit `{}` means the stored generation is zero.
