@@ -57,6 +57,10 @@ interface Cell {
   stale?: Preview;
 }
 
+/** A hydrated Mongoose document holds a `Double` path as an object. */
+const numberOf = (side: number | undefined): number | undefined =>
+  side == null ? side : Number(side);
+
 function address({ variant }: Cell) {
   return { profile: variant.profile, format: variant.format };
 }
@@ -160,8 +164,8 @@ export class ProfileOperations {
           status: cell.fresh ? 'ready' : 'stale',
           url,
           contentType: row.contentType,
-          width: row.actualWidth,
-          height: row.actualHeight,
+          width: numberOf(row.actualWidth),
+          height: numberOf(row.actualHeight),
         };
       } catch (error) {
         if (!this.#warnedUrl) {

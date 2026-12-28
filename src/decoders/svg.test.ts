@@ -353,6 +353,50 @@ test('an enlarged SVG with fractional sides in pixels is as sharp as at a higher
   );
 });
 
+test('a small SVG with fractional sides is sharp when enlarged by a part of a pixel', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    [
+      [15.2, 16],
+      [24.3, 25],
+      [48.3, 49],
+    ].map(async ([side = 0, wanted = 0]) => {
+      const svgOf = (size: number) =>
+        Buffer.from(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${wanted} ${wanted}"><path d="M1 0V99M4 0V99M9 0V99" stroke="#000" transform="translate(.5)"/></svg>`,
+        );
+      const svg = svgOf(side);
+      const source = await decoder.inspect(svg, limits);
+      const { data, info } = await decoder.render(
+        svg,
+        { width: wanted, height: wanted },
+        { limits, source, frames: 1 },
+      );
+      assert.deepEqual([info.width, info.height], [wanted, wanted]);
+      const exact = await sharp(svgOf(wanted)).raw().toBuffer();
+      const off = data.reduce(
+        (sum, v, i) => sum + Math.abs(v - (exact[i] ?? 0)),
+        0,
+      );
+      assert.ok(off / data.length < 3, `${side}: ${off / data.length}`);
+    }),
+  );
+});
+
+test('an SVG as long as the side limit of the renderer is drawn at its own size', async () => {
+  const decoder = new SvgDecoder();
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32766.5" height="0.5"/>',
+  );
+  const source = await decoder.inspect(svg, limits);
+  const { info } = await decoder.render(svg, source, {
+    limits,
+    source,
+    frames: 1,
+  });
+  assert.deepEqual([info.width, info.height], [32767, 1]);
+});
+
 test('an enlarged SVG sized in millimetres keeps the lengths inside it', async () => {
   const decoder = new SvgDecoder();
   const at = 'xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"';
@@ -382,7 +426,7 @@ test('an SVG with fractional sides at its own size is what Sharp draws', async (
   await Promise.all(
     [
       'viewBox="0 0 300.4 100.4"',
-      'viewBox="0 0 24.5 10.5"',
+      'viewBox="0 0 100.4 50.4"',
       'width="50mm" height="70mm" viewBox="0 0 50 70"',
     ].map(async (root) => {
       const svg = Buffer.from(

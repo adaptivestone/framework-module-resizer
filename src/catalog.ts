@@ -211,12 +211,12 @@ export class Catalog {
     }
   }
 
-  /** One variant per profile suffices to size the pipeline's shared raster. */
+  /** Every variant of the pipeline: they size its shared raster, and a format may be animated. */
   forDecode(pipeline: string): CompiledVariant[] {
     const variants: CompiledVariant[] = [];
     for (const profile of this.#profiles.values()) {
       if (profile.pipeline === pipeline) {
-        variants.push(profile.variants[0]);
+        variants.push(...profile.variants);
       }
     }
     return variants;

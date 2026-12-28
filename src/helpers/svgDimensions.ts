@@ -82,19 +82,24 @@ export function svgRasterSize(
   }: { pixelBudget: number; largestScale?: number },
 ): { width: number; height: number; density: number } | undefined {
   const isWhole = Number.isInteger(width) && Number.isInteger(height);
-  // Sharp's scale of a fractional side can be a little larger, since the header rounds that side.
-  let sideScale = SVG_MAX_SIDE / (Math.max(width, height) + (isWhole ? 0 : 1));
+  let sideScale = SVG_MAX_SIDE / Math.max(width, height);
   let density = 72;
   if (sideScale < 1) {
     // Sharp cannot open such a source at its own size, so only here the density scales it.
     density = Math.floor(72 * sideScale);
     sideScale = density / 72;
+  } else if (!isWhole) {
+    // Sharp's scale of a fractional side can be a little larger, since the header rounds that side.
+    sideScale = Math.max(1, SVG_MAX_SIDE / (Math.max(width, height) + 1));
   }
   const maxScale = Math.min(
     Math.sqrt(pixelBudget / (width * height)),
     sideScale,
   );
-  const wanted = Math.max(1, largestScale);
+  // A box counts a fractional side up, 595.28 as 596, and that is not worth a resampling. Less than
+  // one step of the density is no enlargement.
+  const wanted =
+    !isWhole && largestScale < 73 / 72 ? 1 : Math.max(1, largestScale);
   let whole = wanted;
   if (isWhole) {
     const steps = greatestCommonDivisor(width, height);

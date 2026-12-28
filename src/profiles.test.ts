@@ -229,6 +229,24 @@ test('typed read needs no store, queue or renderer and reports every requested f
   });
 });
 
+test('read returns plain numbers for dimensions a hydrated document holds as Double', async () => {
+  const { images, file } = await world();
+  assert.ok((await images.ensure('a', 'article', { mode: 'inline' })).ready);
+  const double = (value?: number) =>
+    ({ valueOf: () => value }) as unknown as number;
+  const previews = file.previews?.map((row) => ({
+    ...row,
+    actualWidth: double(row.actualWidth),
+    actualHeight: double(row.actualHeight),
+  }));
+  const [entry] = images.read({ ...file, previews }, ['article']);
+  assert.equal(entry?.status, 'ready');
+  assert.deepEqual(
+    entry.status === 'ready' && [entry.width, entry.height],
+    [50, 40],
+  );
+});
+
 test('only an explicitly compatible quality change may serve stale rows', async () => {
   const { images, file, build } = await world();
   const names = ['avatar', 'article'] as const;

@@ -47,7 +47,6 @@ import type { PipelineRegistry } from './pipelines.ts';
 import {
   type CompiledVariant,
   decodeBox,
-  frameBudget,
   framesToDecode,
   groupBySize,
   planRules,
@@ -1284,17 +1283,19 @@ export class Processor {
       source: SourceInfo,
       atLeastOwnSize: boolean,
       ofEnlarged = false,
-    ) =>
-      decodeBox(
+    ) => {
+      const siblings = planVariants(
         source,
-        planVariants(source, catalog.forDecode(pipelineName), rules).filter(
-          (plan) => enlarged(plan) === ofEnlarged,
-        ),
-        {
-          atLeastOwnSize,
-          pixelBudget: frameBudget(source, rules),
-        },
-      );
+        catalog.forDecode(pipelineName),
+        rules,
+      ).filter((plan) => enlarged(plan) === ofEnlarged);
+      const budget = Math.min(limits.sourcePixels, limits.inputPixels);
+      return decodeBox(source, siblings, {
+        atLeastOwnSize,
+        // The frames any of them may ask for, so that the box is the same for every request.
+        pixelBudget: Math.floor(budget / framesToDecode(siblings)),
+      });
+    };
     // Resampling a GIF stack in the decoder can change the first frame when more
     // pages are requested. Let renderSize resize each budgeted frame separately.
     const decode = (loaded: LoadedSource, pass: readonly VariantPlan[]) =>

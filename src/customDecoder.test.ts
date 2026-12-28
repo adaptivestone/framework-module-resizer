@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import type { DecodeBox, RenderOptions } from './contracts/decoder.ts';
 import { createDecoderSet } from './decoderSet.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { ResizeMediaError, type ResizeOriginalError } from './errors.ts';
@@ -261,51 +262,68 @@ test('an enlarged sibling over the pixel budget leaves the other profiles of a v
   assert.ok(Math.abs(large.height / large.width - 10) < 0.05);
 });
 
-test('an enlarged sibling leaves an animated vector source within the pixel budget', async () => {
-  const boxes: number[][] = [];
-  class Animated extends TestPdfDecoder {
-    override async inspect(bytes: Buffer) {
-      const info = await super.inspect(bytes);
-      return { ...info, pages: 30, animated: true };
-    }
-    override async render(
-      ...[bytes, box, opts]: Parameters<SharpDecoder['render']>
-    ) {
-      boxes.push([box.width, box.height, opts.frames]);
-      const { data, info } = await super.render(bytes, box);
-      return {
-        data: Buffer.concat(Array.from({ length: opts.frames }, () => data)),
-        info: { ...info, frames: opts.frames },
-      };
-    }
+/** A vector source with 64 frames. `boxes` holds each box and frame count it was asked for. */
+class AnimatedDecoder extends TestPdfDecoder {
+  readonly boxes: number[][] = [];
+  override async inspect(bytes: Buffer) {
+    const info = await super.inspect(bytes);
+    return { ...info, pages: 64, animated: true };
   }
-  const world = (hero: boolean) =>
-    profileWorld({
-      body: fakePdf(200, 200, red),
-      profiles: {
-        card: { mode: 'inside', width: 400, upscale: true, formats: ['webp'] },
-        ...(hero
-          ? {
-              hero: {
-                mode: 'inside',
-                width: 1400,
-                upscale: true,
-                formats: ['jpeg'],
-              },
-            }
-          : {}),
-      },
-      decoders: [new Animated()],
-      config: { ...config, animated: true },
-    });
-  const { images, doc } = await world(true);
-  assert.ok((await images.ensure('m', 'card')).ready);
-  assert.ok((await images.ensure('m', 'hero')).ready);
-  const [card, hero] = boxes;
-  assert.equal(card?.[2], 30);
+  override async render(bytes: Buffer, box: DecodeBox, opts?: RenderOptions) {
+    const frames = opts?.frames ?? 1;
+    this.boxes.push([box.width, box.height, frames]);
+    const { data, info } = await super.render(bytes, box);
+    return {
+      data: Buffer.concat(Array.from({ length: frames }, () => data)),
+      info: { ...info, frames },
+    };
+  }
+}
+
+async function animatedBoxes(
+  profiles: Record<string, { width: number; format: string }>,
+  requests: string[][],
+): Promise<number[][]> {
+  const decoder = new AnimatedDecoder();
+  const { images } = await profileWorld({
+    body: fakePdf(200, 200, red),
+    profiles: Object.fromEntries(
+      Object.entries(profiles).map(([name, { width, format }]) => [
+        name,
+        { mode: 'inside', width, upscale: true, formats: [format] },
+      ]),
+    ),
+    decoders: [decoder],
+    config: { ...config, animated: true },
+  });
+  for (const names of requests) {
+    assert.ok((await images.ensure('m', names)).ready, String(names));
+  }
+  return decoder.boxes;
+}
+
+test('an enlarged sibling leaves an animated vector source within the pixel budget', async () => {
+  const profiles = {
+    card: { width: 400, format: 'webp' },
+    hero: { width: 1400, format: 'jpeg' },
+  };
+  const [card, hero] = await animatedBoxes(profiles, [['card'], ['hero']]);
+  assert.equal(card?.[2], 64);
   // The box does not depend on what is requested.
   assert.deepEqual(hero?.slice(0, 2), card?.slice(0, 2));
-  assert.equal(doc.previews?.length, 2);
+});
+
+test('an enlarged animated vector source is as large as its own frames allow', async () => {
+  const [still] = await animatedBoxes(
+    { hero: { width: 2000, format: 'jpeg' } },
+    [['hero']],
+  );
+  assert.deepEqual(still, [2000, 2000, 1]);
+  const [moving] = await animatedBoxes(
+    { hero: { width: 2000, format: 'webp' } },
+    [['hero']],
+  );
+  assert.deepEqual(moving, [2000, 2000, 12]);
 });
 
 test('an enlarged render that fails leaves the smaller profiles of its batch ready', async () => {

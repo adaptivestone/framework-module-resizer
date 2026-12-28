@@ -36,7 +36,8 @@ An SVG is rasterized at its natural size for every profile that needs no more. T
 enlarge it share a second raster, sized for the largest of them. So an enlarged profile never
 changes or slows a smaller one, and if it fails the smaller ones are still stored. A request for
 both kinds renders the SVG twice. With `beforeSteps`, which run once, one raster of at least the
-natural size serves all profiles.
+natural size serves all profiles. A source sized in fractions of a pixel can get a raster a few
+pixels larger, because its previews round a side up.
 
 An enlarged scale is subject to side and pixel limits. For a source sized in whole pixels it is
 rounded up until both sides are whole pixels, because a partly covered edge pixel shows as a light
@@ -44,12 +45,14 @@ line. A 300×200 source for a 1000-pixel preview is rasterized at 1002×668. Sid
 divisor need a whole multiple of the natural size. The drawing is scaled as a vector and its `pt`,
 `mm` and `in` lengths keep their proportions, except in a source sized in fractions of a pixel, such
 as 10.5×10.5. There they grow with the square of the scale. A small source in fractions of a `mm` or
-`pt` can come out slightly soft when enlarged, because its scale is counted in whole pixels. An SVG without a `viewBox` and without a full size of its own cannot be
-enlarged: its drawing stays at its own size in a corner. Give it a `viewBox`.
+`pt` can come out slightly soft when enlarged, because its scale is counted in whole pixels. An SVG
+without a `viewBox` and without a full size of its own cannot be enlarged: its drawing stays at its
+own size in a corner. Give it a `viewBox`.
 
 A vector decoder of your own is called the same way: once for the outputs up to its own size and
-once for the enlarged ones. Its box stays within `min(limits.sourcePixels, limits.inputPixels)`. An
-output that needs more is enlarged from it.
+once for the enlarged ones. Its box stays within `min(limits.sourcePixels, limits.inputPixels)`,
+divided by the most frames any output of that call can have. An output that needs more is enlarged
+from it.
 
 Large siblings may increase memory use and render time for a small request. For a
 4000×3000 photo, a lone 360×270 card can use a 360×270 intermediate. Adding an
