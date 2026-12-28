@@ -410,6 +410,8 @@ export async function runRenderPlans(
 
 /** The sized rasters of one task: one render per size key, dropped after its last variant. */
 export class SizedRasters {
+  /** The pixels of the raster the sizes are rendered from, over all its frames. */
+  readonly sourcePixels: number;
   #raster: Raster | undefined;
   readonly #engine: ImageEngine;
   readonly #opts: EngineCallOptions;
@@ -423,6 +425,8 @@ export class SizedRasters {
     engine: ImageEngine,
     opts: EngineCallOptions,
   ) {
+    const { width, height, frames = 1 } = raster.info;
+    this.sourcePixels = width * height * frames;
     this.#raster = raster;
     this.#engine = engine;
     this.#opts = opts;

@@ -51,6 +51,8 @@ import {
   groupBySize,
   planRules,
   planVariants,
+  previewMemory,
+  RAW_PIXEL_BYTES,
   type VariantPlan,
 } from './plan.ts';
 import {
@@ -1229,31 +1231,34 @@ export class Processor {
       mediaDims,
       signed.sourceRevision,
     );
+    // Nothing to render, but the dimensions are recorded, so the next read proves the rows
+    // fresh without this download.
+    const measuredOnly = async (): Promise<RenderPendingResult> => {
+      if (backfillDims) {
+        const recorded = await this.#recorder.record(mediaId, [], {
+          backfillDims,
+          detached,
+          expectation,
+        });
+        if (recorded.failure) {
+          throw recorded.failure.error;
+        }
+        commitStatus = recorded.status;
+      }
+      return {
+        ...nothing(),
+        originDims: mediaDims,
+        origin,
+        backfilled: !!backfillDims,
+      };
+    };
     if (stored === undefined) {
       // Measured now, before any pixel decode: the rows signed with this size are fresh after all.
       const fresh = catalog.splitStored(atStart, scope, mediaDims).fresh;
       measuredFresh = fresh;
       pending = pending.filter((v) => !fresh.has(catalog.identity(scope, v)));
       if (pending.length === 0) {
-        // Nothing to render, but the dimensions are recorded, so the next read proves the rows
-        // fresh without this download.
-        if (backfillDims) {
-          const recorded = await this.#recorder.record(mediaId, [], {
-            backfillDims,
-            detached,
-            expectation,
-          });
-          if (recorded.failure) {
-            throw recorded.failure.error;
-          }
-          commitStatus = recorded.status;
-        }
-        return {
-          ...nothing(),
-          commitStatus,
-          originDims: mediaDims,
-          backfilled: !!backfillDims,
-        };
+        return await measuredOnly();
       }
     }
     // The Resizer freezes image settings, pipelines and compiled profile variants at setup.
@@ -1271,10 +1276,6 @@ export class Processor {
       splits &&
       (size.width > Math.max(1, Math.round(info.width)) ||
         size.height > Math.max(1, Math.round(info.height)));
-    const passes = [
-      plans.filter((plan) => !enlarged(plan)),
-      plans.filter(enlarged),
-    ].filter((pass) => pass.length > 0);
 
     // Every sampling pass must be stable across request subsets and cache hits.
     // Raster beforeSteps see the full source. Size their reduction from the step
@@ -1298,13 +1299,69 @@ export class Processor {
     };
     // Resampling a GIF stack in the decoder can change the first frame when more
     // pages are requested. Let renderSize resize each budgeted frame separately.
+    const boxFor = (pass: readonly VariantPlan[]) =>
+      !info.vector &&
+      (beforeSteps.length > 0 || (rules.animate && info.animated))
+        ? { width: info.width, height: info.height }
+        : pipelineBox(info, beforeSteps.length > 0, pass.some(enlarged));
+    const variantFailed = (
+      plan: VariantPlan,
+      err: unknown,
+      started: number,
+    ) => {
+      // One bad variant must not fail the whole task; the caller decides what the failures mean.
+      // A media error from the pixel work (an SVG output) does not know its media: add it.
+      const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
+      // A warning: the task may still succeed, and a task's `error` line is its dead line. An
+      // inline caller receives per-variant failures.
+      logNeverThrow(
+        logger,
+        `${who}: variant ${plan.identity} failed for media ${mediaId}`,
+        failure,
+        'warn',
+      );
+      failures.set(plan.identity, failure);
+      if (notRetryable(failure)) {
+        finalFailures.add(plan.identity);
+      }
+      recordVariant(
+        plan.identity,
+        plan.variant.format,
+        performance.now() - started,
+        'failed',
+        errorCodeLabel(failure),
+      );
+    };
+    const memoryLimit = limits.previewMemoryBytes;
+    if (memoryLimit !== undefined) {
+      const started = performance.now();
+      pending = pending.filter((variant) => {
+        // Planned on its own: beside an animated format of its size a still counts as animated.
+        const [plan] = planVariants(info, [variant], rules);
+        const needed = previewMemory(plan, boxFor([plan]), pipeline);
+        if (needed <= memoryLimit) {
+          return true;
+        }
+        const error = new ResizeMediaError(
+          `resize: preview ${plan.identity} needs ${needed} bytes of raw pixels (source ${info.width}×${info.height}, frames ${plan.size.frames ?? 1}), over limits.previewMemoryBytes (${memoryLimit}) for media ${mediaId}`,
+          { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
+        );
+        variantFailed(plan, error, started);
+        return false;
+      });
+      if (pending.length === 0) {
+        return await measuredOnly();
+      }
+      plans = planVariants(info, pending, rules);
+    }
+    const passes = [
+      plans.filter((plan) => !enlarged(plan)),
+      plans.filter(enlarged),
+    ].filter((pass) => pass.length > 0);
     const decode = (loaded: LoadedSource, pass: readonly VariantPlan[]) =>
       decodeSource(
         loaded,
-        !info.vector &&
-          (beforeSteps.length > 0 || (rules.animate && info.animated))
-          ? { width: info.width, height: info.height }
-          : pipelineBox(info, beforeSteps.length > 0, pass.some(enlarged)),
+        boxFor(pass),
         {
           limits,
           signal,
@@ -1385,34 +1442,6 @@ export class Processor {
     // shared by the formats of that size) through its encode to the end of its upload. It is
     // recorded once the persist says what became of the row.
     const durations = new Map<VariantPlan, number>();
-    const variantFailed = (
-      plan: VariantPlan,
-      err: unknown,
-      started: number,
-    ) => {
-      // One bad variant must not fail the whole task; the caller decides what the failures mean.
-      // A media error from the pixel work (an SVG output) does not know its media: add it.
-      const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
-      // A warning: the task may still succeed, and a task's `error` line is its dead line. An
-      // inline caller receives per-variant failures.
-      logNeverThrow(
-        logger,
-        `${who}: variant ${plan.identity} failed for media ${mediaId}`,
-        failure,
-        'warn',
-      );
-      failures.set(plan.identity, failure);
-      if (notRetryable(failure)) {
-        finalFailures.add(plan.identity);
-      }
-      recordVariant(
-        plan.identity,
-        plan.variant.format,
-        performance.now() - started,
-        'failed',
-        errorCodeLabel(failure),
-      );
-    };
     const renderVariant = async (
       sized: SizedRasters,
       plan: VariantPlan,
@@ -1466,7 +1495,13 @@ export class Processor {
         groupBySize(pass),
         {
           concurrency: config.concurrency,
-          pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
+          // The decoded pixels stay in memory beside the previews.
+          pixelBudget: Math.min(
+            limits.sourcePixels,
+            limits.inputPixels,
+            (memoryLimit ?? Number.POSITIVE_INFINITY) / RAW_PIXEL_BYTES -
+              sized.sourcePixels,
+          ),
           steps: steps.length > 0,
           signal,
         },

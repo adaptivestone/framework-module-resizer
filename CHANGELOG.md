@@ -20,6 +20,9 @@ for cache behaviour, resource use and setup checks. Task queue drivers can add t
 - Apply `limits.sourcePixels` per frame on both upload and adoption. Rendering
   still limits the decoded stack and the number of frames in each output.
 
+- Add the optional `limits.previewMemoryBytes`. A preview predicted to hold more raw pixels than
+  that is refused before the decode with `RESIZE_SOURCE_TOO_LARGE`. It is not set by default.
+
 **Fixes**
 
 - Save compatible variants of a merged task before reporting a retired profile or

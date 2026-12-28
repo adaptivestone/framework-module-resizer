@@ -174,6 +174,16 @@ function validateRequiredResizeConfigFields(
       'RESIZE_CONFIG_INVALID',
     );
   }
+  const { previewMemoryBytes } = limits as Record<string, unknown>;
+  if (
+    previewMemoryBytes !== undefined &&
+    !isPositiveSafeInteger(previewMemoryBytes)
+  ) {
+    invalid(
+      'resize config: `limits.previewMemoryBytes` must be a positive safe integer when set',
+      'RESIZE_CONFIG_INVALID',
+    );
+  }
   if (
     (limits as { processingTimeoutSeconds: number }).processingTimeoutSeconds >
     MAX_PROCESSING_TIMEOUT_SECONDS

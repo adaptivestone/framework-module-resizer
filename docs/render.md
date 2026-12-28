@@ -86,6 +86,26 @@ exceeds this scheduling budget runs alone. The decoded source has a separate
 source budget. This bounds raw raster work, not native encoder allocations or
 arbitrary allocations inside application steps; size worker memory accordingly.
 
+Set `limits.previewMemoryBytes` to refuse a preview that would hold too many raw pixels. The
+renderer predicts it from the header, before it decodes a pixel:
+
+```text
+4 bytes × frames × (pixels of the decoded source + pixels of the preview)
+```
+
+A 160×160 animated preview of a 1000×1000 GIF with 48 frames needs 4 × 48 × (1,000,000 + 25,600),
+about 197 MB. A preview of exactly the decoded size needs no pixels of its own. Pipeline steps hold
+copies: with `beforeSteps` the decoded source counts at least twice, and with `steps` the preview
+counts three times. A still photo is decoded near the size of the largest profile on its pipeline,
+so without `beforeSteps` it can need far less than its own pixels.
+
+A preview over the limit fails with `RESIZE_SOURCE_TOO_LARGE` and is not retried. The others are
+still made, so a JPEG of a refused animation is stored. The frame count is the one left after
+`limits.animationFrames` and the pixel budget. Previews that would need more than the limit together
+render in turn. The prediction covers raw pixels only. The encoder needs more, up to a quarter in our
+measurements. Leave room for it, for the original's bytes and for each task or inline `ensure()`
+that runs at the same time.
+
 `verify()` gives custom image engines the selected `formats`, `encode`, and
 `limits` settings. Existing hooks that ignore arguments still work. Sharp probes
 each encoder selected by a profile with a tiny raster, so invalid codec options
