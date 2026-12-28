@@ -19,7 +19,8 @@ built-in models stay as they are.
 
 1. **Cleanup is off by default.** If you relied on it (you call `drainCleanup()` or set
    `cleanupRetentionMs`), add `cleanup: true` to the image config. Without it the module does not
-   record replaced files, so they stay in storage. Then `revoke()` deletes only the files of the
+   record replaced files, so they stay in storage, and so does a file it uploaded for a preview that
+   was not recorded (the original changed during the render, for example). Then `revoke()` deletes only the files of the
    stored previews, not files that were replaced earlier. Entries already in `resizeCleanup` can
    still be deleted with `drainCleanup()`. Leave cleanup off when two documents or two databases
    can name the same preview file. See [Deleting files](./README.md#deleting-files).
