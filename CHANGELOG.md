@@ -1,3 +1,43 @@
+# 0.8.2
+
+Application code needs no change. See [upgrading from 0.8.1](./UPGRADING.md#from-081-to-082)
+for cache behaviour, resource use and setup checks. Task queue drivers can add the optional
+`checkTiming`.
+
+**Rendering**
+
+- Use the same intermediate dimensions for a profile rendered alone, in a batch or
+  with cached siblings. Sample animated frames separately so still outputs stay
+  consistent too. Only requested missing variants are encoded.
+- Enlarge an SVG without changing its density. Text and shapes sized in `pt`, `mm` or `in`
+  keep their proportions, a background reaches every edge, and a drawing without a
+  `viewBox` or a size of its own is enlarged too, not left in a corner.
+- Keep the box given to a vector decoder within the pixel limits. One enlarged profile no
+  longer fails the smaller ones on its pipeline.
+- Accept an SVG whose own `width` or `height` is in `mm`, `cm`, `in`, `pt` or `pc`. Its
+  upload failed with `RESIZE_ORIGINAL_INSPECT_FAILED`.
+- Apply `limits.sourcePixels` per frame on both upload and adoption. Rendering
+  still limits the decoded stack and the number of frames in each output.
+
+**Fixes**
+
+- Save compatible variants of a merged task before reporting a retired profile or
+  format. Confirm MongoDB inserts, merges and duplicate demand on a majority. A task that
+  has just finished is never reported as in flight.
+- Preserve S3 and pipeline options supplied through getters, including the CDN URL,
+  pipeline version and stale policy. Reject unknown keys on plain pipeline objects.
+- Reject SQS lease and maximum backoff settings above the 12-hour visibility limit, also
+  when they come from a `RoutingTaskQueue`.
+- Measure MongoDB retention from the atomic write. Keep a pipeline-specific
+  `revoke` scoped to that pipeline, including cleanup entries already due. Entries of a
+  `revoke` or of zero retention are due on every clock.
+- Read the media from the MongoDB primary, whatever the connection or the schema prefers.
+  With `secondaryPreferred` a `revoke` could miss its own write and delete nothing.
+- Keep files that a preview names by a typed `Buffer` locator when a drain has more due
+  entries than its limit.
+- Check declared preview dimensions on custom MongoDB schemas. Keep rendering
+  and queue handling working if the host logger throws.
+
 # 0.8.1
 
 The public API is unchanged. See [upgrading from 0.8.0](./UPGRADING.md#from-080-to-081)

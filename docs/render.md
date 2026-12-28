@@ -20,23 +20,48 @@ Enlargement is opt-in. With the default `upscale: false`, a 100×80 source in a
 images and off for all `inside` images. See the [0.7 migration](../UPGRADING.md#from-061-to-070)
 before changing a one-sided profile.
 
-With SVG `beforeSteps`, the decoder chooses one density for the pipeline's entire
-configured catalog, subject to renderer and pixel limits. Requesting a subset or
-finding some previews cached leaves the step's input unchanged. Only missing requested
-outputs are encoded. A large upscaled profile can increase the work for smaller ones.
-Give it a separate pipeline if needed. Bump the pipeline version when changing its
-largest scale if existing previews should reflect that change.
+## Consistent sampling
+
+The largest scale required by any profile on the same pipeline determines the shared
+raster size. For example, with the profiles above, `card` uses the same intermediate
+size alone, alongside `gallery`, and when `gallery` is cached. The renderer only encodes
+missing requested outputs. For fixed source bytes, catalog, settings, decoder and
+engine versions, deterministic steps give the same pixels across those requests.
+Encoded files can still differ across codec versions or thread settings.
+
+Raster `beforeSteps` see the full upright source. After a crop the renderer recalculates
+the shared size from the resulting dimensions. SVG uses one raster size for the pipeline,
+subject to side and pixel limits. It is at least the natural size, with or without
+`beforeSteps`. An enlarged scale is rounded up until both sides are whole pixels, because a
+partly covered edge pixel shows as a light line. A 300×200 source for a 1000-pixel preview is
+rasterized at 1002×668. Sides without a common divisor need a whole multiple of the natural
+size. The drawing is scaled as a vector and its `pt`, `mm` and `in` lengths keep their
+proportions.
+
+A vector decoder of your own also gets one box for the whole pipeline, within
+`min(limits.sourcePixels, limits.inputPixels)`. An output that needs more is enlarged from it.
+
+Large siblings may increase memory use and render time for a small request. For a
+4000×3000 photo, a lone 360×270 card can use a 360×270 intermediate. Adding an
+1800-pixel-wide gallery to its pipeline raises that to 1800×1350 even for a card
+request. Separate pipelines isolate this cost. Changing siblings leaves existing
+previews cached. Bump the pipeline version or invalidate them to refresh sampling.
 
 Use `meta.scale` for source coordinates and `steps` for effects in output pixels.
 After a size-changing `beforeStep`, the renderer plans the output in natural source units.
 For example, cropping a 100×100 SVG to its left half gives a natural size of 50×100
 even when the shared raster was 400×400. Enlargement remains opt-in.
 
-Each animated size has its own frame count, bounded by the source's frames,
+## Animation and resource limits
+
+Both upload and adoption check `limits.sourcePixels` against one frame. The original
+keeps all of its bytes. Each animated size has its own frame count, bounded by the source's frames,
 `limits.animationFrames`, and the pixel budget at the larger of source and output
 frame size. Asking for another, larger preview cannot shorten a smaller preview.
-The decoder reads the maximum required count within its source budget; each output
-stack and its delays are truncated to that size's independent limit. Multi-page
+When animation is enabled the renderer decodes the required raster frames at source
+size within its pixel budget. Resizing each frame separately keeps the first frame
+stable when a still output is requested alongside an animation. Each output stack
+and its delays are truncated to that size's independent limit. Multi-page
 TIFFs are documents, not animations, and render their first page by default.
 Animation limits also participate in the recipe for formats advertised by a custom
 engine's `animatedFormats` when animation is enabled.

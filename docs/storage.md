@@ -13,7 +13,9 @@ Spread the current `resizeMediaSchemaFragment` and keep `minimize: false`. Inclu
 use document arrays, arrays of `Mixed` or a `Mixed` field. Cleanup rows carry `id`,
 `resizer`, `pipeline`, `notBefore` (a date) and `ref`. Store locators in `Mixed` or
 declare fields matching the storage driver. Check a custom locator with an actual write
-and read because schema verification cannot infer the driver's keys or scalar type.
+and read because schema verification cannot infer the driver's keys or scalar type. If the
+preview schema declares `actualWidth` or `actualHeight`, use `Number`, `Int32` or `Mixed`.
+These optional paths may be absent in older schemas.
 
 `loadMedia` returns `LoadedMedia | null`. Keep `previews: []` on a new record and preserve
 `resizeGenerations` when loading. An explicit `{}` means the stored generation is zero.
@@ -46,8 +48,11 @@ lost this race returns `superseded` for the affected entries. Reload the documen
 current rows. Commands never modify the caller's snapshot.
 
 Ordinary replacement and invalidation persist deletion requests in `resizeCleanup` in the same
-write that removes the rows. Their `notBefore` deadline is `cleanupRetentionMs` after that write
-(24 hours by default). Size this retention for cached pages and delayed image loading. Keep
+write that removes the rows. Mongo sets `notBefore` from its server clock at the write plus
+`cleanupRetentionMs` (24 hours by default). Custom stores receive an absolute `notBefore` Date
+calculated on the application clock when the write is requested. With zero retention, and in
+`revoke`, `notBefore` is the Unix epoch, so the entry is due on every clock. Size this retention
+for cached pages and delayed image loading. Keep
 `cleanup: false` when files are shared across documents or databases. A custom storage implements
 `delete` only when uploads have unique object addresses.
 
@@ -56,6 +61,10 @@ media with pending entries. The default limit is 100. It reads the media again b
 keeps objects still named by any preview or the original, and acknowledges only successful
 deletes. Failed deletes remain persisted for retry. Concurrent drain calls are safe because
 deleting a missing object is success. `now` supports a host's clock and deterministic tests.
+With Mongoose, omitting `now` evaluates due entries using the server clock. An explicit `now`
+uses the supplied Date. A custom model without `aggregate` cannot read the server time, so the
+application clock decides there. Account for clock differences when selecting media by
+`notBefore` in a host job.
 The host can find media to drain by querying `resizeCleanup.notBefore` and should index that path
 if the collection is large. No background timer or external queue is started automatically.
 
@@ -66,8 +75,9 @@ is logged separately from the committed write. Replacement observers still run.
 
 For immediate security revocation use `resizer.revoke({ mediaId, pipeline? })`. It increments the
 generation before deleting, then drains the affected URLs with no retention delay. It needs a
-revision-capable store and storage with `delete`. A CDN may still hold a cached copy: invalidate
-that cache separately when immediate external revocation is required.
+revision-capable store and storage with `delete`. A pipeline-specific revocation leaves other
+pipelines' pending entries untouched, including entries already due. A CDN may still hold a cached
+copy: invalidate that cache separately when immediate external revocation is required.
 
 When deleting the media document, pass its committed deletion pre-image to `deleteMedia()`,
 including `resizeCleanup`, so deferred refs are not lost with the document. Keep a storage sweep

@@ -232,3 +232,30 @@ test('decoder lists reject malformed entries and retain an explicit refusal', as
   const set = createDecoderSet([decoder]);
   assert.equal(set.decoders[0], decoder);
 });
+
+test('an enlarged sibling over the pixel budget leaves the other profiles of a vector source ready', async () => {
+  const decoder = new TestPdfDecoder();
+  const { images } = await profileWorld({
+    body: fakePdf(200, 2000, red),
+    profiles: {
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      hero: {
+        mode: 'cover',
+        width: 600,
+        height: 600,
+        upscale: true,
+        formats: ['webp'],
+      },
+    },
+    decoders: [decoder],
+    // The hero needs 600×6000 pixels of the page.
+    config: { ...config, limits: { sourcePixels: 1_000_000 } },
+  });
+  assert.ok((await images.ensure('m', 'thumb')).ready);
+  assert.ok((await images.ensure('m', 'hero')).ready);
+  for (const { width, height } of decoder.renders) {
+    assert.ok(width * height <= 1_000_000, `${width}×${height}`);
+    // As sharp as the budget allows, in the page's proportions.
+    assert.ok(width >= 310 && Math.abs(height / width - 10) < 0.05);
+  }
+});

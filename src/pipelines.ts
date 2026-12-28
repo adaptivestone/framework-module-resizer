@@ -3,6 +3,12 @@ import type { Pipeline } from './contracts/pipeline.ts';
 import { ResizeConfigError } from './errors.ts';
 
 const EMPTY_PIPELINE: Pipeline = Object.freeze({});
+const PIPELINE_FIELDS = new Set([
+  'version',
+  'serveStale',
+  'steps',
+  'beforeSteps',
+]);
 
 export class PipelineRegistry {
   readonly #pipelines = new Map<string, Pipeline>();
@@ -26,39 +32,52 @@ export class PipelineRegistry {
       if ('variantSteps' in pipeline) {
         invalid('`variantSteps` was removed; use `steps`');
       }
-      if (
-        pipeline.version !== undefined &&
-        typeof pipeline.version !== 'string'
-      ) {
+      // Class instances can carry state used by their getters. Plain objects have no
+      // such state, so unknown keys there are usually misspelled pipeline options.
+      const prototype = Object.getPrototypeOf(pipeline);
+      if (prototype === Object.prototype || prototype === null) {
+        for (const key of Object.getOwnPropertyNames(pipeline)) {
+          if (!PIPELINE_FIELDS.has(key)) {
+            invalid(`unknown option '${key}'`);
+          }
+        }
+      }
+      // Read each option once, including inherited getters, before validating and
+      // freezing the snapshot. Spreading the instance would omit prototype getters.
+      const { version, serveStale, steps, beforeSteps } = pipeline;
+      if (version !== undefined && typeof version !== 'string') {
         invalid('version must be a string');
       }
-      if (
-        pipeline.serveStale !== undefined &&
-        typeof pipeline.serveStale !== 'boolean'
-      ) {
+      if (serveStale !== undefined && typeof serveStale !== 'boolean') {
         invalid('`serveStale` must be a boolean');
       }
-      const copy: Pipeline = { ...pipeline };
-      const validate = (key: 'steps' | 'beforeSteps') => {
-        const list = pipeline[key];
-        if (
-          list !== undefined &&
-          (!Array.isArray(list) ||
-            list.some((step) => typeof step !== 'function'))
-        ) {
+      const snapshotSteps = <T>(
+        list: T[] | undefined,
+        key: 'steps' | 'beforeSteps',
+      ): T[] | undefined => {
+        if (list === undefined) {
+          return undefined;
+        }
+        if (!Array.isArray(list)) {
           invalid(`invalid ${key}`);
         }
+        const copy = [...list];
+        if (copy.some((step) => typeof step !== 'function')) {
+          invalid(`invalid ${key}`);
+        }
+        Object.freeze(copy);
+        return copy;
       };
-      validate('steps');
-      validate('beforeSteps');
-      if (pipeline.steps !== undefined) {
-        copy.steps = [...pipeline.steps];
-        Object.freeze(copy.steps);
-      }
-      if (pipeline.beforeSteps !== undefined) {
-        copy.beforeSteps = [...pipeline.beforeSteps];
-        Object.freeze(copy.beforeSteps);
-      }
+      const copy: Pipeline = {
+        ...(version === undefined ? {} : { version }),
+        ...(serveStale === undefined ? {} : { serveStale }),
+        ...(steps === undefined
+          ? {}
+          : { steps: snapshotSteps(steps, 'steps') }),
+        ...(beforeSteps === undefined
+          ? {}
+          : { beforeSteps: snapshotSteps(beforeSteps, 'beforeSteps') }),
+      };
       this.#pipelines.set(name, Object.freeze(copy));
     }
   }

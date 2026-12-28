@@ -28,6 +28,10 @@ import {
 } from '../contracts/taskQueue.ts';
 import { ResizeSetupError } from '../errors.ts';
 import { logNeverThrow } from '../helpers/log.ts';
+import {
+  sqsVisibilitySeconds,
+  validateSqsTiming,
+} from '../helpers/sqsTiming.ts';
 import type {
   MissingPreview,
   QueueTimingOptions,
@@ -65,11 +69,6 @@ interface TaskBody {
   gateOwner?: string;
   gateKey?: string;
 }
-
-const MAX_VISIBILITY_SECONDS = 43_200; // SQS limit: 12 hours
-
-const seconds = (ms: number): number =>
-  Math.min(MAX_VISIBILITY_SECONDS, Math.max(0, Math.ceil(ms / 1000)));
 
 // A receipt handle that no longer works means another receive took the message: the lease is lost.
 const isLostReceipt = (err: unknown): boolean => {
@@ -171,7 +170,14 @@ export class SqsTaskQueue extends TaskQueue {
 
   /** The `getTiming` option's timing for `queue`, else `timing`. */
   getTiming(queue: string): Partial<QueueTimingOptions> {
-    return this.#opts.getTiming?.(queue) ?? this.#opts.timing ?? {};
+    const timing = this.#opts.getTiming?.(queue) ?? this.#opts.timing ?? {};
+    validateSqsTiming(timing, queue);
+    return timing;
+  }
+
+  /** SQS keeps no message invisible for more than 12 hours. */
+  checkTiming(queue: string, timing: QueueTimingOptions): void {
+    validateSqsTiming(timing, queue);
   }
 
   async add(
@@ -213,7 +219,10 @@ export class SqsTaskQueue extends TaskQueue {
         QueueUrl: queueUrl,
         MaxNumberOfMessages: 1,
         WaitTimeSeconds: this.#opts.waitTimeSeconds ?? 10,
-        VisibilityTimeout: Math.max(1, seconds(leaseMs)),
+        VisibilityTimeout: Math.max(
+          1,
+          sqsVisibilitySeconds(leaseMs, 'leaseMs'),
+        ),
         MessageSystemAttributeNames: ['ApproximateReceiveCount'],
       }),
       signal ? { abortSignal: signal } : {},
@@ -230,7 +239,11 @@ export class SqsTaskQueue extends TaskQueue {
     leaseMs: number,
     opts?: QueueOperationOptions,
   ): Promise<boolean> {
-    return this.#setVisibility(task, Math.max(1, seconds(leaseMs)), opts);
+    return this.#setVisibility(
+      task,
+      Math.max(1, sqsVisibilitySeconds(leaseMs, 'leaseMs')),
+      opts,
+    );
   }
 
   // SQS fences less than Mongo: it accepts a delete with an outdated receipt handle and keeps the
@@ -267,7 +280,10 @@ export class SqsTaskQueue extends TaskQueue {
     if (next !== 'dead') {
       return this.#setVisibility(
         task,
-        seconds(next.retryAt.getTime() - Date.now()),
+        sqsVisibilitySeconds(
+          next.retryAt.getTime() - Date.now(),
+          'retry delay',
+        ),
         opts,
       );
     }

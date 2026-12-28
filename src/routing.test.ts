@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import type { FailOptions, TaskQueue } from './contracts/taskQueue.ts';
+import { SqsTaskQueue } from './drivers/sqs.ts';
 import { ResizeError, ResizeSetupError } from './errors.ts';
 import { Resizer, resetResizerForTests } from './resizer.ts';
 import {
@@ -16,11 +17,13 @@ import {
   fakeMedia,
   MemoryTaskQueue,
   memoryLocks,
+  memoryStorage,
   PlainTaskQueue,
 } from './testHelpers/fakes.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import { workUntil } from './testHelpers/work.ts';
 import { timingOf } from './timing.ts';
+import { runWorker } from './worker.ts';
 
 afterEach(resetResizerForTests);
 
@@ -401,4 +404,43 @@ test('carrierOf: a queue without routeOf carries every name it serves', async ()
     fail: async () => false,
   };
   assert.equal(await carrierOf(bare, 'bulk'), bare);
+});
+
+test("verify and a worker's start refuse a builder route's timing that its backend cannot keep", async () => {
+  const over = 43_200_001;
+  for (const timing of [
+    { leaseMs: over },
+    { retryBackoffMs: { base: 1000, max: over } },
+  ]) {
+    const resizer = new Resizer({
+      profiles: { thumb: { mode: 'inside', width: 10 } },
+      config: makeImageConfig(),
+      storage: memoryStorage().storage,
+      media: fakeMedia(),
+      locks: memoryLocks(),
+      logger: silent,
+      queueName: 'bulk',
+      tasks: new RoutingTaskQueue(
+        {
+          bulk: async () =>
+            new SqsTaskQueue({
+              queues: { bulk: 'q' },
+              client: { send() {} } as never,
+            }),
+        },
+        { getTiming: () => timing },
+      ),
+    });
+    const refused = { code: 'RESIZE_CONFIG_QUEUE_INVALID' };
+    await assert.rejects(resizer.verify(), refused);
+    await assert.rejects(
+      runWorker({
+        resizers: [resizer],
+        queue: 'bulk',
+        logger: silent,
+        signal: AbortSignal.timeout(2000),
+      }),
+      refused,
+    );
+  }
 });

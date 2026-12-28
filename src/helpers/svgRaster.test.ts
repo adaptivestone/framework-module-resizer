@@ -53,8 +53,12 @@ afterEach(() => {
 });
 
 describe('rasterizeSvg', () => {
-  test('renders a PNG at the requested density', async () => {
-    const png = await rasterizeSvg(redSvg, { ...options, density: 144 });
+  test('renders a PNG at the requested size', async () => {
+    const png = await rasterizeSvg(redSvg, {
+      ...options,
+      width: 60,
+      height: 40,
+    });
     const meta = await sharp(png).metadata();
     assert.equal(meta.format, 'png');
     assert.deepEqual([meta.width, meta.height], [60, 40]);
@@ -62,7 +66,7 @@ describe('rasterizeSvg', () => {
 
   test('runs node itself, without a shell, with its stdout discarded', async () => {
     const spawn = spawnSpy();
-    await rasterizeSvg(redSvg, { ...options, density: 72 });
+    await rasterizeSvg(redSvg, { ...options, width: 30, height: 20 });
     assert.equal(spawn.mock.callCount(), 1);
     const [command, , spawnOptions] = spawn.mock.calls[0].arguments as [
       string,
@@ -90,7 +94,11 @@ describe('rasterizeSvg', () => {
       }
       await rm(dir, { recursive: true, force: true });
     });
-    const png = await rasterizeSvg(redSvg, { ...options, density: 72 });
+    const png = await rasterizeSvg(redSvg, {
+      ...options,
+      width: 30,
+      height: 20,
+    });
     assert.deepEqual(
       [(await sharp(png).metadata()).width, png.length > 0],
       [30, true],
@@ -105,7 +113,7 @@ describe('rasterizeSvg', () => {
       throw denied;
     });
     await assert.rejects(
-      () => rasterizeSvg(redSvg, { ...options, density: 72 }),
+      () => rasterizeSvg(redSvg, { ...options, width: 30, height: 20 }),
       (err: unknown) => isUnavailable(err) && (err as Error).cause === denied,
     );
   });
@@ -118,7 +126,7 @@ describe('rasterizeSvg', () => {
         realSpawn('/nonexistent/node-binary', args, spawnOptions),
     );
     await assert.rejects(
-      () => rasterizeSvg(redSvg, { ...options, density: 72 }),
+      () => rasterizeSvg(redSvg, { ...options, width: 30, height: 20 }),
       isUnavailable,
     );
   });
@@ -146,7 +154,8 @@ describe('rasterizeSvg', () => {
       () =>
         rasterizeSvg(heavySvg, {
           ...options,
-          density: 72,
+          width: 1000,
+          height: 1000,
           timeoutMs: 1000,
           mediaId: 'm1',
         }),
@@ -171,7 +180,8 @@ describe('rasterizeSvg', () => {
       () =>
         rasterizeSvg(heavySvg, {
           ...options,
-          density: 72,
+          width: 1000,
+          height: 1000,
           signal: controller.signal,
         }),
       (err: unknown) =>
@@ -190,7 +200,8 @@ describe('rasterizeSvg', () => {
       () =>
         rasterizeSvg(redSvg, {
           ...options,
-          density: 72,
+          width: 30,
+          height: 20,
           signal: AbortSignal.abort(),
         }),
       (err: unknown) =>
@@ -205,7 +216,8 @@ describe('rasterizeSvg', () => {
       () =>
         rasterizeSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"'), {
           ...options,
-          density: 72,
+          width: 30,
+          height: 20,
         }),
       (err: unknown) =>
         err instanceof ResizeMediaError &&
@@ -220,8 +232,9 @@ describe('rasterizeSvg', () => {
       () =>
         rasterizeSvg(redSvg, {
           ...options,
-          density: 720,
-          limitInputPixels: 1000,
+          width: 30,
+          height: 20,
+          limitInputPixels: 100,
         }),
       (err: unknown) =>
         err instanceof ResizeMediaError &&

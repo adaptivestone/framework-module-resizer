@@ -199,6 +199,35 @@ describe('validateQueueDrivers', () => {
   });
   const none = new Set<QueueDriver['validate']>();
 
+  test('SQS entries reject visibility durations above the service limit', () => {
+    for (const timing of [
+      { leaseMs: 43_200_001 },
+      { retryBackoffMs: { base: 1000, max: 43_200_001 } },
+    ]) {
+      const configured = entries({
+        bulk: {
+          driver: 'sqs',
+          queueUrl: 'https://sqs.example/bulk',
+          ...timing,
+        },
+      });
+      assert.throws(
+        () => validateQueueDrivers(configured, builtIns(), WHERE, none),
+        configError(
+          'RESIZE_CONFIG_QUEUE_INVALID',
+          "queue 'bulk'",
+          'SQS visibility limit',
+        ),
+      );
+    }
+    const configured = entries({
+      bulk: { driver: 'database', leaseMs: 43_200_001 },
+    });
+    assert.doesNotThrow(() =>
+      validateQueueDrivers(configured, builtIns(), WHERE, none),
+    );
+  });
+
   test("an unregistered driver is RESIZE_CONFIG_INVALID with today's text, custom names listed after the built-in ones", () => {
     const redis = entries({
       default: { driver: 'database' },

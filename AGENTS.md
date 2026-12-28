@@ -125,7 +125,8 @@ Keep all SVG originals private.
    and the PROCESS-WIDE sections, read only from `src/config/resize.ts`:
    - `queues`: every queue, by name: `{ driver: 'database', …timing }` or
      `{ driver: 'sqs', queueUrl, deadLetterQueueUrl?, waitTimeSeconds?, region?, endpoint?, …timing }`,
-     where timing is any of `leaseMs`, `retryBackoffMs`, `maxAttempts`, `idlePollMs`, `taskTimeoutMs`, `enqueueTimeoutMs`, `operationTimeoutMs`;
+     where timing is any of `leaseMs`, `retryBackoffMs`, `maxAttempts`, `idlePollMs`, `taskTimeoutMs`, `enqueueTimeoutMs`, `operationTimeoutMs`.
+     For SQS keep `leaseMs` and `retryBackoffMs.max` within 12 hours (43,200,000 ms).
    - `coordination`: `{ gateTtlMs, cooldownMs }` (each `600000` by default);
    - `worker`: the worker process's `enabled` switch, Sharp tuning and `stopGraceMs`, the bound on a
      stop ([Stopping a worker](./README.md#stopping-a-worker)); `worker: { enabled: true }` is enough.
@@ -335,9 +336,11 @@ still logged. See [Metrics](./README.md#metrics).
   `modulate({ saturation: 0 })`), `toColourspace('b-w')` stays in colour, and metadata calls in a step
   do nothing. Sharp work outside `rasterToSharp` has no time limit: see **Pipelines** in the
   [Config reference](./README.md#config-reference).
+- All profiles on a pipeline determine its shared raster size, even when some are cached.
+  Separate very large profiles if small requests need a lower memory budget.
+  [Rendering](./docs/render.md) covers sampling and refreshing existing previews.
 - A pipeline with steps renders the first frame of an animation only. For an SVG source a
-  `beforeStep` can get pixels larger than the source. Its scale depends on the profiles
-  configured for that pipeline. Multiply coordinates in source units by `meta.scale`.
+  `beforeStep` can get pixels larger than the source. Multiply coordinates in source units by `meta.scale`.
 - Register every pipeline in `src/resizer.ts`, so the API and the worker both have it
   (`resizer.hasPipeline(name)` checks). An unknown pipeline serves nothing. When you add or rename a pipeline, deploy
   the worker before the API requests it, and the indexes before both.

@@ -758,14 +758,20 @@ export class Resizer<Name extends string = string> {
     await this.#verifyServices(undefined);
     const { upload, limits } = this.config;
     if (upload.maxBytes > limits.sourceBytes) {
-      this.logger.warn(
+      logNeverThrow(
+        this.logger,
         `resize: upload.maxBytes (${upload.maxBytes}) is above limits.sourceBytes (${limits.sourceBytes}), so uploadOriginal() refuses a larger body with RESIZE_ORIGINAL_TOO_LARGE — raise limits.sourceBytes to accept it, or lower upload.maxBytes`,
+        undefined,
+        'warn',
       );
     }
     if (!this.#warnedNoDelete && this.#cleanup() && !hasDelete(this.storage)) {
       this.#warnedNoDelete = true;
-      this.logger.warn(
+      logNeverThrow(
+        this.logger,
         'resize: the storage has no delete(ref), so the preview files that writes replace or leave unrecorded are not deleted — add delete() to the storage driver (only if every upload() returns a new ref), or set cleanup: false',
+        undefined,
+        'warn',
       );
     }
     if (this.tasks) {
@@ -828,7 +834,8 @@ export class Resizer<Name extends string = string> {
         { code: 'RESIZE_QUEUE_NOT_SERVED' },
       );
     if (!isRouter(tasks)) {
-      timingOf(tasks, queue);
+      const timing = timingOf(tasks, queue);
+      tasks.checkTiming?.(queue, timing);
       await verifyPart(tasks, verified);
       if (tasks.servesQueue && !tasks.servesQueue(queue)) {
         throw notServed();
@@ -839,7 +846,8 @@ export class Resizer<Name extends string = string> {
     if (!carrier) {
       throw notServed();
     }
-    timingOf(tasks, queue);
+    const timing = timingOf(tasks, queue);
+    carrier.checkTiming?.(queue, timing);
     await verifyPart(carrier, verified);
     if (!carrier.gatesByTask) {
       if (!this.#locks) {

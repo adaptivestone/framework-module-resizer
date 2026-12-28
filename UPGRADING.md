@@ -3,6 +3,32 @@
 Read the sections from your current version upwards, starting with the oldest applicable change.
 See the [changelog](./CHANGELOG.md) for the release summary.
 
+## From 0.8.1 to 0.8.2
+
+Keep the public calls, built-in models, indexes and queued recipes. Deploy workers
+and producers with the same catalog and settings. Call `verify()` at startup.
+
+- Existing previews stay cached. To apply the new sampling to stored images, invalidate
+  affected previews or bump the pipeline's `version`. [Rendering](./docs/render.md)
+  now uses all profiles on that pipeline to choose a stable intermediate size.
+  A large sibling can increase the cost of a small request. Put large outputs on a
+  separate pipeline if they rarely run together. Drain old tasks before changing profiles.
+- Plain pipeline objects accept only `beforeSteps`, `steps`, `version` and
+  `serveStale`. Fix misspellings such as `beforeStep`. Class getters now take effect
+  at construction, including pipeline versions and S3 `publicBaseUrl`.
+- For animated uploads, `limits.sourcePixels` checks one frame, as it already did
+  for adoption. Keep byte and frame limits appropriate for the files you accept.
+- For SQS, keep `leaseMs` and `retryBackoffMs.max` at or below 43,200,000 ms, also in the
+  `getTiming` of a `RoutingTaskQueue`. `verify()` and the worker's start refuse more.
+  For a custom MongoDB preview schema, use numeric `actualWidth` and `actualHeight`
+  if declared. See [queue](./docs/queue.md) and [storage](./docs/storage.md).
+- MongoDB now sets retirement deadlines on the server. Existing deadlines and an
+  explicit `drainCleanup({ mediaId, now })` keep their absolute times.
+- The MongoDB store now reads the media from the primary, even when the connection or the
+  schema prefers secondaries. A custom store must do the same.
+- A `revoke`, and cleanup with zero retention, now writes the Unix epoch as `notBefore`.
+  Check this if a host job or a custom media store reads that field.
+
 ## From 0.8.0 to 0.8.1
 
 Keep the existing profiles, queue and indexes. The built-in models need no data migration.

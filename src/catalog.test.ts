@@ -79,6 +79,49 @@ test('workers accept only configured profiles and use local geometry', () => {
   );
 });
 
+test('retired profiles and formats preserve compatible work in either order', () => {
+  const retired = { ...request, profile: 'legacy', sizeKey: '@legacy' };
+  const removedFormat = { ...request, format: 'jpeg' };
+  for (const old of [retired, removedFormat]) {
+    for (const variants of [
+      [old, request],
+      [request, old],
+    ]) {
+      const result = catalog.taskVariants({ original }, scope, variants);
+      assert.deepEqual(result.requested, [variant]);
+      assert.equal(result.mismatch?.code, 'RESIZE_SIZE_INVALID');
+    }
+    assert.throws(() => catalog.taskVariants({ original }, scope, [old]), {
+      code: 'RESIZE_SIZE_INVALID',
+      retryable: false,
+    });
+  }
+  assert.throws(
+    () => catalog.taskVariants({ original }, scope, [retired, removedFormat]),
+    { code: 'RESIZE_SIZE_INVALID' },
+  );
+});
+
+test('malformed payloads cannot be treated as retired profiles', () => {
+  for (const change of [
+    { profile: 'legacy', sizeKey: '@card' },
+    { profile: '', sizeKey: '@' },
+    { format: '' },
+    { recipe: 42 },
+    { sourceRevision: undefined },
+    { generation: '' },
+  ]) {
+    assert.throws(
+      () =>
+        catalog.taskVariants({ original }, scope, [
+          request,
+          { ...request, ...change } as MissingPreview,
+        ]),
+      { code: 'RESIZE_SIZE_INVALID', retryable: false },
+    );
+  }
+});
+
 test('fresh wins over stale in either order, later rows of the same class win', () => {
   const newer = {
     ...row,

@@ -4,7 +4,7 @@ import childProcess from 'node:child_process';
 import { afterEach, mock, test } from 'node:test';
 import sharp from 'sharp';
 import { ResizeError } from '../errors.ts';
-import { svgRasterDensity } from '../helpers/svgDimensions.ts';
+import { svgRasterSize } from '../helpers/svgDimensions.ts';
 import { makeImageConfig } from '../testHelpers/resizeConfig.ts';
 import { SvgDecoder } from './svg.ts';
 
@@ -58,6 +58,39 @@ test('inspect keeps a fractional side', async () => {
   const info = await new SvgDecoder().inspect(sizedSvg(1000, 0.6), limits);
   assert.equal(info.width, 1000);
   assert.ok(Math.abs(info.height - 0.6) < 0.01, String(info.height));
+});
+
+test('inspect measures an SVG sized in physical units at 72 dpi', async () => {
+  const shape = (attributes: string, inner = '') =>
+    Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" ${attributes}>${inner}</svg>`,
+    );
+  for (const [svg, width, height] of [
+    [sizedSvg('5in', '4in'), 360, 288],
+    [sizedSvg('100pt', '50pt'), 100, 50],
+    [sizedSvg('210mm', '297mm'), 595.276, 841.89],
+    // One side in millimetres: the other in pixels, or taken from the viewBox.
+    [sizedSvg('210mm', 300), 595.276, 300],
+    [shape('width="21cm" viewBox="0 0 210 297"'), 595.276, 841.89],
+    [sizedSvg('1000pt', 0.6), 1000, 0.6],
+    // A hairline: the header rounds it to one pixel, so it is never measured under half of one.
+    [sizedSvg(1000, 0.5), 1000, 0.5],
+    [sizedSvg('0.5pt', 1000), 0.5, 1000],
+    // No size at all: the drawing's own, here 5in × 4in and a stroke in pixels.
+    [
+      shape(
+        '',
+        '<rect width="5in" height="4in" stroke="red" stroke-width="20"/>',
+      ),
+      380,
+      308,
+    ],
+  ] as const) {
+    const info = await new SvgDecoder().inspect(svg, limits);
+    const message = `${svg}: ${info.width}×${info.height}`;
+    assert.ok(Math.abs(info.width - width) < 0.01, message);
+    assert.ok(Math.abs(info.height - height) < 0.01, message);
+  }
 });
 
 test('inspect refuses raster bytes with RESIZE_SOURCE_FORMAT_UNSUPPORTED, retryable false', async () => {
@@ -202,6 +235,23 @@ test('render takes the larger scale of a box that is not proportional to the sou
   assert.deepEqual(raster.info, { width: 800, height: 400, channels: 4 });
 });
 
+test('render scales down an SVG with a side over the 32767 pixels of the renderer', async () => {
+  const decoder = new SvgDecoder();
+  for (const [width, height, expected] of [
+    [1, 40000, [1, 32222]],
+    [40000, 100, [32222, 81]],
+  ] as const) {
+    const svg = sizedSvg(width, height);
+    const source = await decoder.inspect(svg, limits);
+    const { info } = await decoder.render(
+      svg,
+      { width, height },
+      { limits, source, frames: 1 },
+    );
+    assert.deepEqual([info.width, info.height], expected);
+  }
+});
+
 test('render refuses a source without a raster pixel on a side with RESIZE_SVG_DIMENSIONS_UNSUPPORTED', async () => {
   const svg = sizedSvg(1, 100000);
   await assert.rejects(
@@ -246,38 +296,41 @@ test('render with an aborted signal starts no process and fails as an aborted re
   assert.equal(spawn.mock.callCount(), 0);
 });
 
-test('svgRasterDensity picks a density whose rendered sides fit the pixel budget', async () => {
-  const opts = { timeoutSeconds: 5 };
-  // [markup width, markup height, estimated width, estimated height, budget, scale]. The last two
-  // rows give a 10.4-pixel SVG whose natural size is estimated low (10) or right (10.4).
-  for (const [svgW, svgH, width, height, pixelBudget, largestScale] of [
-    [10, 11, 10, 11, 150, 2],
-    [10, 10, 10, 10, 213, 3],
-    [10, 10, 10, 10, 100, 1],
-    [10.4, 10.4, 10, 10, 841, 3],
-    [10.4, 10.4, 10.4, 10.4, 420, 3],
-  ]) {
-    const svg = sizedSvg(svgW, svgH);
-    const density = await svgRasterDensity(svg, width, height, {
-      ...opts,
-      pixelBudget,
-      largestScale,
-    });
-    assert.ok(density !== undefined);
-    // The renderer's own sides at that density.
-    const meta = await sharp(svg, { density }).metadata();
-    assert.ok(
-      (meta.width ?? 0) * (meta.height ?? 0) <= pixelBudget,
-      `${width}×${height} at ${density} dpi renders ${meta.width}×${meta.height}, over ${pixelBudget}`,
+test('svgRasterSize renders whole pixels on both sides, at or above the requested scale', () => {
+  const opts = { pixelBudget: 50_000_000 };
+  for (const [width, height, largestScale, expected] of [
+    [300, 200, 1, [300, 200]],
+    [300, 200, 1000 / 300, [1002, 668]],
+    // Never below the natural size.
+    [1200, 630, 100 / 1200, [1200, 630]],
+    [401, 309, 0.25, [401, 309]],
+    [595.28, 841.89, 0.25, [595, 842]],
+    [1000, 0.5, 0.1, [1000, 1]],
+  ] as const) {
+    const size = svgRasterSize(width, height, { ...opts, largestScale });
+    assert.deepEqual(
+      [size?.width, size?.height],
+      expected,
+      `${width}×${height} × ${largestScale}`,
     );
   }
-  // A source well inside the budget keeps the density of its scale.
-  assert.equal(
-    await svgRasterDensity(sizedSvg(10, 11), 10, 11, {
-      ...opts,
-      pixelBudget: 100_000,
-      largestScale: 2,
-    }),
-    144,
-  );
+});
+
+test('svgRasterSize stays within the pixel budget and the renderer side limit', () => {
+  for (const [width, height, pixelBudget, largestScale] of [
+    [10, 11, 150, 2],
+    [10, 10, 213, 3],
+    [10, 10, 100, 1],
+    [10.4, 10.4, 841, 3],
+    [10.4, 10.4, 420, 3],
+    [40000, 100, 50_000_000, 2],
+  ]) {
+    const size = svgRasterSize(width, height, { pixelBudget, largestScale });
+    assert.ok(size);
+    assert.ok(
+      size.width * size.height <= pixelBudget &&
+        Math.max(size.width, size.height) <= 32767,
+      `${width}×${height}: ${size.width}×${size.height}`,
+    );
+  }
 });

@@ -52,8 +52,8 @@ interface IdentifiedOriginal {
 const ORIGINAL_CODES = new Map([
   ['RESIZE_SOURCE_FORMAT_UNSUPPORTED', 'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED'],
   ['RESIZE_SOURCE_METADATA_MISSING', 'RESIZE_ORIGINAL_METADATA_MISSING'],
-  // Sharp's pixel limit, and the SVG decoder's own check of limits.sourcePixels, before its density
-  // probe.
+  // Sharp's pixel limit, and the SVG decoder's own check of limits.sourcePixels, before it
+  // reads the natural size.
   ['RESIZE_SOURCE_TOO_LARGE', 'RESIZE_ORIGINAL_TOO_MANY_PIXELS'],
 ]);
 
@@ -185,15 +185,12 @@ async function verifyDecodes(
   }
 }
 
-/**
- * Identify the bytes and hold them to `limits.sourcePixels`. `countFrames: false` means pages count
- * as 1: a worker checks one frame, and the plan bounds how many it decodes.
- */
+/** Upload, adoption and rendering check a single frame. The render plan caps the decoded stack. */
 async function identifyOriginal(
   decoders: DecoderSet,
   body: Buffer,
   config: ResizeConfig,
-  { verb, countFrames }: { verb: Verb; countFrames: boolean },
+  verb: Verb,
 ): Promise<IdentifiedOriginal> {
   let identified: IdentifiedSource;
   try {
@@ -202,10 +199,9 @@ async function identifyOriginal(
     throw originalError(cause, verb);
   }
   const { info } = identified;
-  const pages = countFrames ? (info.pages ?? 1) : 1;
-  if (info.width * info.height * pages > config.limits.sourcePixels) {
+  if (info.width * info.height > config.limits.sourcePixels) {
     throw new ResizeOriginalError(
-      `resize ${verb}: image ${info.width}x${info.height}x${pages}f exceeds limits.sourcePixels (${config.limits.sourcePixels})`,
+      `resize ${verb}: image ${info.width}x${info.height}x1f exceeds limits.sourcePixels (${config.limits.sourcePixels})`,
       { code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS' },
     );
   }
@@ -396,10 +392,12 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
       );
     }
-    const measured = await identifyOriginal(this.#decoders, body, config, {
-      verb: 'uploadOriginal',
-      countFrames: true,
-    });
+    const measured = await identifyOriginal(
+      this.#decoders,
+      body,
+      config,
+      'uploadOriginal',
+    );
     if (!config.upload.formats.includes(measured.format)) {
       throw new ResizeOriginalError(
         `resize uploadOriginal: format ${measured.format} is disabled by upload.formats`,
@@ -536,7 +534,7 @@ export class Uploader {
       this.#decoders,
       body,
       this.#config,
-      { verb: 'adoptOriginal', countFrames: false },
+      'adoptOriginal',
     );
     if (this.#isPublic(ref)) {
       this.#checkPublic(measured, 'adoptOriginal');

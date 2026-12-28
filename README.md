@@ -66,6 +66,11 @@ one or both bounds. Enlargement is opt-in. The default output is WebP. Pass `for
 other encoders. Share the same profiles, settings and pipeline versions across API and workers.
 Unknown fields such as `format` or `pipline` fail at setup.
 
+Each pipeline sizes its shared raster from all of its configured profiles. A card uses the
+same sampling alone, in a batch or when other profiles are cached. Only missing requested
+variants are encoded. A large profile can increase the cost of smaller ones. See
+[consistent sampling](./docs/render.md#consistent-sampling) for sizing and cache behaviour.
+
 | Need | Call |
 | --- | --- |
 | URL for one profile | `resizer.url(file, 'card')` |
@@ -394,7 +399,7 @@ are configured with `upload.formats` and encoder settings with `encode.formats`.
 | `encode.sharpen` | `{ cover: true, inside: false }` | Mild sharpening after resizing, by geometry mode, or `false` |
 | `encode.flatten` | `{ formats: ['jpeg'], background: '#ffffff' }` | Formats whose transparency is flattened |
 | `limits.inputPixels` | `268402689` | Sharp's input limit on the bytes a decoder reads (one frame of an animation); pixels the module renders itself are not limited by it |
-| `limits.sourcePixels` | `50000000` | Largest frame, rejected before decoding |
+| `limits.sourcePixels` | `50000000` | Maximum pixels in one frame on upload and adoption. Also bounds the decoded animation stack |
 | `limits.sourceBytes` | `268435456` (256 MiB) | Largest original a worker, inline `ensure()` or `adoptOriginal()` reads into memory, and largest body `uploadOriginal()` accepts whatever `upload.maxBytes` says. Above this limit a task is dead-lettered at once with `RESIZE_SOURCE_TOO_LARGE`. Inline `ensure()` reports that code in `issues` and `adoptOriginal()` rejects with it. `uploadOriginal()` rejects with `RESIZE_ORIGINAL_TOO_LARGE` and stores nothing. Not signed into previews, so raising it regenerates nothing. It holds an uncompressed 8-bit TIFF at the default `limits.sourcePixels` (143 MiB), not a 16-bit one (286 MiB), which is refused. A host that holds those or long animated GIFs, or that raises `limits.sourcePixels`, raises this too |
 | `limits.resultDimension` | `5000` | Largest side of a profile and its rendered output. Derived sides stay within this limit |
 | `limits.animationFrames` | `64` | Frame limit per animated output; each size is independently shortened to fit `min(sourcePixels, inputPixels)` at the larger of source and output frame size. Other requested sizes cannot shorten it |
@@ -408,6 +413,8 @@ are configured with `upload.formats` and encoder settings with `encode.formats`.
 `default` pipeline exists even without explicit steps. Use `beforeSteps` on decoded pixels and
 `steps` on each sized raster. Change `version` whenever a step changes pixels. A pipeline can force
 `serveStale: false` even when a profile allows quality-only changes. See [Freshness](#freshness).
+Plain pipeline objects reject unknown keys. The registry reads `version`, `serveStale`,
+`beforeSteps` and `steps` once, including getters on a class instance.
 
 A `beforeStep` is `(raster, { media, source, scale, signal }) => Raster` (or a promise of one).
 It runs once per task, before any resize, on the decoded first frame as a `Raster`
@@ -431,9 +438,8 @@ const pipelines = {
 `source` is the decoder's `SourceInfo` for the original. For a raster source the step sees the
 upright original at its own size; a vector source (SVG) is rendered at least at its natural size
 and can be larger, so multiply coordinates stored in the source's units by `scale` (the width of
-the raster the step receives divided by `source.width`). For vector `beforeSteps` the decoder
-considers all profiles configured on that pipeline, so the input scale is stable across
-request subsets and cache hits. See [SVG sizing](./docs/render.md). When a step changes the size, every
+the raster the step receives divided by `source.width`). See [SVG sizing](./docs/render.md).
+When a step changes the size, every
 variant is planned from its result. A `beforeStep` or `variantStep` that resolves with anything that
 is not a one-frame `Raster` (a `Buffer`, a Sharp instance, a raster whose `data` length does not
 match its `info`) fails with `ResizeSetupError` `RESIZE_PIPELINE_STEP_INVALID`, and so does
@@ -540,7 +546,9 @@ are `defaultQueueOptions` in `…/config/resize.js`:
 
 `leaseMs`, `idlePollMs` and `taskTimeoutMs` can be at most `2147483647` (about 24.8 days), the
 longest a timer can wait: a larger value is `RESIZE_CONFIG_QUEUE_LEASE_INVALID` or
-`RESIZE_CONFIG_QUEUE_INVALID`.
+`RESIZE_CONFIG_QUEUE_INVALID`. For SQS, both `leaseMs` and `retryBackoffMs.max` must also
+fit the 12-hour visibility limit (43,200,000 ms). A renewal is limited by the time left
+since the original receipt. See [queue timing](./docs/queue.md).
 
 Sharp process tuning is a worker option: `runWorker({ sharp: { concurrency, cache } })`. Keep
 `concurrency × sharp.concurrency ≈ CPU cores`.
@@ -691,8 +699,10 @@ after its demand changed is rescheduled to render the remaining variants. Broker
 identical payloads. New sizes or revisions can run concurrently. A separate queue such as `bulk`
 has its own gate. See [the delivery contract](./docs/queue.md).
 
-Mongo uses an active row per Resizer, media, pipeline and queue. A durable merge preserves new
-demand while a task is running. A failed delivery with additional pending demand emits
+Mongo uses an active row per Resizer, media, pipeline and queue. It inserts and merges
+demand with majority write concern, and confirms a duplicate only once the held demand is on
+a majority. If a merged task includes a retired profile or format, the worker saves
+compatible variants before reporting `RESIZE_SIZE_INVALID`. A failed delivery with additional pending demand emits
 `onTaskFailed` and the next claim starts with a fresh attempt budget. A confirmed dead task
 emits `onTaskDeadLettered` and holds the gate until cooldown.
 A broker uses an owner token and a lock per canonical payload. Its lease must cover the time
@@ -813,6 +823,7 @@ from a client's input: within those buckets it would publish previews of someone
 `amazonaws.com.cn` in both forms. SVG objects are uploaded with `Content-Disposition: attachment`.
 Synchronous bucket URLs use `region`, then `AWS_REGION`, then `us-east-1`. When only an
 injected client or shared SDK profile knows the region, set `region` or `publicBaseUrl` explicitly.
+`S3Storage` reads its options once at construction, including prototype getters.
 
 Every public object `S3Storage` uploads (previews and public raster originals, and a host's own
 direct uploads) carries `Cache-Control: public, max-age=31536000, immutable`, unless `cacheControl`
@@ -846,7 +857,7 @@ and `createResizeModels(connection)` registers the package's two models. `MongoT
 `timing` is every queue name's timing, `getTiming(queue)` one name's (read on that name's first
 use; when it gives none, `timing` applies), and `queues` the names it serves (`servesQueue`;
 default every name); `mongoParts` passes one `timing` for every name. A model-shaped media object
-needs `findById` and `findOneAndUpdate`. The store commits previews and any measured dimensions
+needs `findById` and `findOneAndUpdate`; without `aggregate` a drain uses the application clock. The store commits previews and any measured dimensions
 in one conditional update pipeline. Media model middleware must accept an update array. Keep
 `minimize: false` and spread `resizeMediaSchemaFragment`. `MongoMediaStore.verify()` rejects
 an outdated schema with `RESIZE_MONGO_MEDIA_MODEL_OUTDATED`. See the [atomic write contract](./docs/storage.md).
@@ -1031,7 +1042,10 @@ is queued, and that owner travels with the task. `MongoLockStore` keeps the owne
     name.
   - Optionally `getTiming(queue)`: that name's timing (missing values default); the core reads it
     once per name, on that name's first use. A queue with one timing for every name ignores the
-    argument. Also optionally `verify()`.
+    argument.
+  - Optionally `checkTiming(queue, timing)`: throw when this backend cannot keep that complete
+    timing, as SQS over 12 hours. `verify()` and the worker's start ask it, of the carrier, also when
+    the timing comes from a router. Also optionally `verify()`.
 
 **`RoutingTaskQueue`** (`…/drivers.js`) is the shipped router: `new RoutingTaskQueue(routes, {
 getTiming? })`, where `routes` maps each queue name to a task queue, or to a builder
@@ -1160,11 +1174,11 @@ or a key of the wrong type, does not compile.
 `uploadOriginal()` stores the bytes unchanged. The format and dimensions come from the decoders'
 `inspect` (Sharp's metadata for raster images and SVG). SVG stays `.svg` (`image/svg+xml`) as a
 private original, and is an input format only. Its size comes from Sharp, including one derived from
-`viewBox`; a fractional natural size is stored rounded, at least 1 px a side; unreadable or unsized
-SVG is rejected. The module does not sanitize SVG markup. It renders an SVG once per task, before any
-pipeline step, in a separate Node process. By default the largest requested preview determines
-the render scale. With `beforeSteps` the decoder uses the largest scale required by the pipeline's
-configured profiles, at least the natural size, subject to renderer limits. Steps get pixels.
+`viewBox`; `mm`, `in` and `pt` count at 72 dpi, so A4 is 595×842; a fractional natural size is stored
+rounded, at least 1 px a side; unreadable or unsized SVG is rejected. The module does not sanitize
+SVG markup. It renders an SVG once per task, before any pipeline step, in a separate Node process. The
+largest scale required by the pipeline's configured profiles determines the raster size, at least the
+natural size and subject to renderer limits. Steps get pixels.
 
 `namespace` is a placement hint, not authorization. Previews inherit it, so it appears in their
 public URLs: put nothing in it you would not publish, such as a user id. Set it at upload and keep
@@ -1544,7 +1558,10 @@ reading, saving or requesting more work. See the [store protocol](./docs/storage
 With `cleanup: true` (the default), revision-capable stores retain retired preview URLs for
 `cleanupRetentionMs` after replacement or invalidation: 24 hours by default. Mongo persists the
 removed refs and their deadline in `resizeCleanup` in the same atomic write that removes their
-rows. A successful replacement therefore keeps a URL that a previous response or cached page still
+rows. Mongo calculates the deadline from its server clock at that write. It uses the same
+clock to check due entries unless you pass an explicit `now` to `drainCleanup`. With zero
+retention, and in `revoke`, the deadline is the Unix epoch: due on every clock.
+A successful replacement therefore keeps a URL that a previous response or cached page still
 names. Set retention for the longest page-cache and delayed-loading horizon your host supports.
 The full contract is in [Revisioned media writes and cleanup](./docs/storage.md).
 
@@ -1563,7 +1580,8 @@ missing object is success. Query/index the deadline field as needed for the host
 `cleanupRetentionMs: 0` permits immediate retirement; use a positive value to preserve old URLs.
 
 **Immediate revocation.** `revoke({ mediaId, pipeline? })` increments the generation before deleting
-the scope's current and previously retired URLs, ignoring their retention deadlines. It needs a
+the scope's current and previously retired URLs, ignoring their retention deadlines.
+Passing `pipeline` leaves other pipelines' pending files untouched, even when due. It needs a
 revision-capable media store and storage with `delete`. A render already running cannot restore
 those rows afterward. CDN and browser caches are separate: purge the CDN when previously cached
 content must disappear immediately. Revocation removes previews, not the original media document.
@@ -1574,10 +1592,11 @@ unknown write outcomes and uploads abandoned during a crash.
 
 **Reference rules.** Refs compare in their JSON storage form with sorted keys, ignoring a top-level
 `namespace` placement hint. Persist each object's ref consistently: extra fields that a storage
-driver ignores can otherwise make one file look like two. Keep media reads on the primary. Run
-drains, revocation and `deleteMedia()` after the host transaction commits; deleting a storage object
-cannot be rolled back with the database. Inline generation that may reclaim unpublished files
-also belongs outside a transaction.
+driver ignores can otherwise make one file look like two. The MongoDB store reads the media from the
+primary, whatever the connection or the schema prefers. A custom store, or a model that is not a
+Mongoose one, must do the same. Run drains, revocation and `deleteMedia()` after the host transaction
+commits; deleting a storage object cannot be rolled back with the database. Inline generation that
+may reclaim unpublished files also belongs outside a transaction.
 
 A host that copies preview refs between documents, shares a bucket with a second database, or uses
 a driver that returns the same address for multiple uploads must disable automatic deletion. Such
@@ -1996,7 +2015,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_CONFIG_INVALID` | `false` | The config is malformed, and the message names the part: a config (or config file) that is not an object, a `storage` section without a driver name, an empty or whitespace-only `rootDir` or `privateRootDir` of local storage (also from `new LocalFsStorage()`, at construction: `''` would resolve to the working directory, and `'.'` says that on purpose; `publicBaseUrl: ''` stays valid), a `storage` or `queues` driver name the Resizer does not have (not `'local'` / `'s3'` or `'database'` / `'sqs'`, nor a name in its `drivers`; checked when the Resizer first reads that section, so for a config file on first use or in `verify()`, and a disabled worker never checks it: it logs a `warn`, and the command resolves `false`, so a CLI entry that forwards the result, as the framework docs require, exits 1), a `database` section of `createResizer` without driver `'mongo'` (or a registered one), a `'mongo'` `database` section whose `connection` is not a Mongoose connection (`mongoose` itself is refused: pass `mongoose.connection`) or whose `mediaModel` has no `findById` and `findOneAndUpdate` functions, a `'database'` queue in a `createResizer` config without a `database` section, a `queues` map that is not an object of names, a `queues` entry with a blank name or without a `driver`, an SQS entry without `queueUrl`, two SQS entries with the same `queueUrl`, a `queue` that is neither a queue name nor `false`, a process-wide section (`queues`, `worker`, `coordination`) outside `src/config/resize.ts` (in another file, or in the `config` option), a `worker` section that is not an object or whose `enabled` (boolean), `sharpConcurrency` (positive integer) or `sharpCache` (boolean) has the wrong type (each key is optional and defaults), a `worker.stopGraceMs` (or `runWorker`'s `stopGraceMs`) that is not a non-negative integer of at most 2147483647, an unknown `worker` key (e.g. a misspelled `sharpConcurency`), an `engine` or `decoders` key in a config (each is an option, in code), or image settings of the wrong type (`upload.verify`, `animated`, `encode.formats`, `encode.flatten`, `encode.sharpen`, `limits`, `concurrency`; `limits.processingTimeoutSeconds` above 3600 too, the longest Sharp accepts), a `cleanup` that is not a boolean (as a config key, or as the option of `new Resizer`, `createResizer` or `new FrameworkResizer`, which throws at construction), a pipeline's `serveStale` that is not a boolean (at construction), or a `stopBeforeTimeoutMs` of `createSqsHandler()` below its least — fix what the message names. A config file fails on first use or `verify()`; a config object passed in code, at construction (a config function: at first use), except an unregistered `queues` or `database` driver name in it and what a driver checks in its own section (the `'mongo'` `connection` and `mediaModel`, say), which are reported on first use or `verify()` (an unregistered `storage` driver in it throws at construction) |
 | `RESIZE_CONFIG_MEDIA_MODEL_MISSING` | — | ``resize config: `mediaModelName` is required``: set it in the host `src/config/resize.ts` (or the `configName` file named in the message). It is thrown when the file is read, so every call fails, `uploadOriginal()` too |
 | `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` | — | `mediaModelName` does not match a registered host model. `FrameworkMediaStore` looks the model up on each use, so `verify()` (which a worker runs at start) and the first call that reads or writes the media model throw it, such as inline `ensure()` or `invalidate()`. `uploadOriginal()` does not use the model and still succeeds — fix the name in the config file the message names |
-| `RESIZE_CONFIG_QUEUE_INVALID` | — | A timing value is invalid. Check the named field on the affected queue and run `verify()` again. |
+| `RESIZE_CONFIG_QUEUE_INVALID` | — | A timing value is invalid. SQS limits `leaseMs` and `retryBackoffMs.max` to 43,200,000 ms. Check the named field and run `verify()` again. |
 | `RESIZE_CONFIG_QUEUE_LEASE_INVALID` | — | See `RESIZE_CONFIG_QUEUE_INVALID`. |
 | `RESIZE_CONFIG_QUEUE_UNKNOWN` | — | On first use or from `verify()`: the Resizer's queue name (its `queueName` option, or its file's `queue`, or the implied `'default'` when the file sets none) is not an entry of `queues` in `src/config/resize.ts` — add `queues.<name>` (e.g. `queues: { default: { driver: 'database' } }`), set `queue`/`queueName` to a defined name, or `queue: false` (`tasks: false` when the name came from the option) for inline-only generation |
 | `RESIZE_CONFIG_REMOVED_KEY` | — | A removed key or an old shape is still in a config (a config file, an environment override, a config passed to `new Resizer`) or in an option (a task queue's `timing`, the `S3Storage` option `publicUrl`, `runResizeWorker({ configName })`), or the worker got its removed `--config` flag: move it to the path the message names. The list is in [Removed keys](./UPGRADING.md#removed-keys). |
@@ -2039,7 +2058,7 @@ Every code the module raises, sorted so you can search for it. `retryable` is wh
 | `RESIZE_METRICS_INVALID` | — | At construction: the `metrics` option is not a sink (`null`, or no `count()` and `timing()` functions), or `new LogMetrics(logger, { summaryIntervalMs })` got an interval that is not a positive integer of at most 2147483647 — pass `new LogMetrics(logger)`, `new NoopMetrics()` or your own `ResizeMetrics`, or leave `metrics` out for the default |
 | `RESIZE_MONGO_INDEX_MISSING` | — | From `verify()` or at worker start, logged once as an `error` by the first added task (once per model, in the background: reads never wait for it, and the line names the code and what the gap costs: concurrent adds can each store a duplicate active task, or, for a unique index without the filter, nothing queues), or the warning "reported a task in flight without its id": the `ResizeTask` collection has no gate index — unique on exactly `{ resizer: 1, fileId: 1, pipeline: 1, queue: 1 }` with `partialFilterExpression: { active: true }` (or `{ active: { $eq: true } }`) — or does not exist yet, or an index on those keys lacks `unique` or that partial filter, or Mongoose's own index build (`autoIndex`) failed (the error's `cause`, e.g. duplicate active rows) (without the filter every add after a completed task is in flight with no id and nothing queues). Create it through your migration (e.g. `ResizeTask.createIndexes()` or `syncIndexes()`; drop a wrong index on those keys first); the module never creates indexes, and a worker on the framework CLI (`autoIndex` off) neither builds them nor waits for a build: create them before it starts |
 | `RESIZE_MONGO_LOCK_MODEL_OUTDATED` | — | From `verify()` or at worker start: the lock model's strict schema has no `owner` field, so no lock could be released before it expires (e.g. a `ResizeLock` model registered on the connection before this version, which `createResizeModels` returns as it is) — add `owner: { type: String }` (see `resizeLockFields` in `…/drivers/mongo.js`) |
-| `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` | — | Mongo schema verification found missing or incompatible paths. Spread the current `resizeMediaSchemaFragment`. Include `original.storageRef`, `original.sourceRevision`, both original dimensions, `resizeGenerations`, `resizeCleanup` and `previews`. Use document arrays or `Mixed` for both lists. Keep the full preview row including `identity`, `origin`, `encodeSig`, `profileStamp`, `sourceRevision` and `generation`. See [the revisioned store contract](./docs/storage.md). |
+| `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` | — | Mongo schema verification found missing or incompatible paths. Spread the current `resizeMediaSchemaFragment`. Include `original.storageRef`, `original.sourceRevision`, both original dimensions, `resizeGenerations`, `resizeCleanup` and `previews`. Use document arrays or `Mixed` for both lists. Keep the full preview row including `identity`, `origin`, `encodeSig`, `profileStamp`, `sourceRevision` and `generation`. Declared `actualWidth` and `actualHeight` must preserve numbers. See [the revisioned store contract](./docs/storage.md). |
 | `RESIZE_MONGO_MODEL_MISSING` | — | From `verify()` or at worker start: a model does not resolve: the `ResizeTask` model (scaffold `src/models/ResizeTask.ts`), the lock model (the framework's `Lock`, needed only beside a task queue without `gatesByTask`, or the model passed to `MongoLockStore`), or the media model of a plain `MongoMediaStore` (framework hosts get `RESIZE_CONFIG_MEDIA_MODEL_UNKNOWN` instead) |
 | `RESIZE_MONGO_MODEL_OUTDATED` | — | The task schema lacks required fields. Inherit `ResizeTaskModel` directly. Move custom fields and indexes into the subclass and run a migration before starting the workers. See [Upgrading](./UPGRADING.md#from-070-to-080). |
 | `RESIZE_MONGO_MODEL_REQUIRED` | — | `new MongoMediaStore()` / `new MongoLockStore()` / `new MongoTaskQueue()` needs exactly one of `model` or `getModel` — or use `mongoParts(connection, { mediaModel })` |

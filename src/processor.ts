@@ -34,6 +34,7 @@ import {
 } from './errors.ts';
 import { expectedOrigin, sameOriginal, storedDims } from './freshness.ts';
 import { asBuffer, isBytes } from './helpers/bytes.ts';
+import { cleanupDeadline } from './helpers/cleanupClock.ts';
 import { hasErrorClass } from './helpers/errorClass.ts';
 import { logNeverThrow, notRetryable } from './helpers/log.ts';
 import { generationOf, writeExpectation } from './helpers/mediaRevision.ts';
@@ -453,8 +454,11 @@ async function loadSource(
   if (mismatch !== undefined) {
     if (info.format === mismatch.stored) {
       // A host decoder lists a built-in format and refused these bytes; a later decoder read them.
-      logger.warn(
+      logNeverThrow(
+        logger,
         `${who}: media ${mediaId} is stored as '${mismatch.stored}'; the first decoder listing '${mismatch.stored}' refused these bytes, and another decoder read them`,
+        undefined,
+        'warn',
       );
     } else {
       const why =
@@ -463,8 +467,11 @@ async function loadSource(
           : mismatch.reason === 'refused'
             ? 'its decoder refused the bytes'
             : 'its decoder read another of its formats';
-      logger.warn(
+      logNeverThrow(
+        logger,
         `${who}: media ${mediaId} is stored as '${mismatch.stored}' but its bytes are '${info.format}' (${why}); rendering it as '${info.format}'`,
+        undefined,
+        'warn',
       );
     }
   }
@@ -713,13 +720,17 @@ export class Processor {
       this.#deps.cleanupRetentionMs ??
       this.#deps.config.cleanupRetentionMs ??
       86_400_000;
-    if (!Number.isSafeInteger(retention) || retention < 0) {
+    if (
+      !Number.isSafeInteger(retention) ||
+      retention < 0 ||
+      retention > 8.64e15 - Date.now()
+    ) {
       throw new ResizeSetupError(
-        'resize: cleanupRetentionMs must be a non-negative safe integer',
+        'resize: cleanupRetentionMs must be a non-negative safe integer within the Date range',
         { code: 'RESIZE_CONFIG_INVALID' },
       );
     }
-    return new Date(Date.now() + retention);
+    return cleanupDeadline(retention);
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
@@ -744,11 +755,15 @@ export class Processor {
     const result = await media.invalidatePreviews({
       ...opts,
       resizer: name,
-      cleanup: { notBefore: new Date() },
+      cleanup: { notBefore: cleanupDeadline(0) },
       revoke: true,
     });
-    const deleted = await this.drainCleanup({
+    const deleted = await drainDeferredCleanup({
+      media,
+      storage,
+      resizer: name,
       mediaId: opts.mediaId,
+      pipeline: opts.pipeline,
       limit: Number.MAX_SAFE_INTEGER,
     });
     return { ...deleted, status: result.status };
@@ -778,8 +793,11 @@ export class Processor {
     // retrying it cannot make the source appear.
     const media = await mediaStore.loadMedia(task.mediaId);
     if (!media) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} missing (no doc) — no-op complete`,
+        undefined,
+        'info',
       );
       return { requested: task.previews.length, rendered: 0 };
     }
@@ -870,8 +888,11 @@ export class Processor {
       opts.detached,
     );
     if (!refreshed) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} was deleted while processing — no-op complete`,
+        undefined,
+        'info',
       );
       return { requested: requested.length, rendered: 0 };
     }
@@ -889,8 +910,11 @@ export class Processor {
       !this.#warnedBackfill
     ) {
       this.#warnedBackfill = true;
-      logger.warn(
+      logNeverThrow(
+        logger,
         `resize worker: the media store did not record the original's dimensions of media ${task.mediaId} — a MediaStore must save backfillDims in commit`,
+        undefined,
+        'warn',
       );
     }
     // The coverage below counts this worker's own rows, so it cannot see a store that lost a field
@@ -1239,15 +1263,28 @@ export class Processor {
     const rules = planRules(config, scope, pipeline, engine.animatedFormats);
     let plans = planVariants(info, pending, rules);
 
-    // Pixel-based beforeSteps need a stable input scale across request subsets and cache hits.
-    // Only the decode box uses the whole pipeline. Render just the missing variants.
-    const decodePlans =
-      info.vector && beforeSteps.length > 0
-        ? planVariants(info, catalog.forDecode(pipelineName), rules)
-        : plans;
+    // Every sampling pass must be stable across request subsets and cache hits.
+    // Raster beforeSteps see the full source. Size their reduction from the step
+    // result, since a crop can change which profile needs the largest scale.
+    const pipelineBox = (source: SourceInfo, atLeastOwnSize: boolean) =>
+      decodeBox(
+        source,
+        planVariants(source, catalog.forDecode(pipelineName), rules),
+        {
+          atLeastOwnSize,
+          pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
+        },
+      );
+    // Resampling a GIF stack in the decoder can change the first frame when more
+    // pages are requested. Let renderSize resize each budgeted frame separately.
+    const inputBox =
+      !info.vector &&
+      (beforeSteps.length > 0 || (rules.animate && info.animated))
+        ? { width: info.width, height: info.height }
+        : pipelineBox(info, beforeSteps.length > 0);
     let raster: Raster | undefined = await decodeSource(
       source,
-      decodeBox(info, decodePlans, { atLeastOwnSize: beforeSteps.length > 0 }),
+      inputBox,
       {
         limits,
         signal,
@@ -1284,7 +1321,7 @@ export class Processor {
         );
       }
       // A step that changed the size made a new image. A vector's decoded pixels may be denser
-      // because of a sibling profile: plan from the result's natural size, not that decode density.
+      // because of a sibling profile: plan from the result's natural size, not that decode size.
       let planned = info;
       if (width !== rendered.width || height !== rendered.height) {
         planned = {
@@ -1298,12 +1335,11 @@ export class Processor {
         };
         plans = planVariants(planned, pending, rules);
       }
-      // An intermediate resize to the requested subset would reintroduce batch-dependent
-      // sampling for vectors. Resize those directly from the shared step result.
+      // Vectors already use the pipeline's raster size. Keep their full step result.
       if (!info.vector) {
         raster = await reduceToBox(
           raster,
-          decodeBox(planned, plans, { atLeastOwnSize: false }),
+          pipelineBox(planned, false),
           engine,
           engineOptions,
         );

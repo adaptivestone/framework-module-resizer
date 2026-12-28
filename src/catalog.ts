@@ -211,7 +211,7 @@ export class Catalog {
     }
   }
 
-  /** One variant per profile suffices to size the shared input to vector beforeSteps. */
+  /** One variant per profile suffices to size the pipeline's shared raster. */
   forDecode(pipeline: string): CompiledVariant[] {
     const variants: CompiledVariant[] = [];
     for (const profile of this.#profiles.values()) {
@@ -321,28 +321,40 @@ export class Catalog {
     const generation = generationOf(media, scope);
     const selected = new Set<CompiledVariant>();
     const otherRecipes = new Set<CompiledVariant>();
+    let missingProfile: string | undefined;
     for (const variant of variants) {
+      // A removed profile or format can be part of an otherwise valid merged task.
+      // Reject malformed payloads before treating them as retired catalog entries.
       if (
-        variant?.sourceRevision &&
-        variant.generation &&
-        (variant.sourceRevision !== media.original?.sourceRevision ||
-          variant.generation !== generation)
+        !variant ||
+        typeof variant.profile !== 'string' ||
+        !/^[A-Za-z0-9_-]+$/.test(variant.profile) ||
+        variant.sizeKey !== `@${variant.profile}` ||
+        typeof variant.format !== 'string' ||
+        !variant.format.trim() ||
+        typeof variant.recipe !== 'string' ||
+        !variant.recipe.trim() ||
+        typeof variant.sourceRevision !== 'string' ||
+        !variant.sourceRevision.trim() ||
+        typeof variant.generation !== 'string' ||
+        !variant.generation.trim()
+      ) {
+        throw invalidTaskProfile(variant?.sizeKey);
+      }
+      if (
+        variant.sourceRevision !== media.original?.sourceRevision ||
+        variant.generation !== generation
       ) {
         continue;
       }
-      const compiled =
-        typeof variant?.sizeKey === 'string'
-          ? this.#find(scope.pipeline, variant.sizeKey, variant.format)
-          : undefined;
-      if (
-        !compiled ||
-        compiled.profile !== variant.profile ||
-        typeof variant.recipe !== 'string' ||
-        !variant.recipe ||
-        !variant.sourceRevision ||
-        !variant.generation
-      ) {
-        throw invalidTaskProfile(variant?.sizeKey);
+      const compiled = this.#find(
+        scope.pipeline,
+        variant.sizeKey,
+        variant.format,
+      );
+      if (!compiled) {
+        missingProfile ??= variant.sizeKey;
+        continue;
       }
       // Mongo can merge demand across a settings change. The worker may only render
       // an explicitly requested local recipe, regardless of the order in the task.
@@ -353,7 +365,10 @@ export class Catalog {
       }
     }
     const unmatched = [...otherRecipes].find((v) => !selected.has(v));
-    const mismatch = unmatched && invalidTaskProfile(unmatched.sizeKey);
+    const mismatchedSize = missingProfile ?? unmatched?.sizeKey;
+    const mismatch = mismatchedSize
+      ? invalidTaskProfile(mismatchedSize)
+      : undefined;
     if (mismatch && !selected.size) {
       throw mismatch;
     }

@@ -175,12 +175,13 @@ export function groupBySize(plans: readonly VariantPlan[]): VariantPlan[] {
 /**
  * The box a decoder renders: the source scaled by the largest factor any plan needs. With
  * `atLeastOwnSize` (beforeSteps see the whole source) it is at least the source's own size; a
- * raster box never exceeds the source, a vector box may.
+ * raster box never exceeds the source, a vector box may, up to `pixelBudget`. The plans of a whole
+ * pipeline can need more than the budget, and must not take the smaller outputs down with them.
  */
 export function decodeBox(
   info: SourceInfo,
   plans: readonly VariantPlan[],
-  opts: { atLeastOwnSize: boolean },
+  opts: { atLeastOwnSize: boolean; pixelBudget?: number },
 ): DecodeBox {
   const { width: w, height: h } = info;
   // With no plan (the Processor never asks) the scale stays 0 and the box is the smallest, 1×1.
@@ -196,7 +197,19 @@ export function decodeBox(
   }
   // The epsilon keeps a float product such as 6000 × 0.3 at 1800, not 1801.
   const boxSide = (n: number) => Math.max(1, Math.ceil(n * scale - 1e-6));
-  return { width: boxSide(w), height: boxSide(h) };
+  const box = { width: boxSide(w), height: boxSide(h) };
+  const { pixelBudget = Number.POSITIVE_INFINITY } = opts;
+  if (!info.vector || box.width * box.height <= pixelBudget) {
+    return box;
+  }
+  // The scale at which (w × scale + 1) × (h × scale + 1) is the budget: the box is rounded down,
+  // and a decoder that keeps the proportions may round each side up.
+  const area = w * h;
+  const sum = w + h;
+  scale =
+    (Math.sqrt(sum ** 2 + 4 * area * (pixelBudget - 1)) - sum) / (2 * area);
+  const cappedSide = (n: number) => Math.max(1, Math.floor(n * scale));
+  return { width: cappedSide(w), height: cappedSide(h) };
 }
 
 /**

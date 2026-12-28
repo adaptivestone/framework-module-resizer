@@ -113,8 +113,8 @@ function processorOn(
         pipeline,
         formats,
         mode: 'inside',
-        width: 2000,
-        height: 1200,
+        width: 200,
+        height: 120,
       },
       short: {
         pipeline,
@@ -283,15 +283,22 @@ const resizes = (engine: FakeEngine) =>
   assert.equal(store.commitCalls.length, 1);
 }
 
-// A beforeStep in plain JS: the raster goes through the reduction to the plan's box, then its size.
+// A source larger than the whole pipeline needs a reduction after the JS beforeStep.
 {
-  const { inline, engine, fileOf } = processorOn({
-    tinted: {
-      beforeSteps: [
-        ({ data, info }) => ({ data: Buffer.from(data).fill(77), info }),
-      ],
-    },
+  const source = encodePng({
+    data: Buffer.alloc(400 * 300 * 4),
+    info: { width: 400, height: 300, channels: 4 },
   });
+  const { inline, engine, fileOf } = processorOn(
+    {
+      tinted: {
+        beforeSteps: [
+          ({ data, info }) => ({ data: Buffer.from(data).fill(77), info }),
+        ],
+      },
+    },
+    { source },
+  );
   const { created, variantFailures } = await inline('thumb');
   assert.equal(variantFailures.size, 0);
   assert.deepEqual(

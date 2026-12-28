@@ -161,6 +161,7 @@ interface GateDoc {
   status: string;
   cooldownUntil?: Date | null;
   previews?: MissingPreview[];
+  demandVersion?: number;
 }
 
 export class MongoTaskQueue extends TaskQueue {
@@ -260,7 +261,8 @@ export class MongoTaskQueue extends TaskQueue {
   #model(): TaskModel | null {
     const model = this.#getModel();
     if (!model) {
-      this.#logger.error(
+      logNeverThrow(
+        this.#logger,
         'resize mongo queue: the ResizeTask model is not registered — scaffold src/models/ResizeTask.ts',
       );
       return null;
@@ -302,7 +304,13 @@ export class MongoTaskQueue extends TaskQueue {
         // would be queued.
         const active = (await model.findOne(
           { ...gate, active: true },
-          { _id: 1, status: 1, cooldownUntil: 1, previews: 1 },
+          {
+            _id: 1,
+            status: 1,
+            cooldownUntil: 1,
+            previews: 1,
+            demandVersion: 1,
+          },
           {
             readPreference: 'primary',
             ...(opts?.signal ? { signal: opts.signal } : {}),
@@ -336,6 +344,7 @@ export class MongoTaskQueue extends TaskQueue {
                   },
                   {
                     returnDocument: 'after',
+                    writeConcern: { w: 'majority' },
                     ...(opts?.signal ? { signal: opts.signal } : {}),
                   },
                 );
@@ -346,12 +355,17 @@ export class MongoTaskQueue extends TaskQueue {
                 }
                 return { status: 'added', taskId: String(active._id) };
               }
-              // The primary read already observed the complete runnable payload. Dispatch uses
-              // the same conflict checks as findActive, without reading this row a second time.
+              const confirmed = await confirmRunnable(model, active, opts);
+              // The task ended since the read: the next round takes over its gate.
+              if (!confirmed) {
+                continue;
+              }
+              // The complete runnable payload. Dispatch uses the same conflict checks as
+              // findActive, without asking for this row a second time.
               return {
                 status: 'in-flight',
                 taskId: String(active._id),
-                previews,
+                previews: canonicalizeVariants(confirmed.previews ?? []),
               };
             }
             return { status: 'in-flight', taskId: String(active._id) };
@@ -581,21 +595,21 @@ export class MongoTaskQueue extends TaskQueue {
     if (!model) {
       return [];
     }
-    const doc = (await model.findOne(
+    const active = (await model.findOne(
       {
         resizer: query.resizer,
         fileId: query.mediaId,
         pipeline: query.pipeline,
         queue: query.queue,
-        active: true,
-        status: { $in: ['pending', 'processing'] },
+        ...RUNNABLE,
       },
-      null,
+      { _id: 1, previews: 1, demandVersion: 1 },
       {
         readPreference: 'primary',
         ...(opts?.signal ? { signal: opts.signal } : {}),
       },
-    )) as TaskDoc | null;
+    )) as GateDoc | null;
+    const doc = active && (await confirmRunnable(model, active, opts));
     return doc
       ? [{ taskId: String(doc._id), previews: doc.previews ?? [] }]
       : [];
@@ -695,6 +709,53 @@ async function insertActive(
     }
     throw err;
   }
+}
+
+/** The filter of a task that a worker will run. */
+const RUNNABLE = {
+  active: true,
+  status: { $in: ['pending', 'processing'] },
+};
+
+/**
+ * `row`, a runnable task just read from the primary, once its demand can no longer roll back on a
+ * failover; null when it has ended meanwhile. A majority read shows that at no cost for a row that
+ * is not brand new. It trails the primary, so on its own it would show a finished task as active.
+ * Otherwise a write that changes nothing waits until the row's earlier writes are on a majority.
+ */
+async function confirmRunnable(
+  model: TaskModel,
+  row: GateDoc,
+  opts?: QueueOperationOptions,
+): Promise<GateDoc | null> {
+  const signal = opts?.signal ? { signal: opts.signal } : {};
+  try {
+    const held = await model.findOne(
+      { _id: row._id, demandVersion: row.demandVersion, ...RUNNABLE },
+      { _id: 1 },
+      {
+        readPreference: 'primary',
+        readConcern: { level: 'majority' },
+        ...signal,
+      },
+    );
+    if (held) {
+      return row;
+    }
+  } catch {
+    // A server can refuse majority reads (enableMajorityReadConcern: false). The write decides, and
+    // reports an abort or a lost connection.
+  }
+  return await model.findOneAndUpdate(
+    { _id: row._id, ...RUNNABLE },
+    { $set: { active: true } },
+    {
+      returnDocument: 'after',
+      timestamps: false,
+      writeConcern: { w: 'majority' },
+      ...signal,
+    },
+  );
 }
 
 // A gate row that add() may take over: a completed row (a worker from before the gate leaves it

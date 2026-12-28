@@ -49,6 +49,27 @@ async function imageOf(
   return sharp(bytes).metadata();
 }
 
+test('a throwing warning logger cannot turn a decodable format mismatch into a retry', async (t) => {
+  const fallback = t.mock.method(console, 'warn', () => {});
+  const { images, doc } = await profileWorld({
+    body,
+    logger: {
+      info() {},
+      error() {},
+      warn() {
+        throw new Error('logger unavailable');
+      },
+    },
+  });
+  assert.ok(doc.original);
+  doc.original.format = 'jpeg'; // the actual bytes are PNG
+  assert.ok((await images.ensure('m', 'preview')).ready);
+  assert.match(
+    String(fallback.mock.calls[0].arguments[0]),
+    /stored as 'jpeg'.*'png'/,
+  );
+});
+
 test('inline ensure commits every named recipe and a repeat does no byte work', async () => {
   const world = await profileWorld({ body, profiles });
   let downloads = 0;
@@ -611,6 +632,31 @@ test('frame budgets are independent for named outputs', async () => {
     }),
   );
   assert.deepEqual(counts, [3, 2, 1]);
+});
+
+test('upload and adoption allow a longer animation and render only the frames within the budget', async () => {
+  const body = await sharp(
+    Buffer.concat([0, 120, 255].map((value) => Buffer.alloc(300, value))),
+    {
+      raw: { width: 10, height: 30, channels: 3, pageHeight: 10 },
+    },
+  )
+    .webp({ delay: [110, 120, 130], lossless: true })
+    .toBuffer();
+  const world = await profileWorld({
+    body,
+    config: { animated: true, limits: { sourcePixels: 200 } },
+  });
+  const { images, doc } = world;
+  assert.ok(doc.original);
+  const adopted = await images.adoptOriginal({
+    storageRef: doc.original.storageRef,
+  });
+  assert.deepEqual([adopted.width, adopted.height], [10, 10]);
+  const [row] = createdRows((await images.ensure('m', 'preview')).results);
+  const meta = await imageOf(world, row);
+  assert.equal(meta.pages, 2);
+  assert.deepEqual(meta.delay, [110, 120]);
 });
 
 test('SVG profiles render at the required density and beforeSteps receive source-unit scaling', async () => {

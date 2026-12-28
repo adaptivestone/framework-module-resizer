@@ -264,6 +264,13 @@ export abstract class TaskQueue {
    */
   getTiming?(queue: string): Partial<QueueTimingOptions> | undefined;
 
+  /**
+   * Optional: throw when this backend cannot keep `timing`, the complete timing the core uses for
+   * the queue name `queue`. Asked by verify() and at worker start, also of a carrier whose timing
+   * comes from its router.
+   */
+  checkTiming?(queue: string, timing: QueueTimingOptions): void;
+
   /** Optional startup check: throw when the queue cannot work (e.g. its model is not registered). */
   verify?(): void | Promise<void>;
 }
