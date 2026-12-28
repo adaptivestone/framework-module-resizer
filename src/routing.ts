@@ -1,7 +1,7 @@
 // Queue names on several backends. RoutingTaskQueue maps each queue name to the task queue that
 // carries it: an object used as it is, or a builder called once, on the first need of one of its
 // names, so a backend whose SDK is never needed is never imported. The core asks every per-queue
-// question (the gate, `add`, `findActive`, the lock rule, the worker's loop) of the carrier that
+// question (the gate, `add`, the lock rule, the worker's loop) of the carrier that
 // carrierOf() finds, so a router's own flags only describe what all its routes share. Beside a
 // task queue, the names that no available backend carries can keep the reason (a missing optional
 // peer), so a call, verify() or a worker on such a name says what to install.
@@ -16,7 +16,7 @@ import {
 } from './contracts/taskQueue.ts';
 import { type ResizeError, ResizeSetupError } from './errors.ts';
 import { timingOf } from './timing.ts';
-import type { EnqueueReceipt, QueueTimingOptions } from './types.d.ts';
+import type { QueueTimingOptions } from './types.d.ts';
 
 /**
  * A route: the task queue that carries a name, or a function that builds it on first need. A
@@ -223,20 +223,6 @@ export class RoutingTaskQueue extends TaskQueue {
     opts?: FailOptions,
   ): Promise<boolean> {
     return (await this.#carrier(task.queue)).fail(task, next, error, opts);
-  }
-
-  /** The carrier's active tasks, or none when the carrier cannot be queried. */
-  async findActive(
-    query: {
-      resizer: string;
-      mediaId: string;
-      pipeline: string;
-      queue: string;
-    },
-    opts?: QueueOperationOptions,
-  ): Promise<EnqueueReceipt[]> {
-    const carrier = await this.#carrier(query.queue);
-    return carrier.findActive ? carrier.findActive(query, opts) : [];
   }
 
   /** Whether a route has `queue`; nothing is built. */

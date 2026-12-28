@@ -27,7 +27,6 @@ import type {
   LocalStorageConfig,
   MongoDatabaseConfig,
   PartialFrameworkResizeConfig,
-  PictureUrls,
   ProfileGeometry,
   S3StorageConfig,
   SqsQueueConfig,
@@ -55,17 +54,6 @@ export const processFile = {
   worker: { enabled: true },
   coordination: { cooldownMs: 1000 },
 } satisfies FrameworkResizeConfig;
-
-// Both levels of the URL map can be absent under strictNullChecks.
-type Assert<T extends true> = T;
-export type PictureUrlLookupPins = [
-  Assert<undefined extends PictureUrls['sizes'][string] ? true : false>,
-  Assert<
-    undefined extends NonNullable<PictureUrls['sizes'][string]>[string]
-      ? true
-      : false
-  >,
-];
 
 // biome-ignore lint/complexity/noStaticOnlyClass: pins that a class with a static fromConfig is a driver, as LocalFsStorage is
 export class MemoryStorageDriver {

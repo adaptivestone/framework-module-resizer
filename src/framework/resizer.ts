@@ -15,10 +15,11 @@
 //   locks (SQS, or a router, which needs it only for a queue on SQS); none beside the database
 //   queue, which keeps the gate in its task rows, and none for an inline-only Resizer;
 // - coordination: `coordination` in src/config/resize.ts, which the core validates;
-// - logger and events: the app's;
+// - logger: the app's;
 // - metrics: a LogMetrics on that logger, whose open window is written on the app's `shutdown`.
 // Options win over the config files. Nothing is read from the app until first use, and the AWS
 // drivers (optional peers) are imported only when a queue or storage on them is used.
+
 import type { DriverRegistry } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
 import type { MediaStore } from '../contracts/media.ts';
@@ -30,6 +31,7 @@ import {
   type ConfigSource as FactorySource,
   type ProcessSections,
 } from '../factory/createResizer.ts';
+import { isRecord } from '../helpers/checks.ts';
 import { LogMetrics } from '../metrics.ts';
 import {
   Resizer,
@@ -40,11 +42,10 @@ import {
 import type {
   CoordinationOptions,
   FrameworkResizeConfig,
-  ResizeEventBus,
   ResizeLogger,
   ResizeProfile,
 } from '../types.d.ts';
-import { appEvents, appLogger, flushAtShutdown } from './app.ts';
+import { appLogger, flushAtShutdown } from './app.ts';
 import {
   type ConfigSource,
   configFile,
@@ -75,7 +76,6 @@ export interface FrameworkResizerOptions<
     | 'tasks'
     | 'coordination'
     | 'logger'
-    | 'events'
     | 'queueName'
   > {
   configName?: string; // the config file this Resizer reads; default 'resize'
@@ -99,7 +99,6 @@ export interface FrameworkResizerOptions<
   tasks?: TaskQueue | false;
   coordination?: CoordinationOptions; // default: `coordination` in src/config/resize.ts
   logger?: ResizeLogger; // default: the app logger
-  events?: ResizeEventBus; // default: the app event bus
 }
 
 // The registry keys of what every FrameworkResizer in the process shares.
@@ -121,14 +120,7 @@ export class FrameworkResizer<
       profiles?: Readonly<Record<Name, ResizeProfile>>;
     } = {},
   ) {
-    const {
-      configName = 'resize',
-      config,
-      drivers,
-      logger,
-      events,
-      ...rest
-    } = opts;
+    const { configName = 'resize', config, drivers, logger, ...rest } = opts;
     const options = configuredOptions(frameworkSource(configName, config), {
       ...rest,
       drivers: withFrameworkDatabase(drivers),
@@ -139,7 +131,6 @@ export class FrameworkResizer<
         rest.metrics === undefined
           ? new LogMetrics(logger ?? appLogger)
           : rest.metrics,
-      events: events ?? appEvents,
       // One queue set per process, built with the app logger, never one Resizer's. It is built
       // with the database parts of the first Resizer that needs it; FrameworkDatabase builds the
       // same task queue (the app's ResizeTask model) whichever Resizer that is, while each
@@ -216,9 +207,6 @@ function frameworkSource(
     storageAdvice: 'or pass `storage` to new FrameworkResizer()',
   };
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * The host's drivers with FrameworkDatabase as the 'framework' database driver. A value that is

@@ -5,11 +5,7 @@
 // by task keeps at most one active task per Resizer, media, pipeline and queue (see
 // `gatesByTask`); for any other queue the core keeps that gate as a lock. Extend this class, or
 // pass any object of the same shape (the core never checks `instanceof`).
-import type {
-  EnqueueReceipt,
-  MissingPreview,
-  QueueTimingOptions,
-} from '../types.d.ts';
+import type { MissingPreview, QueueTimingOptions } from '../types.d.ts';
 
 export interface QueueOperationOptions {
   signal?: AbortSignal;
@@ -60,11 +56,9 @@ export interface ClaimedTask extends LeasedTask {
  * - `added`: the complete requested payload is retained under `taskId`, either newly inserted or
  *   unioned into an active task;
  * - `in-flight`: only from a queue with `gatesByTask`: an active task of this Resizer, media,
- *   pipeline and queue exists, so nothing was stored. Give its `taskId` whenever the queue knows
- *   it (an `in-flight` without an id is logged once). Optional `previews`, with a non-empty
- *   `taskId`, is the COMPLETE canonical payload read from that pending or processing active
- *   task, with the same consistency as `findActive`. Dispatch matches that snapshot instead of
- *   reading the task again. Omit it for a dead task holding the gate during cooldown;
+ *   pipeline and queue exists, so nothing was stored. `previews`, with a non-empty `taskId`, is the
+ *   complete payload of that pending or processing task, read on a majority: only the variants in
+ *   it are accepted. Omit it for a dead task holding the gate during cooldown;
  * - `unconfirmed`: the queue cannot say whether the task was stored (a write error, a response
  *   lost after the write). The core counts nothing as queued: the read path logs it (once, until
  *   an add is confirmed again) and queues nothing more, and queued ensure reports the variants with
@@ -133,9 +127,7 @@ export abstract class TaskQueue {
    * - while a task is active, `add()` retains additional canonical payloads and reports `added`;
    *   identical demand reports `in-flight` with its id and may include its complete payload.
    *   A claimed payload is a snapshot: additional demand must survive completion of that delivery
-   *   and become claimable without another read;
-   * - `findActive` returns the active task while it is pending or processing, and `[]` while a
-   *   dead one cools down.
+   *   and become claimable without another read.
    *
    * Absent: `add()` stores every task it is given and never reports `in-flight`, and the queue
    * must store `gateOwner` with each task and hand it back unchanged from `claim()`: the core then
@@ -224,23 +216,6 @@ export abstract class TaskQueue {
   release?(task: ClaimedTask, opts?: QueueOperationOptions): Promise<boolean>;
 
   /**
-   * Optional: the active tasks (pending or processing) of this Resizer, media, pipeline and
-   * queue, each with the previews it covers; `[]` when there are none. A queue with `gatesByTask`
-   * returns at most one, and `[]` while a dead task holds the gate. The Dispatcher reads it only
-   * after an `in-flight` add without a payload snapshot: dispatch then accepts the variants the
-   * active task holds. Omit when tasks can't be queried (e.g. SQS).
-   */
-  findActive?(
-    query: {
-      resizer: string;
-      mediaId: string;
-      pipeline: string;
-      queue: string;
-    },
-    opts?: QueueOperationOptions,
-  ): Promise<EnqueueReceipt[]>;
-
-  /**
    * Optional: whether the queue name `queue` can be used here. Omit it to serve every name;
    * return false for a name this queue cannot carry.
    */
@@ -250,7 +225,7 @@ export abstract class TaskQueue {
    * Optional: the task queue that carries `queue`, for a queue that routes names to several
    * backends (RoutingTaskQueue). Resolves undefined for a name it does not route; rejects when that
    * backend cannot be built. The core asks every per-queue question of the result: its
-   * `gatesByTask`, `add`, `findActive`, `claim` and the rest, and whether the gate needs a lock
+   * `gatesByTask`, `add`, `claim` and the rest, and whether the gate needs a lock
    * store. Any task queue with this method counts as a router (the core checks the method, never
    * the class); `servesQueue` must still answer at once, without building anything.
    */

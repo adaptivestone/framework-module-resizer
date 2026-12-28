@@ -11,16 +11,13 @@ import type { ResizeStorage } from '../contracts/storage.ts';
 import type { TaskQueue } from '../contracts/taskQueue.ts';
 import { gateKey } from '../lockKeys.ts';
 import { resetResizerForTests } from '../resizer.ts';
-import { docMedia } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
-import type { MediaLike } from '../types.d.ts';
 import { appLogger } from './app.ts';
 import { FrameworkDatabase } from './database.ts';
 import { FrameworkLockStore } from './locks.ts';
 import ResizeTaskModel from './ResizeTaskModel.ts';
-import { FrameworkResizer } from './resizer.ts';
 
-const storage: ResizeStorage = {
+const _storage: ResizeStorage = {
   download: async () => Buffer.alloc(0),
   upload: async ({ key }) => ({ key }),
   publicUrl: () => '',
@@ -271,64 +268,6 @@ test('prepared indexes enforce the gate: concurrent adds create one active row',
       await fixture.taskModel.countDocuments({ fileId: mediaId, active: true }),
       1,
     );
-    assert.equal(
-      await fixture.taskModel.countDocuments({ fileId: mediaId }),
-      1,
-    );
-  } finally {
-    await closeFixture(fixture);
-  }
-});
-
-test('profile ensure refuses an ambiguous receipt from a corrupted active Mongo task', async () => {
-  const fixture = await createFixture('strict_conflict');
-  try {
-    await fixture.taskModel.createIndexes();
-    const mediaId = new mongoose.Types.ObjectId().toString();
-    const file: MediaLike = {
-      id: mediaId,
-      original: {
-        storageRef: { key: 'original.png' },
-        sourceRevision: 'source-1',
-        format: 'png',
-        width: 64,
-        height: 48,
-      },
-      previews: [],
-    };
-    const resizer = new FrameworkResizer({
-      profiles: {
-        thumb: { mode: 'inside', width: 30, formats: ['webp'] },
-      },
-      media: docMedia(new Map([[mediaId, file]])),
-      storage,
-      tasks: fixture.tasks,
-    });
-    assert.equal(
-      (await resizer.ensure(mediaId, ['thumb'], { mode: 'queue' })).results[0]
-        .status,
-      'accepted',
-    );
-    const active = await fixture.taskModel
-      .findOne({ fileId: mediaId })
-      .lean()
-      .orFail();
-    const payload = (
-      active.previews as unknown as Record<string, unknown>[]
-    )[0];
-    await fixture.taskModel.updateOne(
-      { _id: active._id },
-      { $push: { previews: { ...payload, profile: 'another-profile' } } },
-    );
-    const [result] = (
-      await resizer.ensure(mediaId, ['thumb'], {
-        mode: 'queue',
-      })
-    ).results;
-    assert.equal(result.status, 'unconfirmed');
-    if (result.status === 'unconfirmed') {
-      assert.equal(result.reason, 'RESIZE_ENQUEUE_VARIANT_CONFLICT');
-    }
     assert.equal(
       await fixture.taskModel.countDocuments({ fileId: mediaId }),
       1,

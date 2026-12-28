@@ -133,7 +133,7 @@ describe('getResizeConfig', () => {
     assert.strictEqual(validateResizeConfig(config), config);
     assert.throws(
       () => validateResizeConfig({ ...config, formats: [] }),
-      configError('RESIZE_CONFIG_REMOVED_KEY', '`formats`'),
+      configError('RESIZE_CONFIG_INVALID', '`formats`'),
     );
   });
 
@@ -179,7 +179,7 @@ describe('getResizeConfig', () => {
     );
   });
 
-  test('rejects 0.2.x keys that would otherwise be ignored silently', () => {
+  test('rejects an unknown key, which would otherwise be ignored silently', () => {
     const base = makeResizeConfig();
     const cases: Array<[unknown, string]> = [
       [{ ...base, webpAvifOnly: true }, '`webpAvifOnly`'],
@@ -192,6 +192,11 @@ describe('getResizeConfig', () => {
         { ...base, encode: { ...base.encode, flattenBackground: '#000' } },
         '`encode.flattenBackground`',
       ],
+      [
+        { ...base, limits: { ...base.limits, previewMemoryByte: 1 } },
+        '`limits.previewMemoryByte` is not a setting — use inputPixels',
+      ],
+      [{ ...base, upload: { ...base.upload, maxByte: 1 } }, '`upload.maxByte`'],
     ];
     for (const [config, path] of cases) {
       install(config);
@@ -199,26 +204,8 @@ describe('getResizeConfig', () => {
         () => getResizeConfig(),
         (error: unknown) =>
           error instanceof ResizeConfigError &&
-          error.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
+          error.code === 'RESIZE_CONFIG_INVALID' &&
           error.message.includes(path),
-      );
-    }
-  });
-
-  test('rejects worker.concurrency and names src/config/resize.ts and the replacement', () => {
-    for (const value of [8, undefined]) {
-      install({
-        ...makeResizeConfig(),
-        worker: { ...defaultWorkerOptions, concurrency: value },
-      });
-      assert.throws(
-        () => getProcessConfig(),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          '`worker.concurrency`',
-          `src/config/resize.ts ${OVERRIDE}`,
-          'top-level `concurrency`',
-        ),
       );
     }
   });
@@ -367,21 +354,6 @@ describe('config split: core validation vs framework loading', () => {
           );
           return true;
         },
-      );
-    }
-  });
-
-  test("the core config's removed queue and worker keys point framework hosts at src/config/resize.ts", () => {
-    for (const [key, hint] of [
-      [
-        'queue',
-        'framework hosts define each queue in `queues` of src/config/resize.ts',
-      ],
-      ['worker', 'framework hosts keep `worker` in src/config/resize.ts'],
-    ]) {
-      assert.throws(
-        () => validateResizeConfig({ ...makeImageConfig(), [key]: {} }),
-        configError('RESIZE_CONFIG_REMOVED_KEY', `\`${key}\``, hint),
       );
     }
   });
@@ -586,47 +558,6 @@ describe('config split: core validation vs framework loading', () => {
         JSON.stringify(queue),
       );
     }
-  });
-
-  test('a queue object, in any file, is RESIZE_CONFIG_REMOVED_KEY pointing at queues in src/config/resize.ts', () => {
-    const oldShape = { ...makeResizeConfig(), queue: { driver: 'database' } };
-    const newShape =
-      "is now a queue name — define the queue once in src/config/resize.ts as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for inline only)";
-    for (const [source, file] of [
-      [RESIZE_TS, `src/config/resize.ts ${OVERRIDE}`],
-      [LISTINGS_TS, `${LISTINGS_FILE}`],
-      [EXPLICIT, 'the config passed to new FrameworkResizer()'],
-    ] as const) {
-      assert.throws(
-        () => resolveFrameworkConfig(oldShape, source),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          `resize config: \`queue\` in ${file} ${newShape}`,
-        ),
-        file,
-      );
-    }
-    // The process-wide reading catches it too, so the worker does at start.
-    assert.throws(
-      () => resolveProcessConfig(oldShape),
-      configError(
-        'RESIZE_CONFIG_REMOVED_KEY',
-        `\`queue\` in src/config/resize.ts ${OVERRIDE} ${newShape}`,
-      ),
-    );
-  });
-
-  test('defaultQueueOptions has no lockTtlMs', () => {
-    assert.equal('lockTtlMs' in defaultQueueOptions, false);
-    assert.deepEqual(Object.keys(defaultQueueOptions).sort(), [
-      'enqueueTimeoutMs',
-      'idlePollMs',
-      'leaseMs',
-      'maxAttempts',
-      'operationTimeoutMs',
-      'retryBackoffMs',
-      'taskTimeoutMs',
-    ]);
   });
 
   test('…/config/resize.js holds only the core defaults', async () => {

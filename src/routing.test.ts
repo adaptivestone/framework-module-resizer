@@ -321,21 +321,6 @@ test('markUnavailable keeps a reason per name; carrierOf ignores it; a task queu
   assert.equal(unavailableReason(new MemoryTaskQueue(), 'bulk'), undefined);
 });
 
-test("findActive is the carrier's, or [] when the carrier has none", async () => {
-  const memory = new MemoryTaskQueue();
-  const router = new RoutingTaskQueue({
-    default: memory,
-    bulk: new PlainTaskQueue(),
-  });
-  await router.add(taskOn('default'));
-  const query = { resizer: 'default', mediaId: 'm1', pipeline: 'default' };
-  assert.deepEqual(await router.findActive({ ...query, queue: 'default' }), [
-    { taskId: memory.rows[0].id, previews: memory.rows[0].task.previews },
-  ]);
-  await router.add(taskOn('bulk'));
-  assert.deepEqual(await router.findActive({ ...query, queue: 'bulk' }), []);
-});
-
 test('invalid routes are RESIZE_QUEUE_ROUTES_INVALID', () => {
   const invalid: unknown[] = [
     {},

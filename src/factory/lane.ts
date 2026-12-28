@@ -21,9 +21,8 @@ export interface ChooseLaneOptions<E> {
 }
 
 /**
- * Choose the queue of a Resizer from the `queueName` option, else its config's `queue`. A `queue`
- * object is the old shape (RESIZE_CONFIG_REMOVED_KEY); any other value that is neither a queue
- * name nor false is RESIZE_CONFIG_INVALID. With a task queue in code (`fromCode`), the lane is not
+ * Choose the queue of a Resizer from the `queueName` option, else its config's `queue`. A value
+ * that is neither a queue name nor false is RESIZE_CONFIG_INVALID. With a task queue in code (`fromCode`), the lane is not
  * looked up in `queues`: the name is the option, the config's name, or 'default'. Otherwise false
  * is inline only; no name is 'default' when `queues` has entries, and inline only when it has none;
  * a name it does not define is RESIZE_CONFIG_QUEUE_UNKNOWN.
@@ -64,31 +63,14 @@ export function chooseLane<E>(opts: ChooseLaneOptions<E>): Lane<E> {
 }
 
 /**
- * The error for a `queue` object in `where`: the 0.2 shape, where each config carried its own
- * task queue (RESIZE_CONFIG_REMOVED_KEY, pointing at `queues` in `queuesIn`).
- */
-export function queueObjectRemoved(
-  where: string,
-  queuesIn: string,
-): ResizeConfigError {
-  return new ResizeConfigError(
-    `resize config: \`queue\` in ${where} is now a queue name — define the queue once in ${queuesIn} as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for inline only)`,
-    { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-  );
-}
-
-/**
- * The config's `queue` (in `where`): a queue name, false or undefined. A `queue` object is
- * queueObjectRemoved; any other value is RESIZE_CONFIG_INVALID.
+ * The config's `queue` (in `where`): a queue name, false or undefined. Any other value is
+ * RESIZE_CONFIG_INVALID.
  */
 export function checkedQueue(
   value: unknown,
   where: string,
   queuesIn: string,
 ): string | false | undefined {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    throw queueObjectRemoved(where, queuesIn);
-  }
   if (
     value === undefined ||
     value === false ||

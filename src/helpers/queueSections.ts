@@ -1,20 +1,16 @@
 // What the 'sqs' queue driver knows about its `queues` entries without loading its module: the
 // driver needs the optional SQS SDK, and these checks must run (and the entries must be grouped
 // into backends) whether or not that package is installed.
+
 import type { QueueEntry, QueueSection } from '../contracts/drivers.ts';
-import { ResizeConfigError } from '../errors.ts';
 import type { SqsQueueConfig } from '../types.d.ts';
+import { invalidConfig } from './checks.ts';
 import { validateSqsTiming } from './sqsTiming.ts';
 
 // SqsTaskQueue's long poll when `waitTimeSeconds` is not set. Keep in step with the driver's own
 // default (`this.#opts.waitTimeSeconds ?? 10` in SqsTaskQueue.claim, src/drivers/sqs.ts), which is
 // not imported here: that module loads the optional AWS SDK.
 const SQS_DEFAULT_WAIT_TIME_SECONDS = 10;
-
-const invalid = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_INVALID',
-  });
 
 /**
  * Check the SQS entries (every entry given, whatever its driver name): each needs its own
@@ -31,13 +27,13 @@ export function validateSqsEntries(
     validateSqsTiming(timing, name);
     const url = (section as Partial<SqsQueueConfig>).queueUrl;
     if (typeof url !== 'string' || url.length === 0) {
-      throw invalid(
+      throw invalidConfig(
         `\`queues.${name}.queueUrl\` in ${ctx.where} is required for the 'sqs' driver`,
       );
     }
     const other = urls.get(url);
     if (other !== undefined) {
-      throw invalid(
+      throw invalidConfig(
         `\`queues.${other}\` and \`queues.${name}\` in ${ctx.where} have the same queueUrl ${url} — give each queue name its own SQS queue`,
       );
     }

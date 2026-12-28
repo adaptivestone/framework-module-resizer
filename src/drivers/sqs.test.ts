@@ -1295,21 +1295,10 @@ describe('SqsTaskQueue options', () => {
       queueUrl: 'q',
       timing: { leaseMs: 0 },
     });
-    const removed = new SqsTaskQueue({
-      queueUrl: 'q',
-      timing: { lockTtlMs: { dispatch: 60_000, worker: 30_000 } } as never,
-    });
     assert.throws(
       () => timingOf(badLease, 'default'),
       (err: Error & { code?: string }) =>
         err.code === 'RESIZE_CONFIG_QUEUE_LEASE_INVALID',
-    );
-    // A plain-Node host that still passes lock TTLs is told where they went.
-    assert.throws(
-      () => timingOf(removed, 'default'),
-      (err: Error & { code?: string }) =>
-        err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-        /coordination/.test(err.message),
     );
   });
   test('neither queueUrl nor a queues entry is RESIZE_SQS_QUEUE_URL_REQUIRED', () => {

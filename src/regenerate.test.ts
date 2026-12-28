@@ -65,6 +65,7 @@ test('replaced URLs remain usable until deferred cleanup reaches their retention
     body: red,
     profiles,
     config: {
+      cleanup: true,
       cleanupRetentionMs: 1000,
       encode: { formats: { webp: { quality: 80 } } },
     },
@@ -74,6 +75,7 @@ test('replaced URLs remain usable until deferred cleanup reaches their retention
   );
   const quality = await world.build({
     config: {
+      cleanup: true,
       cleanupRetentionMs: 1000,
       encode: { formats: { webp: { quality: 60 } } },
     },
@@ -98,6 +100,7 @@ test('invalidation fences a paused render even when there were no previews to re
   const world = await profileWorld({
     body: red,
     profiles,
+    config: { cleanup: true },
     pipelines: {
       default: {
         steps: [

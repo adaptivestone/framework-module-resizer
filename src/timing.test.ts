@@ -21,24 +21,6 @@ describe('timingOf', () => {
     assert.equal(reads, 1);
   });
 
-  test("lockTtlMs in a task queue's timing is RESIZE_CONFIG_REMOVED_KEY, pointing to coordination", () => {
-    // Built outside assert.throws: the queue takes any timing, the core rejects it when it reads it.
-    const tasks = new MemoryTaskQueue({
-      timing: { lockTtlMs: { failed: 1 } } as never,
-    });
-    assert.throws(
-      () => timingOf(tasks, 'default'),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-        /`lockTtlMs`/.test(err.message) &&
-        /coordination/.test(err.message) &&
-        /lockTtlMs\.failed → cooldownMs/.test(err.message) &&
-        /lockTtlMs\.dispatch → gateTtlMs/.test(err.message) &&
-        /drop lockTtlMs\.worker/.test(err.message),
-    );
-  });
-
   test('the filled timing has no lock TTLs', () => {
     assert.deepEqual(
       Object.keys(timingOf(new MemoryTaskQueue(), 'default')).sort(),

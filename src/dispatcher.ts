@@ -11,7 +11,7 @@ import type { Coordination } from './coordination.ts';
 import { ResizeError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
-import { canonicalizeVariants, getPreviewIdentity } from './images.ts';
+import { canonicalizeVariants } from './images.ts';
 import { payloadGateKey } from './lockKeys.ts';
 import { queueIo } from './queueIo.ts';
 import {
@@ -24,7 +24,6 @@ import type { QueueTiming } from './timing.ts';
 import type {
   EnqueueReceipt,
   MissingPreview,
-  PreviewScope,
   ResizeLogger,
 } from './types.d.ts';
 
@@ -55,8 +54,6 @@ interface EnqueueIssue {
     | 'RESIZE_ENQUEUE_LOCK_FAILED'
     | 'RESIZE_ENQUEUE_QUEUE_FAILED'
     | 'RESIZE_ENQUEUE_UNCONFIRMED'
-    | 'RESIZE_ENQUEUE_CONFIRM_FAILED'
-    | 'RESIZE_ENQUEUE_VARIANT_CONFLICT'
     | 'RESIZE_TASK_IN_FLIGHT' // a task of this media, pipeline and queue is active or cooling down
     | 'RESIZE_PIPELINE_UNKNOWN' // the pipeline is not registered on this Resizer
     | 'RESIZE_QUEUE_NOT_SERVED';
@@ -107,9 +104,7 @@ type AddOutcome =
 
 /** What one dispatch did: the add result, or why nothing was added. */
 type DispatchOutcome =
-  | Exclude<AddOutcome, { status: 'in-flight' }>
-  // Another task holds the gate; `carrier` is the backend to ask which variants it holds.
-  | (Extract<TaskAddResult, { status: 'in-flight' }> & { carrier: TaskQueue })
+  | AddOutcome
   // Nothing carries the request's queue; `reason`, when the name's backend is unavailable.
   | { status: 'not-served'; reason: UnavailableReason | undefined }
   | { status: 'route-failed'; error: unknown } // the backend of the request's queue failed to build
@@ -138,8 +133,6 @@ const ISSUE_CODES: ReadonlySet<string> = new Set(
     RESIZE_ENQUEUE_LOCK_FAILED: true,
     RESIZE_ENQUEUE_QUEUE_FAILED: true,
     RESIZE_ENQUEUE_UNCONFIRMED: true,
-    RESIZE_ENQUEUE_CONFIRM_FAILED: true,
-    RESIZE_ENQUEUE_VARIANT_CONFLICT: true,
     RESIZE_TASK_IN_FLIGHT: true,
     RESIZE_PIPELINE_UNKNOWN: true,
     RESIZE_QUEUE_NOT_SERVED: true,
@@ -203,14 +196,49 @@ function isTaskAddResult(result: unknown): result is TaskAddResult {
   return result.status === 'unconfirmed';
 }
 
+/**
+ * After an `in-flight` add: the variants the active task holds with the same canonical payload are
+ * accepted, with that task as their receipt. The rest wait for it (RESIZE_TASK_IN_FLIGHT).
+ */
+function coveredBy(
+  requested: MissingPreview[],
+  { taskId, previews = [] }: Extract<TaskAddResult, { status: 'in-flight' }>,
+): ConfirmedEnqueueResult {
+  const held = new Set(
+    canonicalizeVariants(previews).map((preview) => JSON.stringify(preview)),
+  );
+  const isHeld = (preview: MissingPreview) => held.has(JSON.stringify(preview));
+  const accepted = taskId === undefined ? [] : requested.filter(isHeld);
+  const waiting = requested.filter((preview) => !accepted.includes(preview));
+  return {
+    accepted,
+    unconfirmed: waiting,
+    tasks:
+      taskId !== undefined && accepted.length > 0
+        ? [{ taskId, previews: accepted }]
+        : [],
+    issues:
+      waiting.length > 0
+        ? [
+            {
+              code: 'RESIZE_TASK_IN_FLIGHT',
+              message:
+                'a task for this media, pipeline and queue is active, or cooling down after a dead-letter; a read after it finishes queues these',
+              retryable: true,
+              previews: waiting,
+            },
+          ]
+        : [],
+  };
+}
+
 /** Queues missing variants for one Resizer. */
 export class Dispatcher {
   readonly #deps: DispatcherDeps;
   readonly #dispatches = new Map<string, Promise<DispatchOutcome>>();
   // An add result in none of the TaskAddResult shapes is logged once, not on every read.
   #warnedInvalidAdd = false;
-  // So is an `in-flight` without a task id from a queue that gates by task.
-  #warnedIdlessInFlight = false;
+
   constructor(deps: DispatcherDeps) {
     this.#deps = deps;
   }
@@ -221,23 +249,9 @@ export class Dispatcher {
   ): Promise<ConfirmedEnqueueResult> {
     const { logger } = this.#deps;
     const { mediaId } = req;
-    const scope = this.#scope(req);
-    const groups = groupVariants(req.previews, scope);
-    const requested = [...groups.unique.values()];
-    // Two payloads for one identity: neither can be confirmed, so neither joins the task.
-    const conflicts = [...groups.conflicts.values()].flat();
-    const issues: EnqueueIssue[] = [];
-    if (conflicts.length > 0) {
-      issues.push({
-        code: 'RESIZE_ENQUEUE_VARIANT_CONFLICT',
-        message:
-          'multiple variant payloads share one preview identity; none can be confirmed safely',
-        retryable: false,
-        previews: conflicts,
-      });
-    }
+    const requested = canonicalizeVariants(req.previews);
     if (requested.length === 0) {
-      return { accepted: [], unconfirmed: conflicts, tasks: [], issues };
+      return { accepted: [], unconfirmed: [], tasks: [], issues: [] };
     }
 
     // Nothing confirmed: every requested variant unconfirmed, with one issue.
@@ -245,9 +259,9 @@ export class Dispatcher {
       issue: Omit<EnqueueIssue, 'previews'>,
     ): ConfirmedEnqueueResult => ({
       accepted: [],
-      unconfirmed: [...requested, ...conflicts],
+      unconfirmed: requested,
       tasks: [],
-      issues: [...issues, { ...issue, previews: requested }],
+      issues: [{ ...issue, previews: requested }],
     });
     const none = (
       code: EnqueueIssue['code'],
@@ -260,9 +274,9 @@ export class Dispatcher {
       case 'added':
         return {
           accepted: requested,
-          unconfirmed: conflicts,
+          unconfirmed: [],
           tasks: [{ taskId: outcome.taskId, previews: requested }],
-          issues,
+          issues: [],
         };
       case 'not-served':
         return none(
@@ -283,18 +297,7 @@ export class Dispatcher {
       case 'timing-invalid':
         throw outcome.error;
       case 'in-flight':
-        return this.#confirmActive(
-          outcome.carrier,
-          req,
-          requested,
-          conflicts,
-          issues,
-          outcome.carrier.gatesByTask &&
-            outcome.taskId !== undefined &&
-            outcome.previews !== undefined
-            ? { taskId: outcome.taskId, previews: outcome.previews }
-            : undefined,
-        );
+        return coveredBy(requested, outcome);
       case 'unconfirmed':
         return failed({
           code: 'RESIZE_ENQUEUE_UNCONFIRMED',
@@ -340,11 +343,6 @@ export class Dispatcher {
           false,
         );
     }
-  }
-
-  /** The identity scope of a request: this Resizer and the request's pipeline. */
-  #scope(req: DispatchRequest): PreviewScope {
-    return { resizer: this.#deps.name, pipeline: req.pipeline };
   }
 
   /**
@@ -452,27 +450,8 @@ export class Dispatcher {
       pipeline: req.pipeline,
       previews: canonicalizeVariants(variants),
     };
-    // An in-flight add names the carrier, for confirmation when it supplied no payload snapshot.
-    const routed = (outcome: AddOutcome): DispatchOutcome =>
-      outcome.status === 'in-flight' ? { ...outcome, carrier } : outcome;
     if (carrier.gatesByTask) {
-      const outcome = await this.#add(carrier, task, signal);
-      // Rare by design (the gate changed hands while add ran), constant when a unique index on the
-      // gate keys lacks its partial filter: every add after a completed task then meets that row.
-      if (
-        outcome.status === 'in-flight' &&
-        outcome.taskId === undefined &&
-        !this.#warnedIdlessInFlight
-      ) {
-        this.#warnedIdlessInFlight = true;
-        logNeverThrow(
-          this.#deps.logger,
-          `resize enqueue: the task queue of Resizer '${name}' reported a task in flight without its id; if this repeats, the gate index may lack its partial filter — see RESIZE_MONGO_INDEX_MISSING`,
-          undefined,
-          'warn',
-        );
-      }
-      return routed(outcome);
+      return this.#add(carrier, task, signal);
     }
     if (!locks) {
       return { status: 'locks-missing' };
@@ -511,7 +490,7 @@ export class Dispatcher {
       // lock is gone) changes nothing.
       await this.#shortenGate(locks, key, owner, timing);
     }
-    return routed(outcome);
+    return outcome;
   }
 
   /** A recovery write needs its own bounded budget after enqueue cancellation. */
@@ -570,199 +549,4 @@ export class Dispatcher {
       result.status === 'added';
     return { status: 'invalid', stored };
   }
-
-  /**
-   * After an `in-flight` add: accept the variants the active task holds with the same canonical
-   * payload, with that task as their receipt. A requested identity for which the active task holds
-   * two payloads is a conflict; the rest wait for the active task (RESIZE_TASK_IN_FLIGHT). The
-   * carrier of the request's queue is asked, not a router over it. Without its findActive, or
-   * when it finds no active task (a dead one that is cooling down), nothing is accepted. A complete
-   * snapshot from add uses the same matching below without another read.
-   */
-  async #confirmActive(
-    carrier: TaskQueue,
-    req: DispatchRequest,
-    requested: MissingPreview[],
-    conflicts: MissingPreview[],
-    issues: EnqueueIssue[],
-    snapshot?: EnqueueReceipt,
-  ): Promise<ConfirmedEnqueueResult> {
-    const { name, logger } = this.#deps;
-    const { mediaId, pipeline, queue } = req;
-    const scope = this.#scope(req);
-    const unresolved = new Map(
-      requested.map((preview) => [identityOf(scope, preview), preview]),
-    );
-    const receipts: EnqueueReceipt[] = [];
-    const receiptConflicts = new Map<string, MissingPreview>();
-    let active = snapshot ? [snapshot] : undefined;
-    if (active === undefined && carrier.findActive) {
-      const findActive = carrier.findActive.bind(carrier);
-      try {
-        const budget = this.#deps.timingOf(req.queue).enqueueTimeoutMs ?? 250;
-        active = await queueIo(budget, (signal) =>
-          findActive(
-            {
-              resizer: name,
-              mediaId,
-              pipeline,
-              queue,
-            },
-            { signal },
-          ),
-        );
-      } catch (error) {
-        logNeverThrow(
-          logger,
-          `resize ensure: active-task confirmation failed for media ${mediaId}`,
-          error,
-        );
-        return {
-          accepted: [],
-          unconfirmed: [...requested, ...conflicts],
-          tasks: [],
-          issues: [
-            ...issues,
-            {
-              code: 'RESIZE_ENQUEUE_CONFIRM_FAILED',
-              message: 'the task queue could not confirm active task coverage',
-              retryable: true,
-              previews: requested,
-            },
-          ],
-        };
-      }
-    }
-    if (active) {
-      const unresolvedByPayload = new Map(
-        [...unresolved].map(([identity, preview]) => [
-          variantPayloadKey(preview),
-          { identity, preview },
-        ]),
-      );
-      for (const receipt of active) {
-        if (
-          typeof receipt.taskId !== 'string' ||
-          receipt.taskId.trim().length === 0
-        ) {
-          continue;
-        }
-        // Inspect the complete receipt before matching any requested payload. Filtering to the
-        // requested payload first would hide a second payload that makes the identity ambiguous
-        // in the active task.
-        // A durable union can contain the same logical identity for multiple source/recipe
-        // generations. Only payloads for the requested generation can conflict with each other.
-        const relevant = (receipt.previews ?? []).filter((preview) => {
-          const requested = unresolved.get(identityOf(scope, preview));
-          return requested && epochKey(preview) === epochKey(requested);
-        });
-        const receiptGroups = groupVariants(relevant, scope);
-        for (const identity of receiptGroups.conflicts.keys()) {
-          const preview = unresolved.get(identity);
-          if (preview && !receiptConflicts.has(identity)) {
-            receiptConflicts.set(identity, preview);
-          }
-        }
-        const covered: MissingPreview[] = [];
-        for (const preview of receiptGroups.unique.values()) {
-          const match = unresolvedByPayload.get(variantPayloadKey(preview));
-          if (match) {
-            unresolved.delete(match.identity);
-            unresolvedByPayload.delete(variantPayloadKey(preview));
-            covered.push(match.preview);
-          }
-        }
-        if (covered.length > 0) {
-          receipts.push({ taskId: receipt.taskId, previews: covered });
-        }
-      }
-    }
-
-    // A receipt conflict counts only while no other receipt covered the identity.
-    const conflicting = [...receiptConflicts]
-      .filter(([identity]) => unresolved.has(identity))
-      .map(([, preview]) => preview);
-    const waiting = [...unresolved]
-      .filter(([identity]) => !receiptConflicts.has(identity))
-      .map(([, preview]) => preview);
-    const result: ConfirmedEnqueueResult = {
-      accepted: requested.filter(
-        (preview) => !unresolved.has(identityOf(scope, preview)),
-      ),
-      unconfirmed: [...unresolved.values(), ...conflicts],
-      tasks: receipts,
-      issues: [...issues],
-    };
-    if (conflicting.length > 0) {
-      result.issues.push({
-        code: 'RESIZE_ENQUEUE_VARIANT_CONFLICT',
-        message:
-          'multiple active-task payloads share one preview identity; none can be confirmed safely',
-        retryable: false,
-        previews: conflicting,
-      });
-    }
-    if (waiting.length > 0) {
-      result.issues.push({
-        code: 'RESIZE_TASK_IN_FLIGHT',
-        message:
-          'a task for this media, pipeline and queue is active, or cooling down after a dead-letter; a read after it finishes queues these',
-        retryable: true,
-        previews: waiting,
-      });
-    }
-    return result;
-  }
-}
-
-function identityOf(scope: PreviewScope, preview: MissingPreview): string {
-  return getPreviewIdentity(scope, preview.sizeKey, preview.format);
-}
-
-function variantPayloadKey(variant: MissingPreview): string {
-  return JSON.stringify(canonicalizeVariants([variant])[0]);
-}
-
-function epochKey(variant: MissingPreview): string {
-  return JSON.stringify([
-    variant.recipe,
-    variant.sourceRevision,
-    variant.generation,
-  ]);
-}
-
-interface VariantGroups {
-  unique: Map<string, MissingPreview>;
-  conflicts: Map<string, MissingPreview[]>;
-}
-
-/**
- * Canonicalize a complete payload before grouping it by preview identity. Exact duplicate
- * payloads are harmless; different payloads sharing an identity are not safe to confirm.
- */
-function groupVariants(
-  variants: readonly MissingPreview[],
-  scope: PreviewScope,
-): VariantGroups {
-  const grouped = new Map<string, MissingPreview[]>();
-  for (const preview of canonicalizeVariants(variants)) {
-    const identity = identityOf(scope, preview);
-    const group = grouped.get(identity);
-    if (group) {
-      group.push(preview);
-    } else {
-      grouped.set(identity, [preview]);
-    }
-  }
-
-  const unique = new Map<string, MissingPreview>();
-  const conflicts = new Map<string, MissingPreview[]>();
-  for (const [identity, previews] of grouped) {
-    if (previews.length === 1) {
-      unique.set(identity, previews[0]);
-    } else {
-      conflicts.set(identity, previews);
-    }
-  }
-  return { unique, conflicts };
 }

@@ -654,9 +654,11 @@ const elsewhere: [code: string, retryable: boolean, file: string][] = [
   ['RESIZE_PREVIEW_STORAGE_REF_INVALID', true, 'processor.test.ts'],
   ['RESIZE_MEDIA_CLEANUP_INVALID', false, 'deleteMedia.test.ts'],
   ['RESIZE_MEDIA_COMMIT_RESULT_INVALID', false, 'processor.test.ts'],
-  // The one exception to "a deploy included" (design C1): a deploy that fixes the store would help,
-  // but every retry until then costs a render, an upload and an orphaned file.
-  ['RESIZE_MEDIA_ROW_NOT_KEPT', false, 'processor.test.ts'],
+  [
+    'RESIZE_MEDIA_ROW_NOT_KEPT',
+    true,
+    'drivers/mongo/media.mongo.integration.test.ts',
+  ],
 ];
 test('each code asserted elsewhere is in the test file named', () => {
   for (const [code, , file] of elsewhere) {
@@ -682,7 +684,6 @@ const NOT_READ = [
   'RESIZE_CONFIG_QUEUE_INVALID',
   'RESIZE_CONFIG_QUEUE_LEASE_INVALID',
   'RESIZE_CONFIG_QUEUE_UNKNOWN',
-  'RESIZE_CONFIG_REMOVED_KEY',
   'RESIZE_CONFIG_STORAGE_MISSING',
   'RESIZE_CONFIG_UPLOAD_FORMATS_INVALID',
   'RESIZE_CONFIG_UPLOAD_INVALID',
@@ -691,13 +692,11 @@ const NOT_READ = [
   'RESIZE_DRIVER_INVALID',
   'RESIZE_DUPLICATE_RESIZER',
   'RESIZE_ENGINE_FORMAT_UNSUPPORTED',
-  'RESIZE_ENQUEUE_CONFIRM_FAILED',
   'RESIZE_ENQUEUE_LOCK_CONTENDED',
   'RESIZE_ENQUEUE_LOCK_FAILED',
   'RESIZE_ENQUEUE_NO_QUEUE',
   'RESIZE_ENQUEUE_QUEUE_FAILED',
   'RESIZE_ENQUEUE_UNCONFIRMED',
-  'RESIZE_ENQUEUE_VARIANT_CONFLICT',
   'RESIZE_FS_PRIVATE_ROOT_PUBLIC',
   'RESIZE_LOCKS_REQUIRED',
   'RESIZE_MEDIA_REQUIRED',

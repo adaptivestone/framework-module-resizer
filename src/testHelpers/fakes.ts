@@ -3,7 +3,7 @@
 // queues that share one row store (oldest-first claims, fenced leases, retry times and dead tasks).
 // MemoryTaskQueue behaves like the database queue: it gates by task (one active task per Resizer,
 // media, pipeline and queue, and a dead task holds the gate until its cooldown ends), filters
-// claims by Resizer, gives tasks back with `release` and answers findActive. PlainTaskQueue has
+// claims by Resizer, gives tasks back with `release`. PlainTaskQueue has
 // the SQS shape and stores every task; ReleasingTaskQueue adds `release` to it. observedQueue
 // wraps one so a test can stop an idle worker once its work is handled. fakeQueueDriver is a queue
 // driver factory over PlainTaskQueue; fakeDatabaseParts are database parts whose task queue is a
@@ -45,7 +45,6 @@ import { generationKeys } from '../helpers/mediaRevision.ts';
 import { randomHex } from '../helpers/random.ts';
 import { canonicalizeVariants } from '../images.ts';
 import type {
-  EnqueueReceipt,
   MediaLike,
   Preview,
   QueueTimingOptions,
@@ -635,6 +634,11 @@ export class MemoryTaskQueue extends RowQueue {
             gate.demandVersion = (gate.demandVersion ?? 0) + 1;
             return { status: 'added', taskId: gate.id };
           }
+          return {
+            status: 'in-flight',
+            taskId: gate.id,
+            previews: gate.task.previews,
+          };
         }
         return { status: 'in-flight', taskId: gate.id };
       }
@@ -703,24 +707,10 @@ export class MemoryTaskQueue extends RowQueue {
   async release(task: ClaimedTask): Promise<boolean> {
     return this.giveBack(task);
   }
-
-  /** The gate, while it is pending or processing; a dead task is never reported. */
-  async findActive(query: {
-    resizer: string;
-    mediaId: string;
-    pipeline: string;
-    queue: string;
-  }): Promise<EnqueueReceipt[]> {
-    const gate = this.#gate(query);
-    if (!gate || (gate.status !== 'pending' && gate.status !== 'processing')) {
-      return [];
-    }
-    return [{ taskId: gate.id, previews: gate.task.previews }];
-  }
 }
 
 /**
- * The SQS shape: no gate, no claim filter and no findActive. Every `add` stores a row, and any
+ * The SQS shape: no gate and no claim filter. Every `add` stores a row, and any
  * worker may claim any Resizer's task.
  */
 export class PlainTaskQueue extends RowQueue {}

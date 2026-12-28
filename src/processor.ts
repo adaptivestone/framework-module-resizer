@@ -7,7 +7,6 @@ import {
   deleteUnreferenced,
   drainDeferredCleanup,
   hasDelete,
-  refKey,
   requireCleanupStore,
 } from './cleanup.ts';
 import type {
@@ -55,12 +54,7 @@ import {
   RAW_PIXEL_BYTES,
   type VariantPlan,
 } from './plan.ts';
-import {
-  describeRef,
-  PreviewRecorder,
-  type RowNotKept,
-  rowsNotKept,
-} from './previewRecorder.ts';
+import { describeRef, PreviewRecorder } from './previewRecorder.ts';
 import {
   type EncodedVariant,
   encodeVariant,
@@ -344,22 +338,6 @@ function signedLocator(ref: StorageRef): StorageRef {
 }
 
 /**
- * A written row as the store check will compare it, with its nested ref copied too:
- * the taps get the row itself, and may change it. A row that cannot be copied stays as it is: the
- * write is done, so this must not fail the call, and the check skips what it cannot read.
- */
-function writtenRow(row: Preview): Preview {
-  try {
-    return {
-      ...row,
-      storageRef: copyLocator(row.storageRef),
-    };
-  } catch {
-    return row;
-  }
-}
-
-/**
  * A removed row's ref as generate() reports it, copied: none when the store's row holds no ref or
  * cannot be read, since the write is done and only that row is affected.
  */
@@ -578,10 +556,6 @@ interface RenderPendingResult {
   measuredFresh?: ReadonlyMap<string, Preview>;
   // Previews this call committed.
   generated: Preview[];
-  // Copies of the rows of `generated`, and of those the store left out although it holds no row of
-  // their identity (its answer can already lack the field it lost), as they were before any
-  // observer ran. Empty without a persist.
-  written: Preview[];
   // Those removed rows themselves, for onPreviewReplaced, which fires after the cleanup.
   removed: Preview[];
   // What the cleanup may delete after a fresh read: the refs of `removed`, and of every rendered
@@ -627,9 +601,8 @@ export interface ProcessorDeps {
   // Where each variant is recorded (a Resizer passes its bound sink); default: nothing is recorded.
   metrics?: ResizeMetrics;
   // Whether the files a write leaves unreferenced are deleted, on a storage with delete() (the
-  // Resizer's resolved `cleanup`); default true.
+  // Resizer's resolved `cleanup`); default false.
   cleanup?: boolean;
-  cleanupRetentionMs?: number;
 }
 
 const noMetrics = new NoopMetrics();
@@ -646,13 +619,11 @@ export class Processor {
   readonly #cleanup: boolean;
   // Whether a media store that dropped the dimension backfill was warned about.
   #warnedBackfill = false;
-  // Whether a check of what the store kept that failed was logged.
-  #warnedKeptCheck = false;
 
   constructor(deps: ProcessorDeps) {
     this.#deps = deps;
     this.#metrics = deps.metrics ?? noMetrics;
-    this.#cleanup = deps.cleanup ?? true;
+    this.#cleanup = deps.cleanup ?? false;
     this.#recorder = new PreviewRecorder({
       media: deps.media,
       logger: deps.logger,
@@ -665,12 +636,11 @@ export class Processor {
     pipeline: string,
     variants: readonly CompiledVariant[],
   ): Promise<InlineRenderResult> {
-    const { media: mediaStore, name, pipelines, storage } = this.#deps;
+    const { media: mediaStore, storage } = this.#deps;
     const mediaId = requireMediaId(media);
     if (media.original?.storageRef == null) {
       throw new ResizeNoOriginalError(mediaId);
     }
-    requirePipeline(pipelines, name, pipeline);
     const pending = await this.#renderPending({
       media,
       mediaId,
@@ -718,21 +688,11 @@ export class Processor {
   }
 
   #deleteAfter(): Date {
-    const retention =
-      this.#deps.cleanupRetentionMs ??
-      this.#deps.config.cleanupRetentionMs ??
-      86_400_000;
-    if (
-      !Number.isSafeInteger(retention) ||
-      retention < 0 ||
-      retention > 8.64e15 - Date.now()
-    ) {
-      throw new ResizeSetupError(
-        'resize: cleanupRetentionMs must be a non-negative safe integer within the Date range',
-        { code: 'RESIZE_CONFIG_INVALID' },
-      );
-    }
-    return cleanupDeadline(retention);
+    return cleanupDeadline(this.#retentionMs());
+  }
+
+  #retentionMs(): number {
+    return this.#deps.config.cleanupRetentionMs ?? 86_400_000;
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
@@ -772,8 +732,7 @@ export class Processor {
   }
 
   /**
-   * One queued task: the core, then a check that the store kept what this delivery wrote and that
-   * every requested identity is stored fresh. The worker loop (src/consumer.ts) runs it through the
+   * One queued task: the core, then a check that every requested identity is stored fresh. The worker loop (src/consumer.ts) runs it through the
    * worker; it SUCCEEDS by returning and FAILS by throwing (which engages the queue's retry →
    * dead-letter). It takes no locks: the lease keeps the task to one worker at a time, and the media
    * store keeps one row per preview identity. It resolves how many variants the task asked for and
@@ -854,7 +813,6 @@ export class Processor {
     });
     const {
       generated,
-      written,
       failures,
       finalFailures,
       originDims,
@@ -871,7 +829,18 @@ export class Processor {
     // file when it fails.
     let refreshed: MediaLike | null;
     try {
-      refreshed = await mediaStore.loadMedia(task.mediaId);
+      // A committed write returned every row it stored: nothing to read back.
+      refreshed =
+        pending.commitStatus === 'committed' &&
+        failures.size === 0 &&
+        generated.length > 0
+          ? {
+              ...media,
+              original: { ...held, ...originDims },
+              previews: [...(media.previews ?? []), ...generated],
+              resizeGenerations: media.resizeGenerations,
+            }
+          : await mediaStore.loadMedia(task.mediaId);
     } catch (err) {
       await this.#afterPersist(
         task.mediaId,
@@ -917,23 +886,6 @@ export class Processor {
         `resize worker: the media store did not record the original's dimensions of media ${task.mediaId} — a MediaStore must save backfillDims in commit`,
         undefined,
         'warn',
-      );
-    }
-    // The coverage below counts this worker's own rows, so it cannot see a store that lost a field
-    // of them. Rows are compared with what was written, not with the current settings: a settings
-    // change or a swapped original is staleness, and must not raise this.
-    const notKept = this.#checkKept(task, written, refreshed);
-    if (notKept.length > 0) {
-      const fields = [...new Set(notKept.flatMap((row) => row.fields))].join(
-        ', ',
-      );
-      const rows = notKept
-        .map((row) => `${row.identity} (${row.fields.join(', ')})`)
-        .join('; ');
-      // The fields come before the row list: a dead line cuts the error's text at 1000 characters.
-      throw new ResizeSetupError(
-        `resize worker: the media store did not keep ${fields} of ${notKept.length} preview row(s) of media ${task.mediaId}, so reads may render them again and again — a MediaStore must store and return storageRef, origin, encodeSig, sizeKey, format, contentType, resizer and pipeline as given: ${rows}`,
-        { code: 'RESIZE_MEDIA_ROW_NOT_KEPT', retryable: false },
       );
     }
     const covered = catalog.freshIdentities(
@@ -988,33 +940,6 @@ export class Processor {
   }
 
   /**
-   * What the store did not keep of the rows this delivery wrote. A check that cannot
-   * read what came back must not fail the task, which then keeps its result.
-   */
-  #checkKept(
-    task: LeasedTask,
-    written: Preview[],
-    refreshed: MediaLike,
-  ): RowNotKept[] {
-    const { logger } = this.#deps;
-    try {
-      const { previews } = refreshed;
-      return rowsNotKept(written, previews);
-    } catch (err) {
-      if (!this.#warnedKeptCheck) {
-        this.#warnedKeptCheck = true;
-        logNeverThrow(
-          logger,
-          `resize worker: could not check what the media store kept of media ${task.mediaId}; the task keeps its result`,
-          err,
-          'warn',
-        );
-      }
-      return [];
-    }
-  }
-
-  /**
    * A completed task's observer gets no error.
    */
   async notify(
@@ -1044,18 +969,13 @@ export class Processor {
     detached?: AbortSignal,
   ): Promise<void> {
     const { hooks, logger, storage } = this.#deps;
-    const deferred = new Set(
-      pending.removed.flatMap((row) => readableRef(row).map(refKey)),
-    );
     await deleteUnreferenced({
       storage,
       logger,
       enabled: this.#cleanup,
       who,
       mediaId,
-      candidates: pending.candidates.filter(
-        (ref) => !deferred.has(refKey(ref)),
-      ),
+      candidates: pending.candidates,
       fresh,
       detached,
     });
@@ -1063,8 +983,7 @@ export class Processor {
       this.#deps.media.pendingCleanup &&
       this.#cleanup &&
       pending.removed.length > 0 &&
-      (this.#deps.cleanupRetentionMs ??
-        this.#deps.config.cleanupRetentionMs) === 0 &&
+      this.#retentionMs() === 0 &&
       !detached?.aborted
     ) {
       try {
@@ -1118,7 +1037,6 @@ export class Processor {
     let generated: Preview[] = [];
     let removed: Preview[] = [];
     let candidates: StorageRef[] = [];
-    let written: Preview[] = [];
     let commitStatus: RenderPendingResult['commitStatus'] = 'committed';
     let measuredFresh: ReadonlyMap<string, Preview> | undefined;
     const failures = new Map<string, unknown>();
@@ -1127,7 +1045,6 @@ export class Processor {
       commitStatus,
       measuredFresh,
       generated,
-      written: [],
       removed: [],
       candidates: [],
       failures,
@@ -1153,18 +1070,14 @@ export class Processor {
       previews: media.previews,
       resizeGenerations: { ...media.resizeGenerations },
     };
-    const scopeAtStart = { resizer: name, pipeline: pipelineName };
-    const expectation = writeExpectation(
-      { ...atStart, original },
-      scopeAtStart,
-    );
-    const generation = generationOf(atStart, scopeAtStart);
+    const scope: PreviewScope = { resizer: name, pipeline: pipelineName };
+    const expectation = writeExpectation({ ...atStart, original }, scope);
+    const generation = generationOf(atStart, scope);
 
     // The fresh stored identities are done (the DB check that makes re-runs idempotent); a stale
     // one renders again. Stored previews keep their own scope, so another pipeline's rendering
     // never counts as done here. Without stored dimensions no row is proven fresh yet: the
     // measured original decides below.
-    const scope: PreviewScope = { resizer: name, pipeline: pipelineName };
     const freshAtLoad = catalog.freshIdentities(atStart, scope);
     const notFresh = requested.filter(
       (v) => !freshAtLoad.has(catalog.identity(scope, v)),
@@ -1675,15 +1588,13 @@ export class Processor {
       }
       const held = new Set([...generated, original].map(describeRef));
       removed = recorded.removed.filter((row) => !held.has(describeRef(row)));
-      written = generated.map(writtenRow);
-      candidates = [
-        ...removed.flatMap(readableRef),
-        ...rendered.flatMap(({ row, plan }) =>
-          kept.has(plan.identity) || held.has(describeRef(row))
-            ? []
-            : readableRef(row),
-        ),
-      ];
+      // A committed write stored every row; a refused one stored none. The original's own file is
+      // never a candidate, whatever ref a storage returns for a preview.
+      if (commitStatus !== 'committed') {
+        candidates = rendered.flatMap(({ row }) =>
+          held.has(describeRef(row)) ? [] : readableRef(row),
+        );
+      }
       for (const preview of generated) {
         await hooks.runObservers('onPreviewGenerated', preview);
       }
@@ -1693,7 +1604,6 @@ export class Processor {
       generated,
       commitStatus,
       measuredFresh,
-      written,
       removed,
       candidates,
       failures,

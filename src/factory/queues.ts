@@ -1,27 +1,16 @@
 // The `queues` map of a config: every queue, by name. resolveQueueEntries checks what every entry
 // needs whatever its driver (an object with a driver name, valid timing); validateQueueDrivers
 // checks each entry's driver is registered and lets each driver check its own entries.
+
 import type {
   QueueDriver,
   QueueEntry,
   QueueSection,
 } from '../contracts/drivers.ts';
 import { ResizeConfigError, ResizeError } from '../errors.ts';
-import { fillTiming, LOCK_TTL_MOVES } from '../timing.ts';
+import { invalidConfig, isRecord } from '../helpers/checks.ts';
+import { fillTiming } from '../timing.ts';
 import type { QueueTimingOptions } from '../types.d.ts';
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const invalid = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_INVALID',
-  });
-
-const removed = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
-  });
 
 /**
  * The driver names a message offers: the registered ones in registry order (the built-in ones
@@ -42,7 +31,9 @@ const needsDriver = (
   where: string,
   names: readonly string[],
 ): ResizeConfigError =>
-  invalid(`\`queues.${name}\` in ${where} needs driver ${driverChoice(names)}`);
+  invalidConfig(
+    `\`queues.${name}\` in ${where} needs driver ${driverChoice(names)}`,
+  );
 
 /**
  * The entries of the `queues` map `value`, in the map's order; `where` names the config in
@@ -59,7 +50,7 @@ export function resolveQueueEntries(
     return [];
   }
   if (!isRecord(value)) {
-    throw invalid(
+    throw invalidConfig(
       `\`queues\` in ${where} must be an object of queue names, e.g. queues: { default: { driver: 'database' } }`,
     );
   }
@@ -69,19 +60,8 @@ export function resolveQueueEntries(
       continue;
     }
     if (name.trim().length === 0) {
-      throw invalid(
+      throw invalidConfig(
         `\`queues\` in ${where} has a blank queue name — name each queue, e.g. queues: { default: { driver: 'database' } }`,
-      );
-    }
-    // Checked before fillTiming, which rejects lockTtlMs too, but without naming the entry.
-    if (isRecord(entry) && Object.hasOwn(entry, 'lockTtlMs')) {
-      throw removed(
-        `\`queues.${name}.lockTtlMs\` in ${where} is no longer supported — set coordination in the same file instead: { gateTtlMs, cooldownMs } (${LOCK_TTL_MOVES})`,
-      );
-    }
-    if (isRecord(entry) && Object.hasOwn(entry, 'queues')) {
-      throw removed(
-        `\`queues.${name}.queues\` in ${where} is no longer supported — give each SQS queue its own entry in \`queues\`, e.g. bulk: { driver: 'sqs', queueUrl: '…' }`,
       );
     }
     if (

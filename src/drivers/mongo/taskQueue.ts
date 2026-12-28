@@ -32,7 +32,6 @@ import {
 import { randomHex } from '../../helpers/random.ts';
 import { canonicalizeVariants } from '../../helpers/variants.ts';
 import type {
-  EnqueueReceipt,
   MissingPreview,
   QueueTimingOptions,
   ResizeLogger,
@@ -360,8 +359,7 @@ export class MongoTaskQueue extends TaskQueue {
               if (!confirmed) {
                 continue;
               }
-              // The complete runnable payload. Dispatch uses the same conflict checks as
-              // findActive, without asking for this row a second time.
+              // The complete runnable payload: dispatch accepts what it holds.
               return {
                 status: 'in-flight',
                 taskId: String(active._id),
@@ -578,41 +576,6 @@ export class MongoTaskQueue extends TaskQueue {
       },
       opts,
     );
-  }
-
-  // The gate while it is pending or processing. A dead task still holding the gate is not
-  // reported: nothing will run it.
-  async findActive(
-    query: {
-      resizer: string;
-      mediaId: string;
-      pipeline: string;
-      queue: string;
-    },
-    opts?: QueueOperationOptions,
-  ): Promise<EnqueueReceipt[]> {
-    const model = this.#model();
-    if (!model) {
-      return [];
-    }
-    const active = (await model.findOne(
-      {
-        resizer: query.resizer,
-        fileId: query.mediaId,
-        pipeline: query.pipeline,
-        queue: query.queue,
-        ...RUNNABLE,
-      },
-      { _id: 1, previews: 1, demandVersion: 1 },
-      {
-        readPreference: 'primary',
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      },
-    )) as GateDoc | null;
-    const doc = active && (await confirmRunnable(model, active, opts));
-    return doc
-      ? [{ taskId: String(doc._id), previews: doc.previews ?? [] }]
-      : [];
   }
 
   // The lease token and status are the fence: an expired-but-unclaimed lease may still finish

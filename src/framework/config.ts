@@ -8,10 +8,16 @@
 // `coordination` (passed to every Resizer as it is: the core validates it). A driver name is
 // checked here only for its shape: each Resizer checks it against its own drivers when it reads
 // the section.
+
 import type { QueueDriver, QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
-import { checkedQueue, queueObjectRemoved } from '../factory/lane.ts';
+import { checkedQueue } from '../factory/lane.ts';
 import { resolveQueueEntries } from '../factory/queues.ts';
+import {
+  invalidConfig,
+  isPositiveSafeInteger,
+  isRecord,
+} from '../helpers/checks.ts';
 import { validateSqsEntries } from '../helpers/queueSections.ts';
 import { MAX_TIMER_MS } from '../helpers/sleep.ts';
 import { resolveImageConfig } from '../resizeConfig.ts';
@@ -56,22 +62,6 @@ export interface ResolvedProcessConfig {
 const QUEUES_IN = 'src/config/resize.ts';
 const PROCESS_WIDE = ['queues', 'worker', 'coordination'] as const;
 const WORKER_KEYS = [...Object.keys(defaultWorkerOptions), 'stopGraceMs'];
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isPositiveSafeInteger = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-
-const invalid = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_INVALID',
-  });
-
-const removed = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
-  });
 
 /**
  * The config file `configName` as messages name it. The framework merges the file's
@@ -129,7 +119,7 @@ export function resolveFrameworkConfig(
     }
   }
   if (!isRecord(raw)) {
-    throw invalid(
+    throw invalidConfig(
       source.explicit
         ? 'the config passed to new FrameworkResizer() must be an object'
         : `src/config/${source.configName}.ts must export an object`,
@@ -157,12 +147,12 @@ export function resolveFrameworkConfig(
   }
   const where = sourceName(source);
   if (raw.drivers !== undefined) {
-    throw invalid(
+    throw invalidConfig(
       `\`drivers\` in ${where} is not a config key — pass storage and queue drivers to new FrameworkResizer({ drivers })`,
     );
   }
   if (raw.database !== undefined) {
-    throw invalid(
+    throw invalidConfig(
       `\`database\` in ${where} is not a framework setting — the framework supplies its database and models`,
     );
   }
@@ -175,14 +165,14 @@ export function resolveFrameworkConfig(
       storage.driver.trim().length > 0
     )
   ) {
-    throw invalid(`\`storage\` in ${where} needs driver 'local' or 's3'`);
+    throw invalidConfig(`\`storage\` in ${where} needs driver 'local' or 's3'`);
   }
   checkedQueue(queue, where, QUEUES_IN);
   // src/config/resize.ts holds them as a file; anywhere else they would be ignored silently.
   if (source.explicit || source.configName !== 'resize') {
     for (const section of PROCESS_WIDE) {
       if (raw[section] !== undefined) {
-        throw invalid(
+        throw invalidConfig(
           `\`${section}\` in ${where} is process-wide: it is read only from src/config/resize.ts`,
         );
       }
@@ -215,13 +205,9 @@ export function resolveProcessConfig(raw: unknown): ResolvedProcessConfig {
     }
   }
   if (!isRecord(raw)) {
-    throw invalid('src/config/resize.ts must export an object');
+    throw invalidConfig('src/config/resize.ts must export an object');
   }
   const where = configFile('resize');
-  // Caught here too, so that worker start, which reads only this, reports the old shape.
-  if (isRecord(raw.queue)) {
-    throw queueObjectRemoved(where, QUEUES_IN);
-  }
   const entries = resolveQueueEntries(raw.queues, where);
   // The built-in SQS driver's checks, run on the file whatever drivers a Resizer registers.
   validateSqsEntries(
@@ -247,13 +233,8 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
     return { ...defaultWorkerOptions };
   }
   if (!isRecord(value)) {
-    throw invalid(
+    throw invalidConfig(
       `\`worker\` in ${where} must be an object: { enabled, sharpConcurrency, sharpCache, stopGraceMs }`,
-    );
-  }
-  if (Object.hasOwn(value, 'concurrency')) {
-    throw removed(
-      `\`worker.concurrency\` in ${where} is no longer supported — move the value to the top-level \`concurrency\``,
     );
   }
   // A misspelled key would otherwise leave its setting at the default without a word.
@@ -261,7 +242,7 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
     (key) => !WORKER_KEYS.includes(key) && value[key] !== undefined,
   );
   if (unknown !== undefined) {
-    throw invalid(
+    throw invalidConfig(
       `\`worker.${unknown}\` in ${where} is not a worker setting — the worker section takes ${WORKER_KEYS.join(', ')}`,
     );
   }
@@ -272,15 +253,15 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
     }
   }
   if (typeof worker.enabled !== 'boolean') {
-    throw invalid(`\`worker.enabled\` in ${where} must be a boolean`);
+    throw invalidConfig(`\`worker.enabled\` in ${where} must be a boolean`);
   }
   if (!isPositiveSafeInteger(worker.sharpConcurrency)) {
-    throw invalid(
+    throw invalidConfig(
       `\`worker.sharpConcurrency\` in ${where} must be a positive integer`,
     );
   }
   if (typeof worker.sharpCache !== 'boolean') {
-    throw invalid(`\`worker.sharpCache\` in ${where} must be a boolean`);
+    throw invalidConfig(`\`worker.sharpCache\` in ${where} must be a boolean`);
   }
   const { stopGraceMs } = worker;
   if (
@@ -292,7 +273,7 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
       stopGraceMs <= MAX_TIMER_MS
     )
   ) {
-    throw invalid(
+    throw invalidConfig(
       `\`worker.stopGraceMs\` in ${where} must be a non-negative integer of at most ${MAX_TIMER_MS} (ms)`,
     );
   }

@@ -5,7 +5,7 @@ import type { EventEmitter } from 'node:events';
 import { appInstance } from '@adaptivestone/framework/helpers/appInstance.js';
 import type { ResizeMetrics } from '../contracts/metrics.ts';
 import { ResizeSetupError } from '../errors.ts';
-import type { ResizeEventBus, ResizeLogger } from '../types.d.ts';
+import type { ResizeLogger } from '../types.d.ts';
 
 /** The slice of the framework app the adapter and the framework drivers use. */
 export type TMinimalResizeApp = {
@@ -14,7 +14,7 @@ export type TMinimalResizeApp = {
   // biome-ignore lint/suspicious/noExplicitAny: mongoose model statics are host-defined
   getModel(name: string): any;
   logger: ResizeLogger;
-  events?: ResizeEventBus;
+  events?: Partial<EventEmitter>;
   foldersConfig?: { [k: string]: string | undefined };
 };
 
@@ -52,18 +52,13 @@ export const appLogger: ResizeLogger = {
   },
 };
 
-/** An event bus that resolves the app's bus at emit time (a missing bus drops the event). */
-export const appEvents: ResizeEventBus = {
-  emit: (name, ...args) => getApp().events?.emit(name, ...args),
-};
-
 // Keyed by the app's event bus, so it cannot outlive it. One listener per bus, whatever the number
 // of sinks: more than ten listeners print MaxListenersExceededWarning.
 const flushing = new WeakMap<object, Set<ResizeMetrics>>();
 
 /** Write the sink's open window on the framework's `shutdown`, before its logger closes. */
 export function flushAtShutdown(sink: ResizeMetrics): void {
-  const events = getApp().events as Partial<EventEmitter> | undefined;
+  const events = getApp().events;
   if (typeof events?.prependOnceListener !== 'function') {
     return;
   }

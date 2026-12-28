@@ -64,8 +64,8 @@ async function resized(
 }
 
 /**
- * An encode result a row can record, or an engine contract error: hosts read this size through
- * `formatPictureUrls`, and `format` becomes the file extension. The content type is a guard against
+ * An encode result a row can record, or an engine contract error: hosts read this size, and
+ * `format` becomes the file extension. The content type is a guard against
  * a mislabelled file, not a boundary: an engine is host code.
  */
 function checkEncoded(
