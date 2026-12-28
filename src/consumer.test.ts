@@ -1997,7 +1997,7 @@ describe('a task observer that never settles', () => {
     assert.match(seen.errors[0], /completed event handler failed/);
   });
 
-  // A stop must return within the grace. It is 5 s, which src/worker.test.ts waits out once in a
+  // A stop must return within the grace. It is 5 s, which consumer.process.test.ts waits out once in a
   // real process; here it is short, and only it can end these waits: taskTimeoutMs is 10 minutes.
   describe('during a stop', { concurrency: true }, () => {
     const observerStopGraceMs = 300;
