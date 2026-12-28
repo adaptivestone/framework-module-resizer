@@ -12,7 +12,6 @@ import sharp from 'sharp';
 import defaultResizeConfig from '../config/resize.ts';
 import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
-import type { LeasedTask } from '../contracts/taskQueue.ts';
 import { LocalFsStorage } from '../drivers/fs.ts';
 import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import { S3Storage } from '../drivers/s3.ts';
@@ -20,11 +19,7 @@ import { SqsTaskQueue } from '../drivers/sqs.ts';
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
 import { sqsBackendKey } from '../helpers/queueSections.ts';
 import { LogMetrics, NoopMetrics } from '../metrics.ts';
-import {
-  processorOf,
-  resetResizerForTests,
-  taskCoordinationOf,
-} from '../resizer.ts';
+import { resetResizerForTests, taskCoordinationOf } from '../resizer.ts';
 import { carrierOf, RoutingTaskQueue } from '../routing.ts';
 import {
   docMedia,
@@ -42,7 +37,6 @@ import { flushAtShutdown } from './app.ts';
 import { FrameworkLockStore } from './locks.ts';
 import { FrameworkMediaStore } from './media.ts';
 import { FrameworkResizer } from './resizer.ts';
-import { runResizeWorker } from './worker.ts';
 
 const runNode = promisify(execFile);
 
@@ -108,15 +102,11 @@ afterEach(() => {
   resetAppInstance();
 });
 
-test('fills config, logger, events and the media store from the app; an inline-only Resizer has no lock store', async () => {
-  const { asked, logger, events } = installApp();
+test('fills config, logger and the media store from the app; an inline-only Resizer has no lock store', async () => {
+  const { asked, logger } = installApp();
   const seen: unknown[] = [];
-  const emitted: unknown[][] = [];
   logger.info = (msg: unknown) => {
     seen.push(msg);
-  };
-  events.emit = (...args: unknown[]) => {
-    emitted.push(args);
   };
   const r = new FrameworkResizer({ storage });
   r.logger.info('hello');
@@ -128,18 +118,6 @@ test('fills config, logger, events and the media store from the app; an inline-o
   assert.equal(r.locks, undefined);
   await r.media.loadMedia('m1');
   assert.deepEqual(asked, ['File']);
-  // Observers reach the app's event bus.
-  const done: LeasedTask = {
-    taskId: 't1',
-    resizer: 'default',
-    queue: 'default',
-    mediaId: 'm1',
-    pipeline: 'default',
-    previews: [],
-    attempts: 1,
-  };
-  await processorOf(r).notify('completed', done);
-  assert.deepEqual(emitted, [['resize:afterTaskComplete', done]]);
 });
 
 test('the default sink of a FrameworkResizer writes no debug lines', () => {
@@ -325,7 +303,6 @@ describe('flushAtShutdown', () => {
       config: makeResizeConfig(),
       tasks: false,
       logger: { info() {}, warn() {}, error() {} },
-      events: { emit() {} },
       metrics: withSink(),
     });
     await r.ready();
@@ -714,7 +691,6 @@ test('explicit options win over the config file', async () => {
     }),
   });
   const logger = { info() {}, warn() {}, error() {} };
-  const events = { emit() {} };
   const media = fakeMedia();
   const locks = memoryLocks();
   const tasks = new MemoryTaskQueue();
@@ -724,7 +700,6 @@ test('explicit options win over the config file', async () => {
     tasks,
     config,
     logger,
-    events,
     media,
     locks,
   });
@@ -1095,36 +1070,6 @@ test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUE
   assert.equal(seen.queue, 'MongoTaskQueue'); // the Resizer's own queue, 'default'
   assert.equal(seen.models.includes('ResizeTask'), false);
   assert.deepEqual(seen.sqsDriver, []); // so no RESIZE_PEER_MISSING either
-});
-
-test('an old-shape queue section fails first use, verify() and worker start with RESIZE_CONFIG_REMOVED_KEY', async () => {
-  const { logger } = installApp({
-    resize: {
-      ...makeResizeConfig({ storage: localStorage }),
-      queue: { driver: 'database' },
-    },
-    resizeListings: makeResizeConfig({ storage: localStorage }),
-  });
-  logger.error = () => {};
-  const removed = (err: unknown) =>
-    err instanceof ResizeConfigError &&
-    err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-    /queues: \{ default: \{ driver: 'database'/.test(err.message) &&
-    /queue: 'default'/.test(err.message);
-  const r = new FrameworkResizer();
-  await assert.rejects(() => r.ready(), removed);
-  await assert.rejects(() => r.verify(), removed);
-  await assert.rejects(
-    r.readAndQueue(withOriginal(), ['card']),
-    ResizeConfigError,
-  );
-  // Another Resizer's queue is looked up in resize.ts, so it fails as well.
-  const listings = new FrameworkResizer({
-    name: 'listings',
-    configName: 'resizeListings',
-  });
-  await assert.rejects(() => listings.verify(), removed);
-  await assert.rejects(() => runResizeWorker(), removed);
 });
 
 test("a file without queue uses 'default'; without a 'default' entry that is RESIZE_CONFIG_QUEUE_UNKNOWN", async () => {

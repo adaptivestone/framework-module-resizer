@@ -17,7 +17,7 @@ export type DeepPartial<T> = T extends readonly (infer _U)[]
     : T;
 
 // ---------------------------------------------------------------------------
-// Logging and events a Resizer is given (the framework adapter passes the app's own).
+// The logger a Resizer is given (the framework adapter passes the app's own).
 // ---------------------------------------------------------------------------
 
 export interface ResizeLogger {
@@ -28,10 +28,6 @@ export interface ResizeLogger {
   // `debug(msg: string)`. Any value is accepted, as before this member was declared: LogMetrics
   // calls it only when it is a function, and otherwise drops those lines.
   debug?: unknown;
-}
-
-export interface ResizeEventBus {
-  emit(name: string, ...args: unknown[]): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -222,26 +218,6 @@ export interface EnqueueReceipt {
   previews: MissingPreview[];
 }
 
-// Public URLs keyed by profile name, then format.
-export interface PictureUrls {
-  mediaType?: string;
-  id?: string;
-  sizes: {
-    [sizeKey: string]:
-      | {
-          [format: string]:
-            | {
-                url: string;
-                contentType?: string;
-                width?: number; // the preview's real size, when its row records it
-                height?: number;
-              }
-            | undefined;
-        }
-      | undefined;
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Options of the Resizer's methods, named so hosts can annotate their call sites
 // ---------------------------------------------------------------------------
@@ -307,7 +283,7 @@ export interface ResizeConfig {
   // concurrency × the worker's Sharp concurrency ≈ CPU cores.
   concurrency: number;
 
-  cleanup?: boolean; // default true; see README Deleting files
+  cleanup?: boolean; // default false; see README Deleting files
   /** Old URLs remain readable for this long; stores persist deferred deletes. Default 24 hours. */
   cleanupRetentionMs?: number;
 }

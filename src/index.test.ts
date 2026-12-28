@@ -20,7 +20,6 @@ const EXPECTED_VALUE_EXPORTS = [
   'createResizer',
   'getResizer',
   'hasOriginal',
-  'formatPictureUrls',
   'runWorker',
 ];
 
@@ -79,7 +78,6 @@ describe('public API surface (src/index.ts)', () => {
       'getResizer',
       'runWorker',
       'hasOriginal',
-      'formatPictureUrls',
     ]) {
       assert.equal(
         typeof asRecord[name],
@@ -97,7 +95,12 @@ describe('public API surface (src/index.ts)', () => {
 
   test('raw sizes, legacy operations and unguarded media writes are absent', () => {
     assert.equal(api.hasOriginal({ original: { storageRef: 'a' } }), true);
-    for (const name of ['getSizeKey', 'parseSizeKey', 'isCatalogCovered']) {
+    for (const name of [
+      'getSizeKey',
+      'parseSizeKey',
+      'isCatalogCovered',
+      'formatPictureUrls',
+    ]) {
       assert.equal(name in api, false);
     }
     for (const name of ['resolve', 'generate', 'prewarm']) {

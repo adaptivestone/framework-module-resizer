@@ -5,6 +5,7 @@
 // The Framework adapter defers driver construction until first use.
 // configuredOptions turns any config source into Resizer options; the framework adapter passes it
 // a source over its config files.
+
 import type {
   DatabaseDriver,
   DatabaseParts,
@@ -19,6 +20,7 @@ import type { MediaStore } from '../contracts/media.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
 import type { TaskQueue } from '../contracts/taskQueue.ts';
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
+import { invalidConfig, isRecord, isThenable } from '../helpers/checks.ts';
 import { Registry } from '../registry.ts';
 import { Resizer, type ResizerOptions, sharedPart } from '../resizer.ts';
 import { isRouter } from '../routing.ts';
@@ -135,21 +137,8 @@ interface Drivers {
   queue: Record<string, QueueDriver>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  (typeof value === 'object' || typeof value === 'function') &&
-  value !== null &&
-  typeof (value as { then?: unknown }).then === 'function';
-
 const hasMethods = (value: unknown, methods: readonly string[]): boolean =>
   isRecord(value) && methods.every((m) => typeof value[m] === 'function');
-
-const invalidConfig = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_INVALID',
-  });
 
 const driverInvalid = (message: string): ResizeSetupError =>
   new ResizeSetupError(`resize: ${message}`, {

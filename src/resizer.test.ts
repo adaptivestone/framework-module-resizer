@@ -551,7 +551,7 @@ describe('ports', () => {
         ...opts,
       });
 
-    const on = noDelete();
+    const on = noDelete({ cleanup: true });
     await on.verify();
     await on.verify();
     assert.equal(warnings.length, 1);
@@ -561,6 +561,8 @@ describe('ports', () => {
     resetResizerForTests();
 
     warnings.length = 0;
+    await noDelete().verify();
+    resetResizerForTests();
     await noDelete({ cleanup: false }).verify();
     resetResizerForTests();
     await noDelete({
@@ -578,6 +580,7 @@ describe('ports', () => {
 
     warnings.length = 0;
     await noDelete({
+      cleanup: true,
       storage: memoryStorage({ withDelete: true }).storage,
     }).verify();
     assert.deepEqual(warnings, []);

@@ -425,8 +425,7 @@ describe('MongoTaskQueue setup', () => {
     assert.equal(await tasks.complete(claimed), false);
     assert.equal(await tasks.fail(claimed, 'dead', 'error'), false);
     assert.equal(await tasks.release(claimed), false);
-    assert.deepEqual(await tasks.findActive(claimed), []);
-    assert.equal(errors.length, 7);
+    assert.equal(errors.length, 6);
   });
 
   test('verify rejects a model without the fields the queue writes (an ejected 0.2 model)', async () => {
@@ -562,7 +561,6 @@ describe('MongoTaskQueue setup', () => {
     await assert.rejects(tasks.claim('default', 300), outdated);
     await assert.rejects(tasks.complete(claimed), outdated);
     await assert.rejects(tasks.fail(claimed, 'dead', 'x'), outdated);
-    await assert.rejects(tasks.findActive(claimed), outdated);
   });
 
   test('20 lazy profile requests report unconfirmed and log the outdated model once', async () => {
@@ -1884,83 +1882,7 @@ describe('MongoTaskQueue.add: one active task per Resizer, media, pipeline and q
   });
 });
 
-describe('MongoTaskQueue.findActive', () => {
-  test('returns the one pending or processing task, and [] for a dead row that still holds the gate', async () => {
-    const payload = request({ pipeline: 'photo' });
-    const taskId = await addedTaskId(payload);
-    const query = {
-      resizer: 'default',
-      mediaId: payload.mediaId,
-      pipeline: 'photo',
-      queue: 'default',
-    };
-    const receipt = [
-      { taskId, previews: canonicalizeVariants(payload.previews) },
-    ];
-    const active = async () =>
-      (await tasks.findActive(query)).map(({ taskId, previews }) => ({
-        taskId,
-        previews: canonicalizeVariants(previews),
-      }));
-    assert.deepEqual(await active(), receipt);
-    const leased = await tasks.claim('default', 300);
-    assert.ok(leased);
-    assert.deepEqual(await active(), receipt);
-    for (const other of [
-      { ...query, pipeline: 'default' },
-      { ...query, mediaId: fid() },
-      { ...query, queue: 'bulk' },
-    ]) {
-      assert.deepEqual(await tasks.findActive(other), []);
-    }
-    assert.equal(
-      await tasks.fail(leased, 'dead', 'boom', { cooldownMs: 60_000 }),
-      true,
-    );
-    assert.deepEqual(await tasks.findActive(query), []);
-    // The dead row is still the gate: nothing will run, and nothing is reported.
-    assert.deepEqual(await tasks.add(payload), {
-      status: 'in-flight',
-      taskId,
-    });
-  });
-
-  test('reports neither a row left active by a worker from before the gate nor a row written before it', async () => {
-    const mediaId = fid();
-    await insertRaw(mediaId, { status: 'completed', active: true });
-    await insertRaw(mediaId, { status: 'pending', attempts: 0 });
-    assert.deepEqual(
-      await tasks.findActive({
-        resizer: 'default',
-        mediaId,
-        pipeline: 'default',
-        queue: 'default',
-      }),
-      [],
-    );
-  });
-
-  test('only returns the task of the asking Resizer and queue', async () => {
-    const mediaId = fid();
-    const payload = request({ mediaId, pipeline: 'photo' });
-    await addedTaskId(request({ ...payload, resizer: 'listings' }));
-    await addedTaskId(payload);
-    const bulk = await addedTaskId(request({ ...payload, queue: 'bulk' }));
-    const active = await tasks.findActive({
-      resizer: 'default',
-      mediaId,
-      pipeline: 'photo',
-      queue: 'bulk',
-    });
-    assert.deepEqual(
-      active.map(({ taskId, previews }) => ({
-        taskId,
-        previews: canonicalizeVariants(previews),
-      })),
-      [{ taskId: bulk, previews: canonicalizeVariants(payload.previews) }],
-    );
-  });
-
+describe('MongoTaskQueue and a Resizer', () => {
   test('profile ensure confirms the active Mongo task through its complete receipt', async () => {
     const file: import('../../types.d.ts').MediaLike = {
       id: fid(),
@@ -2051,7 +1973,7 @@ describe('the gate under concurrent reads (MongoDB)', () => {
     };
   }
 
-  test('a repeated demand confirms through one primary gate read and one majority read, without findActive', async (t) => {
+  test('a repeated demand confirms through one primary gate read and one majority read', async (t) => {
     const { read } = reader();
     const first = await read();
     assert.equal(first.results[0].status, 'accepted');

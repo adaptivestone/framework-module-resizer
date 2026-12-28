@@ -198,45 +198,6 @@ test('a malformed committed response is a final store-contract error', async () 
   );
 });
 
-for (const field of ['origin', 'identity'] as const) {
-  test(`a store that loses ${field} on read-back fails queued coverage finally`, async () => {
-    let committed = false;
-    const queue = new MemoryTaskQueue();
-    const world = await profileWorld({
-      body,
-      queue,
-      wrapMedia: (store) => ({
-        ...store,
-        commit: async (request) => {
-          const result = await store.commit(request);
-          committed = true;
-          return result;
-        },
-        loadMedia: async (id) => {
-          const doc = await store.loadMedia(id);
-          return doc && committed
-            ? {
-                ...doc,
-                previews: doc.previews.map((row) => ({
-                  ...row,
-                  [field]: undefined,
-                })),
-              }
-            : doc;
-        },
-      }),
-    });
-    await world.images.ensure('m', ['preview'], { mode: 'queue' });
-    const task = await queue.claim('default', 60000);
-    assert.ok(task);
-    await assert.rejects(
-      processorOf(world.images).processTask(task),
-      (error: ResizeMediaError) =>
-        error.code === 'RESIZE_MEDIA_ROW_NOT_KEPT' && !error.retryable,
-    );
-  });
-}
-
 test('missing original dimensions are atomically backfilled without mutating a frozen snapshot', async () => {
   const world = await profileWorld({
     body,

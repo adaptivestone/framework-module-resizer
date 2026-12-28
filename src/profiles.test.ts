@@ -2,11 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { MediaLike, MediaStore } from './drivers.ts';
-import {
-  createResizer,
-  formatPictureUrls,
-  type ProfileCatalog,
-} from './index.ts';
+import { createResizer, type ProfileCatalog } from './index.ts';
 import { processorOf } from './resizer.ts';
 import {
   docMedia,
@@ -203,11 +199,18 @@ test('typed read needs no store, queue or renderer and reports every requested f
   };
   const view = images.read(file, names);
   assert.deepEqual(statuses(view), ['ready', 'ready', 'ready']);
-  const picture = formatPictureUrls(view);
-  assert.equal(picture.sizes.avatar?.jpeg?.width, 80);
-  assert.equal(picture.sizes.avatar?.webp?.height, 80);
-  assert.equal(picture.sizes.article?.webp?.width, 50);
-  assert.equal(picture.sizes.article?.webp?.height, 40);
+  assert.deepEqual(
+    view.map((entry) =>
+      entry.status === 'ready'
+        ? [entry.profile, entry.format, entry.width, entry.height]
+        : entry,
+    ),
+    [
+      ['avatar', 'webp', 80, 80],
+      ['avatar', 'jpeg', 80, 80],
+      ['article', 'webp', 50, 40],
+    ],
+  );
   storage.publicUrl = () => {
     throw Error('broken URL configuration');
   };
@@ -739,13 +742,13 @@ test('invalid geometry, removed keys and the old factory shape fail at setup', a
   }
   // @ts-expect-error driver instances and profiles now belong to the second argument
   await assert.rejects(createResizer(options), /second argument/);
-  // @ts-expect-error a global output list is ambiguous with per-profile formats
+  // @ts-expect-error a global output list is not a setting: each profile has its own
   await assert.rejects(createResizer({ formats: ['webp'] }, options), {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
+    code: 'RESIZE_CONFIG_INVALID',
   });
   await assert.rejects(
-    // @ts-expect-error removed keys must fail even after merging defaults
+    // @ts-expect-error an unknown key must fail even after merging defaults
     createResizer({ encode: { sharpen: { fit: true } } }, options),
-    /sharpen.inside/,
+    /`encode.sharpen.fit` is not a setting — use cover, inside/,
   );
 });

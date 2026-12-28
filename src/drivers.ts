@@ -87,7 +87,6 @@ export type {
   QueueConfig,
   QueueTimingOptions,
   ResizeConfig,
-  ResizeEventBus,
   ResizeFailOn,
   ResizeLimits,
   ResizeLogger,

@@ -472,7 +472,7 @@ test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINA
   await given.verify();
 });
 
-test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CONFIG_QUEUE_UNKNOWN; false is eager; a queue object is RESIZE_CONFIG_REMOVED_KEY', async () => {
+test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CONFIG_QUEUE_UNKNOWN; false is eager; a queue object is RESIZE_CONFIG_INVALID', async () => {
   const drivers = () => ({
     storage: { memory: memoryStorageDriver() },
     database: { fake: fakeDatabaseDriver() },
@@ -545,8 +545,8 @@ test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CO
     old.ready(),
     fails(
       ResizeConfigError,
-      'RESIZE_CONFIG_REMOVED_KEY',
-      `\`queue\` in ${WHERE} is now a queue name`,
+      'RESIZE_CONFIG_INVALID',
+      `\`queue\` in ${WHERE} must be a queue name`,
     ),
   );
   const blank = buildLazyResizer(
@@ -1045,30 +1045,4 @@ test('eagerDatabase with an async driver that rejects: construction does not cra
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
-});
-
-test('a stale storage.publicUrl: construction succeeds, verify() rejects, and reads log one error and serve nothing', async () => {
-  const errors: unknown[][] = [];
-  const resizer = buildLazyResizer(
-    {
-      storage: {
-        driver: 's3',
-        bucketPublic: 'cdn',
-        publicUrl: 'https://cdn.example.com',
-      },
-    } as never,
-    {
-      media: fakeMedia(),
-      logger: {
-        info() {},
-        warn() {},
-        error: (...args: unknown[]) => errors.push(args),
-      },
-    },
-  );
-  await assert.rejects(resizer.verify(), { code: 'RESIZE_CONFIG_REMOVED_KEY' });
-  await assert.rejects(resizer.readAndQueue({ id: 'm1' }, ['thumb']), {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
-  });
-  assert.equal(errors.length, 0);
 });

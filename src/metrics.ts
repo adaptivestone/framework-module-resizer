@@ -8,6 +8,7 @@
 // - boundMetrics (internal) is what the services call: it labels every call with its Resizer,
 //   keeps the `pipeline` and `code` labels to a bounded set of values (the raw value moves to the
 //   context), and never lets the host's sink throw or reject into a read or a task.
+
 import {
   type MetricContext,
   type MetricLabels,
@@ -15,6 +16,7 @@ import {
 } from './contracts/metrics.ts';
 import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import { ResizeSetupError } from './errors.ts';
+import { isThenable } from './helpers/checks.ts';
 import { codeText, isModuleError, logNeverThrow } from './helpers/log.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import type { ResizeLogger } from './types.d.ts';
@@ -28,14 +30,6 @@ const DEFAULT_SUMMARY_INTERVAL_MS = 60_000;
 
 // The read outcomes in the order the summary lists them; an outcome not listed here follows them.
 const READ_OUTCOMES = ['ready', 'suppressed', 'failed'];
-
-// The variant outcomes that are summed; `failed` gets a line of its own.
-const SUMMED_VARIANT_OUTCOMES = new Set(['stored', 'duplicate', 'rendered']);
-
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  (typeof value === 'object' || typeof value === 'function') &&
-  value !== null &&
-  typeof (value as { then?: unknown }).then === 'function';
 
 /**
  * The `code` label of a failure, to spread into a call's labels: the raw code of a module error
@@ -62,7 +56,6 @@ export function isMetrics(value: unknown): value is ResizeMetrics {
 /** One Resizer's counts in the current summary window. */
 class Tally {
   readonly reads = new Map<string, number>();
-  stale = 0;
   uploadsStored = 0;
   uploadsRejected = 0;
   uploadBytes = 0;
@@ -86,10 +79,6 @@ class Tally {
       const total = reads.reduce((sum, [, n]) => sum + n, 0);
       const parts = reads.map(([outcome, n]) => `${outcome} ${n}`);
       sections.push(`reads ${total} (${parts.join(', ')})`);
-    }
-    if (this.stale !== 0) {
-      // Found, not served: a stale cell whose publicUrl threw is counted too.
-      sections.push(`stale previews found ${this.stale}`);
     }
     const uploads = this.uploadsStored + this.uploadsRejected;
     if (uploads !== 0 || this.uploadBytes !== 0) {
@@ -205,9 +194,6 @@ export class LogMetrics extends ResizeMetrics {
         tally.reads.set(outcome, (tally.reads.get(outcome) ?? 0) + value);
         return;
       }
-      case 'resize.preview.stale':
-        this.#tally(labels).stale += value;
-        return;
       case 'resize.upload.bytes':
         this.#tally(labels).uploadBytes += value;
         return;
@@ -231,7 +217,7 @@ export class LogMetrics extends ResizeMetrics {
       case 'resize.variant':
         if (labels?.outcome === 'failed') {
           this.#write(failedVariantLine(ms, labels, context));
-        } else if (SUMMED_VARIANT_OUTCOMES.has(labels?.outcome ?? '')) {
+        } else {
           this.#tally(labels).variants += 1;
         }
         return;

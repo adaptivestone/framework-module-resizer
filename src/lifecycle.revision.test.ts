@@ -15,9 +15,14 @@ async function fixture(step?: (raster: Raster) => Promise<Raster>) {
   storage.delete = async (ref) => {
     deleted.push(ref);
   };
-  const build = (quality = 80, cleanupRetentionMs?: number) =>
+  const build = (
+    quality = 80,
+    cleanupRetentionMs?: number,
+    cleanup: true | 'default' = true,
+  ) =>
     createResizer(
       {
+        ...(cleanup === true ? { cleanup } : {}),
         cleanupRetentionMs,
         encode: { formats: { jpeg: { quality } } },
       },
@@ -62,6 +67,21 @@ test('commands use ids and leave a frozen read snapshot untouched', async () => 
   assert.equal(result[0].status, 'created');
   assert.equal(f.doc.previews?.length, 1);
   assert.equal(snapshot.previews?.length, 0);
+});
+
+test('by default a replaced preview keeps its file, and nothing is scheduled for deletion', async () => {
+  const f = await fixture();
+  await (await f.build(80, 0, 'default')).ensure('m', ['thumb'], {
+    mode: 'inline',
+  });
+  const old = f.doc.previews?.[0]?.storageRef;
+  const next = await f.build(70, 0, 'default');
+  const [result] = (await next.ensure('m', ['thumb'], { mode: 'inline' }))
+    .results;
+  assert.equal(result.status, 'created');
+  assert.notDeepEqual(f.doc.previews?.[0]?.storageRef, old);
+  assert.deepEqual(f.deleted, []);
+  assert.deepEqual(f.doc.resizeCleanup ?? [], []);
 });
 
 test('invalidation while the first render is running publishes no old output', async () => {

@@ -496,17 +496,11 @@ test('work on an unconsumed queue stays pending while lazy reads use the default
   assert.equal(tasks.rows[0].attempts, 0);
 });
 
-test('task observers and event-bus notifications expose attempts without the lease token', async () => {
+test('task observers expose attempts without the lease token', async () => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const emitted: { name: string; args: unknown[] }[] = [];
   let downloads = 0;
   const s = await world({
     tasks,
-    events: {
-      emit: (name, ...args) => {
-        emitted.push({ name, args });
-      },
-    },
     storage: {
       download: async () => {
         if (++downloads === 1) {
@@ -531,7 +525,6 @@ test('task observers and event-bus notifications expose attempts without the lea
   await rendered(s.resizer, tasks);
   assert.deepEqual(failed, [1]);
   assert.deepEqual(completed, [2]);
-  assert.ok(emitted.some((event) => event.name === 'resize:onTaskFailed'));
 });
 
 test('worker metrics record the task outcome and flush each sink once', async () => {

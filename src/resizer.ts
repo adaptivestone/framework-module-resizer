@@ -3,7 +3,7 @@
 // holds its named pipelines (src/pipelines.ts) and its hook bus (src/hooks.ts), and registers
 // itself by name in the process registry below. It is the composition root: ready() builds the
 // services from the parts, and no service receives the Resizer.
-// Each Resizer owns its config, logger and event bus, all passed in explicitly: the core never
+// Each Resizer owns its config and logger, both passed in explicitly: the core never
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
 import { Catalog } from './catalog.ts';
@@ -58,7 +58,6 @@ import type {
   ProfileResult,
   ResizeConfig,
   ResizeConfigInput,
-  ResizeEventBus,
   ResizeLogger,
   ResizeProfile,
   StorageRef,
@@ -86,7 +85,6 @@ export interface ResizerOptions {
   // Where reads, uploads, variants and task outcomes are reported; default: new LogMetrics(logger),
   // one summary line per window and one line per task outcome. new NoopMetrics() turns it off.
   metrics?: ResizeMetrics;
-  events?: ResizeEventBus; // optional bus that also receives observers as `resize:<hook>`
   storage: ResizeStorage | LazyPart<ResizeStorage>; // REQUIRED: files (originals, previews)
   media: MediaStore | LazyPart<MediaStore>; // REQUIRED: media documents and their previews
   // Locks for queued work, e.g. mongoParts(…).locks. Required beside a task queue without
@@ -111,28 +109,54 @@ export interface ResizerOptions {
   // Initial taps — each name infers its typed signature (single fn or array); hook() adds more.
   hooks?: HookTaps;
   // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
-  // `cleanup`, else true); `false` keeps 0.4 behaviour.
+  // `cleanup`, else false).
   cleanup?: boolean;
 }
 
 // Constructed Resizers by name (see src/registry.ts).
 const registry = new Registry<Resizer>();
 
-// Set by the Resizer class, which alone can read its private services and parts (see
-// processorOf(), tasksPartOf(), taskCoordinationOf(), verifyServicesOf(), verifyRouteOf() and
-// metricsOf()).
-let readProcessor: (resizer: Resizer) => Processor;
-let readBoundMetrics: (resizer: Resizer) => ReturnType<typeof boundMetrics>;
-let loadTasksPart: (resizer: Resizer) => Promise<TaskQueue | undefined>;
-let readTaskCoordination: (resizer: Resizer) => TaskCoordination;
-let runVerifyServices: (
+// What the worker and the tests need of a Resizer beyond its public methods. The class sets these:
+// it alone can read its private services and parts. Internal: the main entry exports none of them,
+// and they may change in any release.
+
+/** The processor of queued tasks and inline renders. RESIZE_NOT_READY before ready(). */
+export let processorOf: (resizer: Resizer) => Processor;
+
+/** The guarded metrics sink: labelled with the Resizer, its labels bounded, never throwing. */
+export let metricsOf: (resizer: Resizer) => ReturnType<typeof boundMetrics>;
+
+/**
+ * The task queue (undefined: inline only), loading only that part, so a failure of another part
+ * cannot hide it. Rejects when the task queue itself cannot be loaded.
+ */
+export let tasksPartOf: (resizer: Resizer) => Promise<TaskQueue | undefined>;
+
+/**
+ * The validated `cooldownMs` and `gateTtlMs` (the defaults without a task queue it can use) and the
+ * lock store. RESIZE_NOT_READY before ready().
+ */
+export let taskCoordinationOf: (resizer: Resizer) => TaskCoordination;
+
+/**
+ * The checks of verify() that need no queue name. It builds no route and reads no timing. A lock
+ * store already in `verified` is skipped, and one that passes is added, so a shared one is checked
+ * once.
+ */
+export let verifyServicesOf: (
   resizer: Resizer,
-  verified: Set<object> | undefined,
+  verified?: Set<object>,
 ) => Promise<void>;
-let runVerifyRoute: (
+
+/**
+ * The checks of verify() for the queue name `queue`: its unavailable reason, its carrier, its
+ * timing, the carrier's verify(), and the lock store a router's carrier needs. It builds only that
+ * name's route, and uses `verified` as verifyServicesOf() does.
+ */
+export let verifyRouteOf: (
   resizer: Resizer,
   queue: string,
-  verified: Set<object> | undefined,
+  verified?: Set<object>,
 ) => Promise<void>;
 
 /**
@@ -251,16 +275,14 @@ export class Resizer<Name extends string = string> {
   #warnedNoDelete = false;
 
   static {
-    // processorOf(), tasksPartOf(), taskCoordinationOf(), verifyServicesOf(), verifyRouteOf() and
-    // metricsOf() (below) read through these; the services stay private.
-    readProcessor = (resizer) =>
+    processorOf = (resizer) =>
       resizer.#builtServices?.processor ?? resizer.#notReady('processor');
-    readBoundMetrics = (resizer) => resizer.#boundMetrics;
-    loadTasksPart = async (resizer) => {
+    metricsOf = (resizer) => resizer.#boundMetrics;
+    tasksPartOf = async (resizer) => {
       await resizer.#loadTasks();
       return resizer.#tasks;
     };
-    readTaskCoordination = (resizer) => {
+    taskCoordinationOf = (resizer) => {
       if (!resizer.#builtServices) {
         resizer.#notReady('coordination');
       }
@@ -272,9 +294,8 @@ export class Resizer<Name extends string = string> {
         locks: resizer.#locks,
       };
     };
-    runVerifyServices = (resizer, verified) =>
-      resizer.#verifyServices(verified);
-    runVerifyRoute = (resizer, queue, verified) =>
+    verifyServicesOf = (resizer, verified) => resizer.#verifyServices(verified);
+    verifyRouteOf = (resizer, queue, verified) =>
       resizer.#verifyRoute(queue, verified);
   }
 
@@ -376,7 +397,6 @@ export class Resizer<Name extends string = string> {
     this.#engine = createEngine(opts.engine);
     this.#hooks = new HookBus({
       logger: this.logger,
-      events: opts.events,
       taps: opts.hooks,
     });
     // Last, so a rejected construction never claims the name; a taken name throws
@@ -546,7 +566,6 @@ export class Resizer<Name extends string = string> {
         name: this.name,
         metrics: this.#boundMetrics,
         cleanup: this.#cleanup(),
-        cleanupRetentionMs: config.cleanupRetentionMs,
       });
       const operations = new ProfileOperations({
         catalog,
@@ -733,7 +752,7 @@ export class Resizer<Name extends string = string> {
    * config's `cleanup`, else true.
    */
   #cleanup(): boolean {
-    return this.#cleanupOption ?? this.config.cleanup ?? true;
+    return this.#cleanupOption ?? this.config.cleanup ?? false;
   }
 
   /**
@@ -997,80 +1016,6 @@ export function getResizer(name?: string): Resizer {
 /** Every registered Resizer, in construction order (the worker serves all of them). */
 export function listResizers(): Resizer[] {
   return registry.list();
-}
-
-/**
- * The Processor of `resizer`, which renders previews: the worker's entry for one queued task and
- * the task observers. Throws RESIZE_NOT_READY until ready() has built the services. Internal: the
- * main entry does not export it, and it may change in any release.
- * @internal
- */
-export function processorOf(resizer: Resizer): Processor {
-  return readProcessor(resizer);
-}
-
-/**
- * The metrics sink of `resizer` as its services and the worker call it: labelled with the Resizer,
- * with the pipeline and code labels bounded, never throwing. Internal: the main entry does not
- * export it, and it may change in any release.
- * @internal
- */
-export function metricsOf(resizer: Resizer): ReturnType<typeof boundMetrics> {
-  return readBoundMetrics(resizer);
-}
-
-/**
- * The task queue of `resizer` (undefined: inline only), loading only that part when it is a
- * function that has not run, so a failure of another part cannot hide it. Rejects when the task
- * queue itself cannot be loaded. The worker uses it to see which task queue a Resizer it does not
- * serve uses. Internal: the main entry does not export it, and it may change in any release.
- * @internal
- */
-export function tasksPartOf(resizer: Resizer): Promise<TaskQueue | undefined> {
-  return loadTasksPart(resizer);
-}
-
-/**
- * What the worker needs for each task of `resizer`: the `cooldownMs` and `gateTtlMs` of its
- * validated coordination (the defaults when it has no task queue it can use) and its lock store. Throws
- * RESIZE_NOT_READY until ready() has built the services. Internal: the main entry does not export
- * it, and it may change in any release.
- * @internal
- */
-export function taskCoordinationOf(resizer: Resizer): TaskCoordination {
-  return readTaskCoordination(resizer);
-}
-
-/**
- * The checks of verify() that need no queue name (the parts, the config, the coordination, the
- * media store, the lock store unless the task queue is a router, the decoders): the worker runs
- * them for every Resizer it serves. Builds no route and reads no timing. A lock store already in
- * `verified` is skipped, and one that passes is added, so the worker checks a shared one once.
- * Internal: the main entry does not export it, and it may change in any release.
- * @internal
- */
-export function verifyServicesOf(
-  resizer: Resizer,
-  verified?: Set<object>,
-): Promise<void> {
-  return runVerifyServices(resizer, verified);
-}
-
-/**
- * The checks of verify() for the queue name `queue` (its unavailable reason, its carrier, its
- * timing, the carrier's verify(), the lock store a router's carrier needs): the worker runs them
- * for each name it consumes, for every served Resizer whose task queue carries it. Builds only that
- * name's route. A carrier or lock store already in `verified` is skipped, and one that passes is
- * added, so the worker checks a shared one once. Internal: the main entry does not export it, and
- * it may change in any release.
- * @internal
- */
-export function verifyRouteOf(
-  resizer: Resizer,
-  queue: string,
-  verified?: Set<object>,
-): Promise<void> {
-  return runVerifyRoute(resizer, queue, verified);
 }
 
 /**

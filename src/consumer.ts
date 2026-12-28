@@ -164,76 +164,39 @@ const MAX_GATE_WAIT_MS = 30_000;
 // A gate call that has not answered in time.
 const TIMED_OUT = Symbol('timed out');
 
-// How far past its deadline's monotonic twin a gate wait may last: the ~1 ms lag
-// between the timer clock and Date.now() is re-armed away, and a wall clock that stepped back (an
-// NTP correction, a VM resume) costs at most this much more, not the size of the step.
-const MAX_CLOCK_LAG_MS = 1_000;
-
-/**
- * The end of a wait, taken once and shared by every wait that must end with it: `wall` on
- * Date.now(), and its twin `mono` on performance.now().
- */
-export interface GateDeadline {
-  wall: number;
-  mono: number;
-}
-
-/** A GateDeadline `ms` from now. */
-export function gateDeadlineIn(ms: number): GateDeadline {
-  return { wall: Date.now() + ms, mono: performance.now() + ms };
+/** A deadline `ms` from now on performance.now(), taken once and shared by every wait that must end with it. */
+export function gateDeadlineIn(ms: number): number {
+  return performance.now() + ms;
 }
 
 /**
- * What is left of `deadline` in ms: until Date.now() reaches `wall`, or performance.now() reaches
- * `mono` plus MAX_CLOCK_LAG_MS, whichever comes first (may be negative).
- */
-function msLeft(deadline: GateDeadline): number {
-  return Math.min(
-    deadline.wall - Date.now(),
-    deadline.mono + MAX_CLOCK_LAG_MS - performance.now(),
-  );
-}
-
-/**
- * Resolves with TIMED_OUT once Date.now() has reached `deadline.wall`, or once performance.now()
- * has reached `deadline.mono` plus MAX_CLOCK_LAG_MS, whichever comes first (after one timer turn
- * at least, so an answer already there wins); `cancel` stops it. Timers run on another clock than
- * Date.now(), so a timer may fire a little before Date.now() gets there: it is then armed again
- * for what is left, and a wait never leaves a sliver of its deadline to the next. A wall clock that
- * stops or steps back ends the wait by the monotonic twin instead, and since every wait that shares
- * a deadline shares that twin, a step gives none of them a new budget.
- * `unref`: the timer does not keep the process alive. `cut`: it also resolves with TIMED_OUT once
- * `cut` aborts (after one timer turn when it already has, so an answer already there wins); with
- * no `deadline`, only `cut` ends it. `cancel` also stops listening to `cut`.
+ * Resolves with TIMED_OUT at `deadline`, or once `cut` aborts, after one timer turn at least, so an
+ * answer already there wins; `cancel` stops it. `unref`: the timer does not keep the process alive.
  */
 export function untilDeadline(
-  deadline: GateDeadline | undefined,
+  deadline: number | undefined,
   unref = false,
   cut?: AbortSignal,
 ): { late: Promise<typeof TIMED_OUT>; cancel: () => void } {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onCut: (() => void) | undefined;
   const late = new Promise<typeof TIMED_OUT>((resolve) => {
-    const arm = (ms: number, fire: () => void) => {
-      timer = setTimeout(fire, ms);
+    const arm = (ms: number) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), ms);
       if (unref) {
         timer.unref?.();
       }
     };
-    const untilWall = (end: GateDeadline) =>
-      arm(Math.max(1, msLeft(end)), () =>
-        msLeft(end) <= 0 ? resolve(TIMED_OUT) : untilWall(end),
-      );
     if (cut?.aborted) {
-      arm(1, () => resolve(TIMED_OUT));
+      arm(1);
       return;
     }
     if (cut) {
       onCut = () => resolve(TIMED_OUT);
       cut.addEventListener('abort', onCut, { once: true });
     }
-    if (deadline) {
-      untilWall(deadline);
+    if (deadline !== undefined) {
+      arm(Math.max(1, deadline - performance.now()));
     }
   });
   return {
@@ -978,7 +941,7 @@ export class Consumer {
     error: unknown,
     opts: {
       forceDead?: boolean;
-      gateDeadline?: GateDeadline;
+      gateDeadline?: number;
       run?: GateRun;
       claim: ClaimStart;
     },
@@ -1145,7 +1108,7 @@ export class Consumer {
     ttlMs: number,
     opts: {
       retake?: () => boolean;
-      deadline?: GateDeadline;
+      deadline?: number;
     } & GateCallOptions = {},
   ): Promise<void> {
     if (!gate) {
@@ -1180,7 +1143,7 @@ export class Consumer {
     gate: GateLock | undefined,
     until: number,
     retake: () => boolean,
-    gateDeadline: GateDeadline,
+    gateDeadline: number,
     run: GateRun | undefined,
     detached = false,
   ): Promise<void> {
@@ -1205,8 +1168,8 @@ export class Consumer {
    */
   #finalGate(
     run: GateRun | undefined,
-    act: (deadline: GateDeadline, detached?: boolean) => Promise<void>,
-    deadline: GateDeadline,
+    act: (deadline: number, detached?: boolean) => Promise<void>,
+    deadline: number,
     detached = false,
   ): Promise<void> {
     const first = act(deadline, detached);
@@ -1224,7 +1187,7 @@ export class Consumer {
   async #releaseGate(
     task: ClaimedTask,
     gate: GateLock | undefined,
-    deadline: GateDeadline,
+    deadline: number,
     detached?: boolean,
   ): Promise<void> {
     if (!gate) {
@@ -1249,7 +1212,7 @@ export class Consumer {
     task: ClaimedTask,
     action: 'extending' | 'releasing' | 'taking back',
     call: (signal: AbortSignal) => Promise<boolean>,
-    deadline: GateDeadline,
+    deadline: number,
     { run, detached }: GateCallOptions = {},
   ): Promise<boolean | undefined> {
     const { logger } = this.#deps;
@@ -1264,7 +1227,10 @@ export class Consumer {
     try {
       const io = new AbortController();
       const abort = () => io.abort();
-      const timer = setTimeout(abort, Math.max(1, msLeft(deadline)));
+      const timer = setTimeout(
+        abort,
+        Math.max(1, deadline - performance.now()),
+      );
       timer.unref();
       if (this.#cut.aborted) {
         abort();
@@ -1294,7 +1260,7 @@ export class Consumer {
     }
     // The wait this call gets: what is left of its deadline (none once a task's end has used up
     // its one gate bound).
-    const waitMs = Math.max(0, Math.round(msLeft(deadline)));
+    const waitMs = Math.max(0, Math.round(deadline - performance.now()));
     const { late, cancel } = untilDeadline(deadline, detached, this.#cut);
     try {
       const result = await Promise.race([answer, late]);
@@ -1328,10 +1294,7 @@ export class Consumer {
    * Wait for `calls` until `deadline`, or the stop deadline, at most; whatever is still pending
    * then goes on alone. Resolves true when they settled in time.
    */
-  async #within(
-    calls: Promise<void>,
-    deadline: GateDeadline,
-  ): Promise<boolean> {
+  async #within(calls: Promise<void>, deadline: number): Promise<boolean> {
     const { late, cancel } = untilDeadline(deadline, false, this.#cut);
     try {
       return (await Promise.race([calls, late])) !== TIMED_OUT;
@@ -1386,7 +1349,7 @@ export class Consumer {
     task: ClaimedTask,
     coordination: TaskCoordination | undefined,
     opts: {
-      gateDeadline?: GateDeadline;
+      gateDeadline?: number;
       run?: GateRun;
       handlerError?: unknown;
     } = {},
@@ -1415,7 +1378,7 @@ export class Consumer {
     coordination: TaskCoordination | undefined,
     reason: string,
     done?: string,
-    opts: { gateDeadline?: GateDeadline; run?: GateRun } = {},
+    opts: { gateDeadline?: number; run?: GateRun } = {},
   ): Promise<void> {
     const { tasks, logger } = this.#deps;
     // The hold comes first, while the task is not back yet. It only extends the lock, never takes

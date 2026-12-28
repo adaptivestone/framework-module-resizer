@@ -93,47 +93,6 @@ describe('resolveQueueEntries', () => {
     );
   });
 
-  test('queues.<name>.lockTtlMs and queues.<name>.queues are RESIZE_CONFIG_REMOVED_KEY naming the entry', () => {
-    for (const value of [{ failed: 600_000 }, undefined]) {
-      assert.throws(
-        () =>
-          resolveQueueEntries(
-            { bulk: { driver: 'database', lockTtlMs: value } },
-            WHERE,
-          ),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          '`queues.bulk.lockTtlMs`',
-          WHERE,
-          'coordination in the same file',
-          'lockTtlMs.failed → cooldownMs',
-          'lockTtlMs.dispatch → gateTtlMs',
-          'drop lockTtlMs.worker',
-        ),
-        JSON.stringify(value),
-      );
-    }
-    assert.throws(
-      () =>
-        resolveQueueEntries(
-          {
-            default: {
-              driver: 'sqs',
-              queueUrl: 'https://sqs.example/resize',
-              queues: { bulk: 'https://sqs.example/bulk' },
-            },
-          },
-          WHERE,
-        ),
-      configError(
-        'RESIZE_CONFIG_REMOVED_KEY',
-        '`queues.default.queues`',
-        WHERE,
-        'its own entry',
-      ),
-    );
-  });
-
   test("each entry's timing fills the defaults and names the entry when invalid", () => {
     const [entry] = resolveQueueEntries(
       { default: { driver: 'database', maxAttempts: 3 } },

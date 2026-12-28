@@ -102,7 +102,6 @@ export const fullTasks: TaskQueue = {
   complete: async () => true,
   fail: async () => true,
   release: async () => true,
-  findActive: async () => [],
   servesQueue: () => true,
   getTiming: () => ({ leaseMs: 1000 }),
   checkTiming: () => {},

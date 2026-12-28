@@ -75,20 +75,14 @@ test('every answer about held demand is on a majority on a w:1 connection, and a
     assert.equal((await tasks.add(request(200, id))).status, 'added');
     const stored = await model.findOne({ fileId: id }).lean();
     assert.equal((await tasks.add(request(100, id))).status, 'in-flight');
-    assert.equal((await tasks.findActive(request(100, id))).length, 1);
     assert.deepEqual(await model.findOne({ fileId: id }).lean(), stored);
     assert.deepEqual(writes, [
       ['insert', 'majority'],
       ['findAndModify', 'majority'],
     ]);
     // The gate is the primary's own state, which a majority read trails. That read only shows that
-    // the demand of a duplicate is held for good: the third add and findActive ask both.
-    assert.deepEqual(reads, [
-      undefined,
-      undefined,
-      ...[undefined, 'majority'],
-      ...[undefined, 'majority'],
-    ]);
+    // the demand of a duplicate is held for good: the third add asks both.
+    assert.deepEqual(reads, [undefined, undefined, ...[undefined, 'majority']]);
   } finally {
     await monitored.close();
   }

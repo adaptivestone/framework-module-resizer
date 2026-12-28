@@ -93,7 +93,6 @@ describe('LogMetrics', () => {
     read('ready');
     read('in-flight');
     read('ready');
-    metrics.count('resize.preview.stale', 2, { ...r, pipeline: 'default' });
     metrics.timing('resize.upload', 5, {
       ...r,
       outcome: 'stored',
@@ -130,7 +129,7 @@ describe('LogMetrics', () => {
     metrics.timing('resize.claim', 30, { ...r, queue: 'default' });
     mock.timers.tick(60_000);
     assert.deepEqual(infoLines(logger), [
-      "resize: Resizer 'default' over 60 s: reads 6 (ready 3, enqueued 1, in-flight 2), stale previews found 2, uploads 3 (150 bytes, rejected 1), variants 3 (300 bytes), claims 2 (average wait 20 ms)",
+      "resize: Resizer 'default' over 60 s: reads 6 (ready 3, enqueued 1, in-flight 2), uploads 3 (150 bytes, rejected 1), variants 3 (300 bytes), claims 2 (average wait 20 ms)",
     ]);
   });
 

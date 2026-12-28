@@ -5,7 +5,6 @@ export {
   createResizer,
 } from './factory/createResizer.ts';
 export type { ResizerConfig } from './factory/types.ts';
-export { formatPictureUrls } from './formatPictureUrls.ts';
 export { hasOriginal } from './images.ts';
 export { getResizer, Resizer, type ResizerOptions } from './resizer.ts';
 export type {
@@ -14,7 +13,6 @@ export type {
   InvalidateOpts,
   MediaInput,
   Original,
-  PictureUrls,
   Preview,
   PreviewReport,
   ProfileCatalog,

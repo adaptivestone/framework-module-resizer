@@ -30,7 +30,6 @@ import {
   type StorageDownloadOptions,
 } from '../contracts/storage.ts';
 import {
-  ResizeConfigError,
   ResizeMediaError,
   ResizeSecurityError,
   ResizeSetupError,
@@ -113,13 +112,6 @@ export class S3Storage extends ResizeStorage {
 
   constructor(opts: S3StorageOptions) {
     super();
-    // A JavaScript host would otherwise fall through silently to bucket URLs. Unset loses nothing.
-    if ((opts as { publicUrl?: unknown }).publicUrl !== undefined) {
-      throw new ResizeConfigError(
-        'resize s3: the `publicUrl` option is removed — use `publicBaseUrl`',
-        { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-      );
-    }
     // Snapshot each supported option once. Class instances may expose options through
     // prototype getters, which a spread would omit. publicUrl and the lazy SDK client
     // must also use the same captured region.
@@ -152,20 +144,13 @@ export class S3Storage extends ResizeStorage {
    * missing or empty bucketPublic, or an optional key set to something other than a string, is
    * RESIZE_CONFIG_INVALID naming `ctx.where`; '' passes as before (`publicBaseUrl: ''` means no
    * CDN base: the bucket URL), and `forcePathStyle` is passed on as given. `cacheControl` must be a
-   * non-empty string or `false` (no header), or it is RESIZE_CONFIG_INVALID. A `publicUrl` key that
-   * is set is RESIZE_CONFIG_REMOVED_KEY naming `ctx.where`, as the constructor refuses the option:
-   * every other unknown key is ignored here, so it would otherwise fall through to bucket URLs.
+   * non-empty string or `false` (no header), or it is RESIZE_CONFIG_INVALID. Other unknown keys
+   * are ignored.
    * Credentials come from the AWS provider chain; a host that needs its own client constructs
    * S3Storage itself.
    */
   static fromConfig(section: S3StorageConfig, ctx: DriverContext): S3Storage {
     const { where } = ctx;
-    if ((section as { publicUrl?: unknown }).publicUrl !== undefined) {
-      throw new ResizeConfigError(
-        `resize config: \`storage.publicUrl\` in ${where} is no longer supported — use \`storage.publicBaseUrl\``,
-        { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-      );
-    }
     const bucketPublic = requiredString(
       section.bucketPublic,
       'storage.bucketPublic',
