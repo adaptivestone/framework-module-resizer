@@ -63,7 +63,7 @@ await runWorker({
   logger,
   resizers: [images],
   signal: stop.signal,
-  stopGraceMs: 2000,
+  stopGraceMs: 500,
 });
 print(
   `runWorker returned; preview uploads ${uploads}; commits ${media.commitCalls.length}`,
