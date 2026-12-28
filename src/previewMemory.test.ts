@@ -11,6 +11,7 @@ import { rasterToSharp, sharpToRaster } from './pipeline.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { processorOf } from './resizer.ts';
 import { MemoryTaskQueue } from './testHelpers/fakes.ts';
+import { fakePdf, TestPdfDecoder } from './testHelpers/pdfDecoder.ts';
 import { profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { ProfileCatalog } from './types.d.ts';
@@ -78,7 +79,7 @@ test('limits.previewMemoryBytes refuses an animation before it is decoded and ke
   const both = ['moving', 'still'];
   assert.deepEqual(await run(MOVING_BYTES, both), {
     rows: [['created'], ['created']],
-    frames: [FRAMES],
+    frames: [FRAMES, 1],
   });
   assert.deepEqual(await run(MOVING_BYTES - 1, both), {
     rows: [refused, ['created']],
@@ -321,6 +322,116 @@ test('a large still does not wait in memory beside the frames of an animation', 
   };
   assert.deepEqual(await decoded(), [FRAMES]);
   assert.deepEqual(await decoded(MOVING_BYTES), [FRAMES, 1]);
+});
+
+test('a failed decode takes only its own previews down, in any order of the request', async () => {
+  // Six frames of noise, damaged after the first ones.
+  const noise = Buffer.alloc(120 * 90 * 6 * 3);
+  let state = 1;
+  for (let i = 0; i < noise.length; i++) {
+    state = (state * 48_271) % 2_147_483_647;
+    noise[i] = state;
+  }
+  const body = await sharp(noise, {
+    raw: { width: 120, height: 90 * 6, channels: 3, pageHeight: 90 },
+  })
+    .gif({ delay: Array(6).fill(100) })
+    .toBuffer();
+  const from = Math.floor(body.length * 0.6);
+  body.fill(0xff, from, from + 3000);
+  for (const names of [
+    ['moving', 'still'],
+    ['still', 'moving'],
+  ]) {
+    const world = await profileWorld({
+      body,
+      profiles: {
+        moving: { mode: 'inside', width: 40, formats: ['webp'] },
+        still: { mode: 'inside', width: 60, formats: ['jpeg'] },
+      },
+      config: {
+        animated: true,
+        limits: { previewMemoryBytes: 4 * 6 * (120 * 90 + 40 * 30) },
+      },
+    });
+    const { results } = await world.images.ensure('m', names, {
+      mode: 'inline',
+    });
+    assert.deepEqual(
+      results
+        .map((row) => [
+          row.profile,
+          row.status === 'failed' ? row.reason : row.status,
+        ])
+        .sort(),
+      [
+        ['moving', 'RESIZE_SOURCE_DAMAGED'],
+        ['still', 'created'],
+      ],
+      names.join(),
+    );
+  }
+});
+
+test('a still beside an animation of its size is decoded the same with and without it', async () => {
+  const boxes: [number, number][] = [];
+  /** A vector that has frames, which no built-in decoder reports. */
+  class MovingPdf extends TestPdfDecoder {
+    override async inspect(bytes: Buffer) {
+      return { ...(await super.inspect(bytes)), pages: 2, animated: true };
+    }
+    override async render(bytes: Buffer, box: DecodeBox, opts: RenderOptions) {
+      const { data, info } = await super.render(bytes, box);
+      if (opts.frames === 1) {
+        boxes.push([box.width, box.height]);
+        return { data, info };
+      }
+      return {
+        data: Buffer.concat([data, data]),
+        info: { ...info, frames: 2, delay: [100, 100] },
+      };
+    }
+  }
+  for (const names of [['b'], ['a', 'b']]) {
+    const world = await profileWorld({
+      body: fakePdf(39, 7, [200, 30, 30]),
+      profiles: {
+        a: { mode: 'cover', width: 133, height: 103, formats: ['jpeg'] },
+        b: {
+          mode: 'inside',
+          width: 17,
+          upscale: true,
+          formats: ['webp', 'jpeg'],
+        },
+      },
+      decoders: [new MovingPdf()],
+      config: {
+        animated: true,
+        upload: { formats: ['pdf'] },
+        limits: { previewMemoryBytes: 1344 },
+      },
+    });
+    boxes.length = 0;
+    await world.images.ensure('m', names, { mode: 'inline' });
+    assert.deepEqual(boxes, [[39, 7]], names.join());
+  }
+});
+
+test('a custom decoder may have a rasterSize of its own', async () => {
+  class HostDecoder extends SharpDecoder {
+    async rasterSize(): Promise<string> {
+      return 'not the size of a decode';
+    }
+  }
+  for (const previewMemoryBytes of [undefined, 1_000_000]) {
+    const world = await profileWorld({
+      body: await png(100, 100),
+      profiles: { still: profiles.still },
+      decoders: [new HostDecoder()],
+      config: { limits: { previewMemoryBytes } },
+    });
+    assert.deepEqual(await outcomes(world, ['still']), [['created']]);
+  }
 });
 
 test('previews that need more than limits.previewMemoryBytes together render in turn', async () => {

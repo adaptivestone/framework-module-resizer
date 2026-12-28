@@ -13,7 +13,6 @@ import {
 import type {
   DecodeBox,
   Raster,
-  RasterSizing,
   RenderOptions,
   SourceDecoder,
   SourceInfo,
@@ -1306,13 +1305,10 @@ export class Processor {
     ) =>
       boxOf(
         from,
-        catalog
-          .forDecode(pipelineName)
-          .flatMap((variant) => planVariants(from, [variant], rules))
-          .filter(
-            (plan) =>
-              enlarged(plan) === ofEnlarged && memoryOf(plan) <= memoryLimit,
-          ),
+        planVariants(from, catalog.forDecode(pipelineName), rules).filter(
+          (plan) =>
+            enlarged(plan) === ofEnlarged && memoryOf(plan) <= memoryLimit,
+        ),
         atLeastOwnSize,
       );
     const variantFailed = (
@@ -1349,9 +1345,7 @@ export class Processor {
       memoryOf: (plan: VariantPlan) => number,
     ) => {
       const started = performance.now();
-      pending = pending.filter((variant) => {
-        // Planned on its own: beside an animated format of its size a still counts as animated.
-        const [plan] = planVariants(from, [variant], rules);
+      plans = planVariants(from, pending, rules).filter((plan) => {
         const needed = memoryOf(plan);
         if (needed <= memoryLimit) {
           return true;
@@ -1363,7 +1357,7 @@ export class Processor {
         variantFailed(plan, error, started);
         return false;
       });
-      plans = planVariants(from, pending, rules);
+      pending = plans.map(({ variant }) => variant);
     };
     const hasBeforeSteps = beforeSteps.length > 0;
     // Resampling a GIF stack in the decoder can change the first frame when more
@@ -1372,9 +1366,12 @@ export class Processor {
       !info.vector && (hasBeforeSteps || (rules.animate && info.animated))
         ? { width: info.width, height: info.height }
         : undefined;
-    const decoder: SourceDecoder & Partial<RasterSizing> = source.decoder;
+    const { decoder } = source;
     const decodeMemory = (plan: VariantPlan, box: DecodeBox) => {
-      const decoded = decoder.rasterSize?.(box, info, limits) ?? box;
+      if (memoryLimit === Number.POSITIVE_INFINITY) {
+        return 0;
+      }
+      const decoded = decoders.rasterSize(decoder, box, info, limits);
       // The beforeSteps hold a second copy, and decide the size the previews are made from.
       return hasBeforeSteps
         ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height
@@ -1432,7 +1429,26 @@ export class Processor {
         },
         mediaId,
       );
-    let raster: Raster | undefined = await decode(source, passes[0]);
+    let raster: Raster | undefined;
+    while (!raster) {
+      const started = performance.now();
+      try {
+        raster = await decode(source, passes[0]);
+      } catch (err) {
+        // The memory limit splits the outputs by the request, so each decode fails for itself.
+        if (
+          passes.length < 2 ||
+          memoryLimit === Number.POSITIVE_INFINITY ||
+          signal?.aborted
+        ) {
+          throw err;
+        }
+        for (const plan of passes[0].plans) {
+          variantFailed(plan, err, started);
+        }
+        passes = passes.slice(1);
+      }
+    }
     if (passes.length < 2) {
       // The encoded original is not read again: drop it before the pixel work.
       source = undefined;

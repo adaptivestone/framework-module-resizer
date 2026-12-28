@@ -123,21 +123,22 @@ export function planVariants(
 ): VariantPlan[] {
   // All variants refer to the same SizePlan for a geometry. The first animated
   // format upgrades that shared plan even when a still format was requested first.
+  // Within a memory limit the two are apart: a still does not hold the frames.
   const sizes = new Map<string, SizePlan>();
   return requests.map((variant) => {
     const geometry = profileGeometry(info, variant.geometry, rules);
-    const key = geometryKey(geometry);
+    const animated =
+      rules.animate &&
+      info.animated &&
+      rules.animatedFormats.includes(variant.format);
+    const apart = animated && rules.limits.previewMemoryBytes !== undefined;
+    const key = `${geometryKey(geometry)}${apart ? ':frames' : ''}`;
     let size = sizes.get(key);
     if (!size) {
       size = { ...geometry, key, animated: false };
       sizes.set(key, size);
     }
-    if (
-      !size.animated &&
-      rules.animate &&
-      info.animated &&
-      rules.animatedFormats.includes(variant.format)
-    ) {
+    if (animated && !size.animated) {
       size.animated = true;
       size.frames = framesForSize(info, size, rules.limits);
     }

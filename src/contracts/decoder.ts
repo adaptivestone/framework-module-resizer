@@ -98,15 +98,3 @@ export abstract class SourceDecoder {
   /** Optional startup check: throw when the decoder cannot work (e.g. a missing engine). */
   verify?(): void | Promise<void>;
 }
-
-/**
- * Internal, for the built-in SVG decoder: the size `render` returns when it is not the box. It is
- * not exported to hosts.
- */
-export interface RasterSizing {
-  rasterSize(
-    box: DecodeBox,
-    source: SourceInfo,
-    limits: ResizeLimits,
-  ): DecodeBox;
-}
