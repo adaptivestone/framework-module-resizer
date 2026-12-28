@@ -1,128 +1,113 @@
-# Rendering profiles
+# Rendering
 
-```ts
-const profiles = {
-  card: { mode: 'cover', width: 360, height: 270 },
-  gallery: { mode: 'inside', width: 1200, height: 800 },
-  column: { mode: 'inside', width: 620 },
-  strip: { mode: 'inside', height: 400 },
-} as const;
-```
+How a preview gets its size, what it costs in memory, and how to add an input format.
 
-Use `cover` for a centre crop that fills the frame and `inside` to preserve the
-whole image within one or both bounds. A 360×270 card cut from a 600×800 portrait
-fills the frame. A 360×270 `inside` preview keeps the entire portrait at 203×270
-without adding a background. Both sides respect `limits.resultDimension`, including
-the calculated side of a one-bound profile.
+## Sizes
 
-Enlargement is opt-in. With the default `upscale: false`, a 100×80 source in a
-300×300 cover box produces 80×80. Sharpening defaults to on for resized `cover`
-images and off for all `inside` images. See the [0.7 migration](../UPGRADING.md#from-061-to-070)
-before changing a one-sided profile.
+| Profile | 600×800 photo |
+|---|---|
+| `{ mode: 'cover', width: 360, height: 270 }` | 360×270, top and bottom cropped |
+| `{ mode: 'inside', width: 360, height: 270 }` | 203×270, the whole image, no background added |
+| `{ mode: 'inside', width: 300 }` | 300×400 |
 
-## Consistent sampling
+- Without `upscale: true` a preview is never larger than its source. A 100×80 source in a 300×300 `cover` box gives 80×80.
+- Both sides stay within `limits.resultDimension`.
+- All profiles of a pipeline share one decoded raster, sized for the largest of them. A small preview is the same whether it is made alone or with the others. The price: next to an 1800-pixel gallery, a 360×270 card of a 4000×3000 photo is made from an 1800×1350 raster. Put very large profiles on their own pipeline to avoid this.
+- A new or changed profile does not remake the previews of the others. To remake them all, call `invalidate()` or change the pipeline's `version`.
 
-The largest scale required by any profile on the same pipeline determines the shared
-raster size. For example, with the profiles above, `card` uses the same intermediate
-size alone, alongside `gallery`, and when `gallery` is cached. The renderer only encodes
-missing requested outputs. For fixed source bytes, catalog, settings, decoder and
-engine versions, deterministic steps give the same pixels across those requests.
-Encoded files can still differ across codec versions or thread settings.
+## SVG
 
-Raster `beforeSteps` see the full upright source. After a crop the renderer recalculates
-the shared size from the resulting dimensions.
+- An SVG is drawn in a separate process, at its own size or larger. Profiles that enlarge it use a second, larger drawing.
+- Sizes in `mm`, `in` and `pt` count at 72 dpi.
+- An SVG without a `viewBox` and without a full size cannot be enlarged: the drawing stays small in a corner. Add a `viewBox`.
 
-An SVG is rasterized at its natural size for every profile that needs no more. The profiles that
-enlarge it share a second raster, sized for the largest of them. So an enlarged profile never
-changes or slows a smaller one, and if it fails the smaller ones are still stored. A request for
-both kinds renders the SVG twice. With `beforeSteps`, which run once, one raster of at least the
-natural size serves all profiles. A source sized in fractions of a pixel can get a larger raster,
-because its previews round a side up: 17×66 for 16.5×64, and 1333×2 for a thin 1000×1.5.
+## Animation
 
-An enlarged scale is subject to side and pixel limits. For a source sized in whole pixels it is
-rounded up until both sides are whole pixels, because a partly covered edge pixel shows as a light
-line. A 300×200 source for a 1000-pixel preview is rasterized at 1002×668. Sides without a common
-divisor need a whole multiple of the natural size. The drawing is scaled as a vector and its `pt`,
-`mm` and `in` lengths keep their proportions, except in a source sized in fractions of a pixel, such
-as 10.5×10.5. There they grow with the square of the scale. A small source in fractions of a `mm` or
-`pt` can come out slightly soft when enlarged, because its scale is counted in whole pixels. An SVG
-without a `viewBox` and without a full size of its own cannot be enlarged: its drawing stays at its
-own size in a corner. Give it a `viewBox`.
+- `animated: true` keeps the frames of GIF and WebP previews of a GIF or WebP source, on pipelines without steps. All other previews show the first frame.
+- An animated preview has at most `limits.animationFrames` frames, and fewer when all frames together would be over `limits.sourcePixels`.
+- An animation with an EXIF orientation gives still previews.
+- A TIFF with several pages gives a preview of its first page.
 
-A vector decoder of your own is called the same way: once for the outputs up to its own size and
-once for the enlarged ones. Its box stays within `min(limits.sourcePixels, limits.inputPixels)`,
-divided by the most frames any output of that call can have. An output that needs more is enlarged
-from it.
+## Memory
 
-Large siblings may increase memory use and render time for a small request. For a
-4000×3000 photo, a lone 360×270 card can use a 360×270 intermediate. Adding an
-1800-pixel-wide gallery to its pipeline raises that to 1800×1350 even for a card
-request. Separate pipelines isolate this cost. Changing siblings leaves existing
-previews cached. Bump the pipeline version or invalidate them to refresh sampling.
-
-Use `meta.scale` for source coordinates and `steps` for effects in output pixels.
-After a size-changing `beforeStep`, the renderer plans the output in natural source units.
-For example, cropping a 100×100 SVG to its left half gives a natural size of 50×100
-even when the shared raster was 400×400. Enlargement remains opt-in.
-
-## Animation and resource limits
-
-Both upload and adoption check `limits.sourcePixels` against one frame. The original
-keeps all of its bytes. Each animated size has its own frame count, bounded by the source's frames,
-`limits.animationFrames`, and the pixel budget at the larger of source and output
-frame size. Asking for another, larger preview cannot shorten a smaller preview.
-When animation is enabled the renderer decodes the required raster frames at source
-size within its pixel budget. Resizing each frame separately keeps the first frame
-stable when a still output is requested alongside an animation. Each output stack
-and its delays are truncated to that size's independent limit. Multi-page
-TIFFs are documents, not animations, and render their first page by default.
-Animation limits also participate in the recipe for formats advertised by a custom
-engine's `animatedFormats` when animation is enabled.
-
-The render scheduler also bounds the sum of concurrent raw pixel work using
-`min(limits.sourcePixels, limits.inputPixels)`, conservatively reserving three
-output stacks when variant steps need their own input and result. An output that
-exceeds this scheduling budget runs alone. The decoded source has a separate
-source budget. This bounds raw raster work, not native encoder allocations or
-arbitrary allocations inside application steps; size worker memory accordingly.
-
-Set `limits.previewMemoryBytes` to refuse a preview that would hold too many raw pixels. The
-renderer predicts it from the header, before it decodes a pixel:
+A preview needs memory for raw pixels, at 4 bytes per pixel:
 
 ```text
 4 bytes × frames × (pixels of the decoded source + pixels of the preview)
 ```
 
-A 160×160 animated preview of a 1000×1000 GIF with 48 frames needs 4 × 48 × (1,000,000 + 25,600),
-about 197 MB. The size of the decoded source depends on its kind:
+Example: a 160×160 animated preview of a 1000×1000 GIF with 48 frames needs 4 × 48 × (1,000,000 + 25,600), about 197 MB.
 
-- With `animated: true` an animated source is decoded at its own size, on a pipeline without
-  `steps`. So is any source with `beforeSteps`.
-- An SVG is drawn at its own size or larger, even for a small preview.
-- Any other photo is decoded near the size of the largest profile on its pipeline that is within the
-  limit. A preview that does not fit beside that raster is decoded on its own.
+The decoded source is:
 
-A preview of exactly the decoded size needs no pixels of its own. Pipeline steps hold copies. The
-`steps` add an input and a result of the preview's size. With `beforeSteps` the decoded source
-counts twice. Each preview is then checked after them, from the size they return. What a step
-allocates or returns is not counted itself. The previews after `beforeSteps` share one raster, so
-next to a large profile a preview can need more than it would alone.
+- full size, for an animation, and for every source on a pipeline with `beforeSteps`;
+- its own size or larger, for an SVG;
+- near the size of the largest profile of the pipeline, for any other image.
 
-A preview over the limit fails with `RESIZE_SOURCE_TOO_LARGE` and is not retried. The others are
-still made, so a JPEG of a refused animation is stored. The frame count is the one left after
-`limits.animationFrames` and the pixel budget. Previews that would need more than the limit together
-render in turn, and a still is decoded apart from an animation.
+Pipeline steps need copies: `beforeSteps` count the decoded source twice, and `steps` add two copies of the preview. Memory that a step allocates itself is not counted.
 
-The limit covers raw pixels, not the whole process. Encoders need memory of their own, and it
-depends on the format. In our measurements an animated WebP took up to a quarter more than the
-prediction. A 4000-pixel photo took up to 160 MB as JPEG or WebP and 440 MB as AVIF, for a
-prediction of 43 MB. Leave room for that, for the original's bytes, and for each task or inline
-`ensure()` that runs at the same time.
+**`limits.previewMemoryBytes`** refuses a preview whose prediction is over the limit, before it is decoded where possible. That preview fails with `RESIZE_SOURCE_TOO_LARGE` and is not tried again. The other previews of the task are still made.
 
-`verify()` gives custom image engines the selected `formats`, `encode`, and
-`limits` settings. Existing hooks that ignore arguments still work. Sharp probes
-each encoder selected by a profile with a tiny raster, so invalid codec options
-(such as JPEG quality 101 or HEIC without compression) fail at startup as
-`ResizeConfigError` rather than consuming retries for every media record. The
-probe makes no storage request and does not execute pipeline steps. Every format
-used by a profile must be included in startup verification.
+The limit does not cover the encoder. For a 4000-pixel photo with a prediction of 43 MB, we measured up to 160 MB for JPEG and WebP and 440 MB for AVIF. Add this, the bytes of the original, and everything that runs at the same time.
+
+## A decoder of your own
+
+A decoder adds an input format, such as PDF. Pass it in `decoders` in every process, and add its format to `upload.formats`. Your decoders are asked before the built-in ones.
+
+```ts
+import { type DecodeBox, type RenderOptions, SourceDecoder, type SourceInfo } from '@adaptivestone/framework-module-resize/drivers.js';
+import { ResizeMediaError } from '@adaptivestone/framework-module-resize/errors.js';
+import type { Raster } from '@adaptivestone/framework-module-resize/pipeline.js';
+import { drawFirstPage, pageSize } from './pdf.ts'; // your PDF library
+
+export class PdfDecoder extends SourceDecoder {
+  readonly formats = ['pdf'];
+
+  async inspect(bytes: Buffer): Promise<SourceInfo> {
+    if (bytes.toString('latin1', 0, 5) !== '%PDF-') {
+      throw new ResizeMediaError('not a PDF', { code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED', retryable: false });
+    }
+    const { width, height } = await pageSize(bytes);
+    return { format: 'pdf', contentType: 'application/pdf', width, height, vector: true };
+  }
+
+  async render(bytes: Buffer, box: DecodeBox, { signal, limits }: RenderOptions): Promise<Raster> {
+    const { data, width, height } = await drawFirstPage(bytes, box, { signal, seconds: limits.processingTimeoutSeconds });
+    return { data, info: { width, height, channels: 4 } };
+  }
+}
+```
+
+| Member | What it must do |
+|---|---|
+| `formats` | The format ids. One of them is stored as `original.format` |
+| `inspect(bytes, limits)` | Read the size without drawing. For bytes of another format throw `RESIZE_SOURCE_FORMAT_UNSUPPORTED`, and the next decoder is asked. Any other error is final. Return `format`, `contentType`, `width`, `height`, and if they apply `pages`, `animated` and `vector` |
+| `render(bytes, box, { limits, signal, source, frames })` | Return upright 8-bit sRGB pixels, at least as large as `box`. It can be called more than once for one task |
+| `publicOriginals` | Optional. `true` allows public originals of this format. Set it only if a browser can open such a file safely |
+| `verify()` | Optional. Throw at startup when the decoder cannot work |
+
+- `vector: true`: the source has no fixed pixel size, so `box` can be larger than `width` × `height`. Without it, never enlarge: return the source's own size when it is smaller than `box`.
+- `width` and `height` are the size as a viewer shows it, with the rotation applied.
+- For an animation stack `frames` frames from top to bottom in `data`, and set `info.frames`, `info.delay` and `info.loop`.
+- For a damaged file throw a `ResizeMediaError` with the code `RESIZE_SOURCE_DAMAGED` and `retryable: false`. Any other error is tried again.
+- The module sets no time limit here: stop by yourself after `limits.processingTimeoutSeconds`, and when `signal` aborts.
+
+## An image engine of your own
+
+The engine resizes and encodes. The default is `SharpEngine`. To replace it, pass `engine` to the Resizer, in every process that renders or calls `verify()`. Extend `ImageEngine` from `…/drivers.js`, or pass an object of the same shape.
+
+| Member | What it must do |
+|---|---|
+| `id` | A fixed name. Another `id` makes all previews again |
+| `formats` | The format ids that `encode()` writes |
+| `animatedFormats` | Those that it writes with all frames, or `[]` |
+| `resize(frame, { width, height, mode, sharpen, coverBox? }, { limits, signal? })` | Return one frame of exactly `width` × `height`: 8-bit sRGB, 3 channels, or 4 with alpha. `mode: 'fill'` scales the whole frame, `'cover'` fills and crops the centre |
+| `encode(raster, { format, options, background? }, { limits, signal? })` | Return `{ data, format, contentType, width, height }`, with the size of one frame. `options` is `encode.formats[format]`. With `background`, put the image on this colour first. Throw for a format that you do not write |
+| `verify({ formats, encode, limits })` | Optional. Check the settings at startup. `formats` are the ones that the profiles use |
+
+- Do not write to the input: several formats use the same raster.
+- Calls run at the same time, up to `concurrency`.
+- Apply `limits.processingTimeoutSeconds` yourself.
+- `coverBox` comes only after `beforeSteps`. You can ignore it.
+- If your pixels are premultiplied by alpha, set `info.premultiplied`.
+- Never return SVG, HTML or XML as a preview: it is refused.
