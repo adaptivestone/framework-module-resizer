@@ -852,8 +852,8 @@ interface ConnectionLike {
 
 /**
  * Reject unless the model's collection has the gate index: without it concurrent adds can each
- * store a task (no index), or every add after a completed task is in flight with no id (a unique
- * index without the partial filter). A model that exposes no collection is not checked. It lists
+ * store a task (no index), or every add after a completed task is unconfirmed (a unique index
+ * without the partial filter). A model that exposes no collection is not checked. It lists
  * the indexes on the primary, as the gate read does.
  *
  * With `background` (the check of the first added task), a NamespaceNotFound answer rejects with
@@ -944,7 +944,7 @@ function missingGateCost(onGateKeys: IndexInfo[]): string {
     return 'concurrent adds can each store a duplicate active task';
   }
   return unique.some((index) => index.partialFilterExpression === undefined)
-    ? 'every add after a completed task is in flight with no id and nothing is queued'
+    ? 'every add after a completed task is unconfirmed and nothing is queued'
     : 'one active task per media, pipeline and queue is not guaranteed';
 }
 

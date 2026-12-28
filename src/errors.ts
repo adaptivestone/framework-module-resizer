@@ -1,4 +1,4 @@
-// Hosts `instanceof` these instead of guessing from an empty `created` array.
+// Hosts `instanceof` these instead of parsing messages.
 //
 // EVERY error this module throws extends `ResizeError`, so ONE check separates "the resize
 // module rejected this" from "sharp blew up" / "S3 timed out" / "mongo went away". The subclass

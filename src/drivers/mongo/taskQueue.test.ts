@@ -999,7 +999,7 @@ describe('MongoTaskQueue setup', () => {
       const concurrent =
         'concurrent adds can each store a duplicate active task';
       const noneQueued =
-        'every add after a completed task is in flight with no id and nothing is queued';
+        'every add after a completed task is unconfirmed and nothing is queued';
       const notGuaranteed =
         'one active task per media, pipeline and queue is not guaranteed';
       const active = { partialFilterExpression: { active: true } };
@@ -1324,7 +1324,7 @@ describe('MongoTaskQueue setup', () => {
       assert.equal(errors.length, 1);
       assert.match(
         String(errors[0][0]),
-        / — until it exists, every add after a completed task is in flight with no id and nothing is queued \(code RESIZE_MONGO_INDEX_MISSING, logged once\)$/,
+        / — until it exists, every add after a completed task is unconfirmed and nothing is queued \(code RESIZE_MONGO_INDEX_MISSING, logged once\)$/,
       );
       // What the line says: no duplicate, and after the task completes nothing is stored again.
       const claimed = await tasks.claim('default', 300);

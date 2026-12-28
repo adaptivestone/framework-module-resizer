@@ -726,7 +726,7 @@ Each fails with `RESIZE_CONFIG_REMOVED_KEY`, and the message says where the valu
 
 | Old key | Use instead |
 |---|---|
-| `webpAvifOnly: true` | `formats: ['webp', 'avif']` |
+| `webpAvifOnly: true` | `formats: ['webp', 'avif']` in each profile |
 | `encode.quality.<format>`, `encode.effort.<format>` | `encode.formats.<format>.quality`, `encode.formats.<format>.effort` |
 | `encode.mozjpeg`, `encode.chromaSubsampling` | `encode.formats.jpeg.mozjpeg`, `encode.formats.jpeg.chromaSubsampling` |
 | `encode.flattenBackground` | `encode.flatten.background` |

@@ -1,6 +1,6 @@
 // Lock contract: a key-value store whose entries expire after a TTL and carry an owner. The core
-// takes one kind of lock: the gate lock of a task queue without gatesByTask, one per Resizer,
-// queue, media and pipeline, which keeps a second task from being queued while one is in flight. A
+// takes one kind of lock: the gate lock of a task queue without gatesByTask, one per exact payload
+// (see payloadGateKey), which keeps the same work from being queued twice while it is in flight. A
 // read takes it with a fresh owner when it queues a task; the worker that runs the task extends
 // it, takes it back under the same owner when it lapsed (`acquire`, which yields to any live
 // holder), and releases it once the task completes. Locks only prevent duplicate work; correctness
