@@ -1,3 +1,4 @@
+import { enableCompileCache } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,9 +13,13 @@ process.env.AWS_SHARED_CREDENTIALS_FILE = NO_FILE;
 process.env.AWS_EC2_METADATA_DISABLED = 'true';
 
 // Every test file, and every SVG render, is a process that compiles the same modules again, which
-// took a quarter of a run's CPU time. So compiled code is kept between runs. Node turns this off by
-// itself when it collects coverage, as in CI.
-process.env.NODE_COMPILE_CACHE ??= join(
-  tmpdir(),
-  'framework-module-resize-tests',
-);
+// took a quarter of a run's CPU time. So compiled code is kept between runs: the call is for this
+// process, which got its environment before this file ran, and the variable for the ones it starts.
+// Not while coverage is collected, as in CI: V8 counts fewer branches in code from the cache.
+if (!process.env.NODE_V8_COVERAGE) {
+  process.env.NODE_COMPILE_CACHE ??= join(
+    tmpdir(),
+    'framework-module-resize-tests',
+  );
+  enableCompileCache(process.env.NODE_COMPILE_CACHE);
+}
