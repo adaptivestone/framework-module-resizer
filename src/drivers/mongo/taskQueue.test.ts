@@ -2824,7 +2824,7 @@ describe('Consumer with MongoTaskQueue', () => {
   test('heartbeat renews a real Mongo lease and prevents another claimant taking it', {
     timeout: 10_000,
   }, async () => {
-    configureQueue(undefined, { leaseMs: 100 });
+    configureQueue(undefined, { leaseMs: 400 });
     const taskId = await addedTaskId(request());
     const rec = makeEvents();
     const { gate, releaseGate } = makeGate();
@@ -2846,8 +2846,8 @@ describe('Consumer with MongoTaskQueue', () => {
       return (row.leaseExpiresAt as Date).getTime() > initial.getTime();
     });
     // Three lease periods later the heartbeat must still hold it (not just its first renewal).
-    await sleep(300);
-    assert.equal(await tasks.claim('default', 100), null);
+    await sleep(1200);
+    assert.equal(await tasks.claim('default', 400), null);
     consumer.ctrl.abort();
     releaseGate();
     await consumer.done;

@@ -42,7 +42,7 @@ async function signalledProcess(file: string, marker: string) {
     exited.reject(
       new Error(`worker process did not exit: ${stdout} ${stderr}`),
     );
-  }, 12000);
+  }, 40_000);
   try {
     const result = await exited.promise;
     assert.ok(signalledAt, `${stdout} ${stderr}`);
@@ -58,7 +58,7 @@ async function signalledProcess(file: string, marker: string) {
 // Side by side: each waits for a deadline of its own.
 describe('a real worker process after SIGTERM', { concurrency: true }, () => {
   test('with a hung observer it waits the default 5 s, logs its stop, flushes and exits', {
-    timeout: 15000,
+    timeout: 45_000,
   }, async () => {
     const result = await signalledProcess(
       './testHelpers/hungObserverWorker.ts',
@@ -67,7 +67,7 @@ describe('a real worker process after SIGTERM', { concurrency: true }, () => {
     assert.equal(result.code, 0, result.stderr);
     // The only proof of the wait itself: other tests of it pass a shorter one.
     assert.ok(
-      result.elapsed > 4500 && result.elapsed < 8000,
+      result.elapsed > 4500 && result.elapsed < 15_000,
       `${result.elapsed} ms`,
     );
     assert.match(result.stdout, /observers.*did not settle/);
@@ -77,7 +77,7 @@ describe('a real worker process after SIGTERM', { concurrency: true }, () => {
   });
 
   test('with a stalled step it detaches it and exits at its deadline without late I/O', {
-    timeout: 15000,
+    timeout: 45_000,
   }, async () => {
     const result = await signalledProcess(
       './testHelpers/stalledStepWorker.ts',

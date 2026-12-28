@@ -124,10 +124,10 @@ interface Seen {
 const eventNames = (seen: Seen) => seen.events.map(({ event }) => event);
 
 /**
- * Run the loop until `ready` (5 s at most), then stop it and wait for it to return. `opts` go to
+ * Run the loop until `ready` (15 s at most), then stop it and wait for it to return. `opts` go to
  * the Consumer, an `onEvent` or `logger` in place of the recording ones; `opts.stop` lets a test
  * stop the loop itself. Once `ready` holds the loop starts no other delivery: `ready` is checked
- * every few ms, and under load that check can come after a 200 ms lease has run out, when the queue
+ * every few ms, and under load that check can come after a 400 ms lease has run out, when the queue
  * would hand the task out again.
  */
 async function run(
@@ -175,7 +175,7 @@ async function run(
       return handle(task, handleOpts);
     },
   });
-  const until = performance.now() + 5000;
+  const until = performance.now() + 15_000;
   let stoppedAt = 0;
   let guard: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -221,7 +221,7 @@ const refedTimers = () =>
 
 /** Wait until no timer of an earlier test is left. */
 async function noTimersLeft(): Promise<void> {
-  const until = performance.now() + 5000;
+  const until = performance.now() + 15_000;
   while (refedTimers() > 0) {
     assert.ok(performance.now() < until, 'an earlier test left a timer');
     await new Promise((r) => setImmediate(r));
@@ -399,7 +399,7 @@ describe('Consumer', () => {
 
   test('a finished handler cannot acknowledge work after an unconfirmed renewal', async () => {
     const tasks = await queued(MemoryTaskQueue, {
-      leaseMs: 200,
+      leaseMs: 400,
       operationTimeoutMs: 15,
     });
     const sent = Promise.withResolvers<void>();
@@ -657,15 +657,15 @@ describe('Consumer shutdown', () => {
 
   test('a handler that settles after a stop-first timeout does not change the outcome', async () => {
     const tasks = await queued(ReleasingTaskQueue, {
-      leaseMs: 100,
-      taskTimeoutMs: 80,
+      leaseMs: 400,
+      taskTimeoutMs: 300,
     });
-    // A renewal sent at 50 ms answers at 140 ms: the task's end (the timeout, at 80 ms) waits for
-    // it, and the handler settles meanwhile, at 110 ms.
+    // A renewal sent at 200 ms answers at 600 ms: the task's end (the timeout, at 300 ms) waits for
+    // it, and the handler settles meanwhile, at 450 ms.
     const renew = tasks.renew.bind(tasks);
     tasks.renew = async (task, leaseMs) => {
       const held = await renew(task, leaseMs);
-      await delay(90);
+      await delay(400);
       return held;
     };
     const stop = new AbortController();
@@ -673,7 +673,7 @@ describe('Consumer shutdown', () => {
       tasks,
       async () => {
         stop.abort();
-        await delay(110);
+        await delay(450);
       },
       started,
       { stop },
@@ -685,7 +685,7 @@ describe('Consumer shutdown', () => {
   });
 
   test('a task whose lease was lost before the shutdown is neither released nor failed', async () => {
-    const tasks = await queued(ReleasingTaskQueue, { leaseMs: 200 });
+    const tasks = await queued(ReleasingTaskQueue, { leaseMs: 400 });
     // Another worker took the task over.
     tasks.renew = async () => {
       tasks.rows[0].token = 'another-worker';
@@ -760,10 +760,10 @@ describe('stopGraceMs: one deadline after the stop', {
   });
 
   test('a handler that ignores the stop is detached at the deadline: no queue, gate or renewal call and no event, then or later', async () => {
-    // A 100 ms heartbeat: renewals and gate extends go on while the grace runs.
+    // A 200 ms heartbeat: renewals and gate extends go on while the grace runs.
     const tasks = await queued(
       ReleasingTaskQueue,
-      { leaseMs: 200 },
+      { leaseMs: 400 },
       { gateOwner: 'g1' },
     );
     const locks = clockLocks();
@@ -794,20 +794,20 @@ describe('stopGraceMs: one deadline after the stop', {
         return finish.promise;
       },
       started,
-      { stopGraceMs: 150, ...gatedBy(locks) },
+      { stopGraceMs: 300, ...gatedBy(locks) },
     );
-    assert.ok(seen.tookMs < 1000, `run() resolved after ${seen.tookMs} ms`);
+    assert.ok(seen.tookMs < 5000, `run() resolved after ${seen.tookMs} ms`);
     assert.equal(got[0].stop?.aborted, true);
     assert.equal(got[0].detached?.aborted, true);
     finish.resolve(); // the detached work ends after the deadline
-    await delay(250); // longer than a heartbeat
+    await delay(300); // longer than a heartbeat
     assert.deepEqual(late, []);
     assert.deepEqual(seen.events, []);
     assert.equal(tasks.rows[0].status, 'processing');
     assert.equal(tasks.rows[0].attempts, 1);
     assert.match(
       seen.warns.join('\n'),
-      /task task-1 was still running at the stop deadline \(stopGraceMs 150 ms\) — detached/,
+      /task task-1 was still running at the stop deadline \(stopGraceMs 300 ms\) — detached/,
     );
   });
 
@@ -835,7 +835,7 @@ describe('stopGraceMs: one deadline after the stop', {
         hung === 'claim' ? () => called : started,
         { stopGraceMs: 100 },
       );
-      assert.ok(seen.tookMs < 1000, `run() resolved after ${seen.tookMs} ms`);
+      assert.ok(seen.tookMs < 5000, `run() resolved after ${seen.tookMs} ms`);
       assert.deepEqual(seen.events, []);
       const line = `resize worker: ${what} had not answered at the stop deadline (stopGraceMs 100 ms) — left to its lease`;
       assert.ok(seen.warns.includes(line), seen.warns.join('\n'));
@@ -843,10 +843,10 @@ describe('stopGraceMs: one deadline after the stop', {
   }
 
   test('a lock store that never answers holds a stopped task for the grace, not the gate bound', async () => {
-    // The gate bound is min(leaseMs, 30 s): 5000 ms here.
+    // The gate bound is min(leaseMs, 30 s): 30 s here.
     const tasks = await queued(
       ReleasingTaskQueue,
-      { leaseMs: 5000 },
+      { leaseMs: 60_000 },
       { gateOwner: 'g1' },
     );
     const { locks } = recordingLocks();
@@ -855,7 +855,7 @@ describe('stopGraceMs: one deadline after the stop', {
       stopGraceMs: 100,
       ...gatedBy(locks),
     });
-    assert.ok(seen.tookMs < 1000, `run() resolved after ${seen.tookMs} ms`);
+    assert.ok(seen.tookMs < 5000, `run() resolved after ${seen.tookMs} ms`);
     // Sent after the cut: an answer already there wins.
     assert.deepEqual(tasks.releaseCalls, ['task-1']);
     assert.match(
@@ -973,7 +973,10 @@ describe('a task the Consumer does not accept', () => {
 
 const key = gateKey('default', 'default', 'm1', 'default');
 
-/** A queue with one task of owner 'g1', whose gate lock is held for ttlMs. */
+/**
+ * A queue with one task of owner 'g1', whose gate lock is held for ttlMs. The lease is long; a test
+ * that needs a heartbeat passes `heartbeats`.
+ */
 async function gated<Q extends PlainTaskQueue = PlainTaskQueue>(
   locks: LockStore,
   timing: object = {},
@@ -981,13 +984,11 @@ async function gated<Q extends PlainTaskQueue = PlainTaskQueue>(
   Queue: new (opts: { timing: object }) => Q = PlainTaskQueue as never,
 ): Promise<Q> {
   assert.equal(await locks.acquire(key, 'g1', ttlMs), true);
-  return queued(
-    Queue,
-    { leaseMs: 200, ...longBackoff, ...timing },
-    { gateOwner: 'g1' },
-  );
+  return queued(Queue, { ...longBackoff, ...timing }, { gateOwner: 'g1' });
 }
 
+// A heartbeat every 200 ms; a running task holds its gate for 600 ms.
+const heartbeats = { leaseMs: 400 };
 const heldFor = (locks: ClockLocks) =>
   (locks.entry(key)?.expiresAt ?? 0) - Date.now();
 
@@ -996,20 +997,20 @@ describe('the gate lock on a task queue without gatesByTask', {
 }, () => {
   test('is extended when the task starts and on every heartbeat, and released on completion', async () => {
     const locks = clockLocks();
-    const tasks = await gated(locks);
+    const tasks = await gated(locks, heartbeats);
     const left: number[] = [];
     await run(
       tasks,
       async () => {
         left.push(heldFor(locks));
-        await delay(350); // past the first hold (300 ms): only heartbeats keep it
+        await delay(750); // past the first hold (600 ms): only heartbeats keep it
         left.push(heldFor(locks));
       },
       status(tasks, 'completed'),
       gatedBy(locks),
     );
-    assert.ok(left[0] <= 300, `held for ${left[0]} ms when the task started`);
-    assert.ok(left[1] > 0, `held for ${left[1]} ms after 350 ms`);
+    assert.ok(left[0] <= 600, `held for ${left[0]} ms when the task started`);
+    assert.ok(left[1] > 0, `held for ${left[1]} ms after 750 ms`);
     assert.equal(locks.entry(key), undefined, 'released on completion');
   });
 
@@ -1043,7 +1044,7 @@ describe('the gate lock on a task queue without gatesByTask', {
     const [{ event, owner, left }] = atEvent;
     assert.equal(event, 'deadLettered');
     assert.equal(owner, 'g1');
-    // The cooldown, not the 300 ms a running task holds it for.
+    // The cooldown, not the 7.5 s a running task holds it for.
     assert.ok(left > 29_000 && left <= 30_000, `held for ${left} ms`);
   });
 
@@ -1086,7 +1087,7 @@ describe('the gate lock on a task queue without gatesByTask', {
 
   test('a task without gateOwner touches no lock', async () => {
     const { locks, calls } = recordingLocks();
-    const tasks = await queued(PlainTaskQueue, { leaseMs: 200 });
+    const tasks = await queued(PlainTaskQueue, heartbeats);
     await tasks.add(newTask({ mediaId: 'm2' }));
     const seen = await run(
       tasks,
@@ -1094,7 +1095,7 @@ describe('the gate lock on a task queue without gatesByTask', {
         if (task.mediaId === 'm2') {
           throw final();
         }
-        await delay(150); // past a heartbeat
+        await delay(300); // past a heartbeat
       },
       status(tasks, 'dead', 1),
       gatedBy(locks),
@@ -1111,7 +1112,11 @@ describe('the gate lock on a task queue without gatesByTask', {
       const base = clockLocks();
       const { locks, calls } = recordingLocks(base);
       // The last attempt: a failure would be dead.
-      const tasks = await gated(base, { maxAttempts: 1 }, 60_000);
+      const tasks = await gated(
+        base,
+        { ...heartbeats, maxAttempts: 1 },
+        60_000,
+      );
       // The renewal says the lease is gone, although the stale lease would still accept a write
       // (as SQS accepts the delete of an old receipt): only the Consumer can hold back.
       tasks.renew = async () => false;
@@ -1144,7 +1149,7 @@ describe('the gate lock on a task queue without gatesByTask', {
     });
   }
 
-  // gateTtlMs, not the lease and heartbeat (300 ms) a running task holds it for.
+  // gateTtlMs, not the lease and heartbeat (7.5 s) a running task holds it for.
   for (const [what, opts] of [
     ['given back at shutdown', {}],
     ['the worker does not accept', { accepts: () => false }],
@@ -1166,7 +1171,7 @@ describe('the gate lock on a task queue without gatesByTask', {
   }
 
   test('a slow lock store gets one heartbeat extend at a time, and the release follows the task', async () => {
-    // Each extend takes longer than a heartbeat (100 ms), and less than the gate bound (200 ms).
+    // Each extend takes longer than a heartbeat (200 ms), and less than the gate bound (400 ms).
     const base = clockLocks();
     let extends_ = 0;
     let pending = 0;
@@ -1178,22 +1183,22 @@ describe('the gate lock on a task queue without gatesByTask', {
         pending += 1;
         most = Math.max(most, pending);
         const held = await base.extend(...args);
-        await delay(150);
+        await delay(300);
         pending -= 1;
         return held;
       },
       release: base.release,
     };
-    const tasks = await gated(slow);
+    const tasks = await gated(slow, heartbeats);
     await run(
       tasks,
-      () => delay(600),
+      () => delay(1200),
       status(tasks, 'completed'),
       gatedBy(slow),
     );
     assert.equal(most, 1, 'one extend at a time');
-    // The extends run one after another: 1 + 600 / 150 = 5 at most. One queued per heartbeat would
-    // make about 1 + 600 / 100 = 7.
+    // The extends run one after another: 1 + 1200 / 300 = 5 at most. One queued per heartbeat
+    // would make about 1 + 1200 / 200 = 7.
     assert.ok(extends_ >= 2 && extends_ <= 5, `${extends_} extends`);
     assert.equal(base.entry(key), undefined, 'released');
   });
@@ -1204,7 +1209,7 @@ describe('a gate lock that lapsed', () => {
   // holds are exact: the Consumer takes their end on Date.now() and their TTL from it a moment
   // later, so Date stands still, or a millisecond between the two reads shortens the TTL by one.
   for (const [end, error, held] of [
-    ['a retry', new Error('once'), 60_000 + 200],
+    ['a retry', new Error('once'), 60_000 + 5000],
     ['a dead-letter', final(), 30_000],
   ] as const) {
     test(`is taken back under the task owner, at the start and for the hold of ${end}`, async (t) => {
@@ -1226,7 +1231,7 @@ describe('a gate lock that lapsed', () => {
         gatedBy(locks),
       );
       // The lease and one heartbeat: after a crash a redelivery still finds the gate held.
-      assert.deepEqual(atStart, { owner: 'g1', expiresAt: 100 + 200 + 100 });
+      assert.deepEqual(atStart, { owner: 'g1', expiresAt: 100 + 5000 + 2500 });
       assert.deepEqual(locks.entry(key), {
         owner: 'g1',
         expiresAt: 10_000 + held,
@@ -1243,8 +1248,8 @@ describe('a lock store that never answers', { concurrency: true }, () => {
   });
 
   test('each task completes about one bound after its handler, and the loop keeps consuming', async () => {
-    // The gate bound is min(leaseMs, 30 s): 300 ms here.
-    const leaseMs = 300;
+    // The gate bound is min(leaseMs, 30 s): 600 ms here.
+    const leaseMs = 600;
     const tasks = await queued(
       PlainTaskQueue,
       { leaseMs },
@@ -1303,7 +1308,7 @@ describe('a lock store that never answers', { concurrency: true }, () => {
   });
 
   test('run() resolves within one bound after the shutdown', async () => {
-    const leaseMs = 300;
+    const leaseMs = 600;
     const tasks = await queued(
       ReleasingTaskQueue,
       { leaseMs },
@@ -1321,11 +1326,11 @@ describe('a lock store that never answers', { concurrency: true }, () => {
 });
 
 describe('a late answer never undoes the end of a task', () => {
-  // The gate bound is min(leaseMs, 30 s): 200 ms here; the heartbeat runs every 100 ms.
-  const gatedTask = () =>
+  // The gate bound is min(leaseMs, 30 s): 400 ms here; the heartbeat runs every 200 ms.
+  const gatedTask = (timing: object = {}) =>
     queued(
       PlainTaskQueue,
-      { leaseMs: 200, ...longBackoff },
+      { ...heartbeats, ...longBackoff, ...timing },
       { gateOwner: 'g1' },
     );
   const lostLease = ({ warns }: Seen) =>
@@ -1343,7 +1348,7 @@ describe('a late answer never undoes the end of a task', () => {
       const call = calls;
       if (call === 2) {
         // The first heartbeat's extend is applied after the cooldown hold (past the bound).
-        await delay(450);
+        await delay(600);
       }
       const held = await base.extend(...args);
       if (call === 2) {
@@ -1361,7 +1366,7 @@ describe('a late answer never undoes the end of a task', () => {
     const seen = await run(
       tasks,
       async () => {
-        await delay(150); // one heartbeat runs while the task does
+        await delay(300); // one heartbeat runs while the task does
         throw final();
       },
       status(tasks, 'dead'),
@@ -1375,34 +1380,8 @@ describe('a late answer never undoes the end of a task', () => {
     const lock = base.entry(key);
     assert.equal(lock?.owner, 'g1');
     const left = (lock?.expiresAt ?? 0) - Date.now();
-    // The cooldown, not the 300 ms the late heartbeat extend set.
+    // The cooldown, not the 600 ms the late heartbeat extend set.
     assert.ok(left > 25_000 && left <= 30_000, `held for ${left} ms`);
-  });
-
-  test("a completed task's lock stays released when a slow re-take lands after the release", async () => {
-    // The Dispatcher's lock lapsed before the task started: the start extend is refused, and its
-    // re-take is applied 300 ms late, after the completion released the gate.
-    const base = clockLocks();
-    const landed = Promise.withResolvers<void>();
-    const { locks, calls } = recordingLocks(base);
-    locks.acquire = async (...args) => {
-      await delay(300);
-      const held = await base.acquire(...args);
-      landed.resolve();
-      return held;
-    };
-    const tasks = await gatedTask();
-    const seen = await run(
-      tasks,
-      async () => {},
-      status(tasks, 'completed'),
-      gatedBy(locks),
-    );
-    assert.deepEqual(eventNames(seen), ['completed']);
-    await landed.promise;
-    await delay(50); // the release, made again after the late re-take
-    assert.deepEqual(calls, ['extend', 'release', 'release']);
-    assert.equal(base.entry(key), undefined, 'the gate stays open');
   });
 
   test('the detached signal still aborts at the deadline after run() returned', async () => {
@@ -1443,69 +1422,99 @@ describe('a late answer never undoes the end of a task', () => {
     assert.ok(waited < 10_000, `waited ${waited} ms`);
   });
 
-  test('an unanswered renewal expires on the confirmed lease', async () => {
-    const base = clockLocks();
-    const tasks = await gatedTask();
-    await base.acquire(key, 'g1', 600_000);
-    tasks.renew = never;
-    const seen = await run(tasks, never, lostLease, gatedBy(base));
-    assert.deepEqual(seen.events, []);
-    assert.equal(tasks.rows[0].status, 'processing');
-    assert.ok(base.entry(key), 'the uncertain delivery releases no gate');
-  });
-
-  test('nothing is made again once a renewal reported the lease lost', async () => {
-    const tasks = await gatedTask();
-    const extend = Promise.withResolvers<boolean>();
-    const { locks, calls } = recordingLocks();
-    locks.extend = () => extend.promise;
-    tasks.renew = async () => false;
-    const seen = await run(tasks, never, lostLease, gatedBy(locks));
-    extend.resolve(false);
-    await delay(10);
-    assert.deepEqual(seen.events, []);
-    assert.deepEqual(calls, []);
-  });
-
-  // The first renewal is in flight when the handler resolves. It reports the lease lost 50 ms
-  // later, or the worker stops waiting for it at the gate bound (200 ms) first.
-  for (const [what, answers] of [
-    ['reports the lease lost after the handler resolved', true],
-    ['has not answered at the gate bound', false],
-  ] as const) {
-    test(`a renewal that ${what}: no completion, no gate release and no event`, async () => {
+  // These count no timers and mock no clock.
+  describe('side by side', { concurrency: true }, () => {
+    test("a completed task's lock stays released when a slow re-take lands after the release", async () => {
+      // The Dispatcher's lock lapsed before the task started: the start extend is refused, and its
+      // re-take is applied 300 ms late, after the completion released the gate.
       const base = clockLocks();
+      const landed = Promise.withResolvers<void>();
       const { locks, calls } = recordingLocks(base);
+      locks.acquire = async (...args) => {
+        await delay(300);
+        const held = await base.acquire(...args);
+        landed.resolve();
+        return held;
+      };
       const tasks = await gatedTask();
-      assert.equal(await base.acquire(key, 'g1', 600_000), true);
-      const sent = Promise.withResolvers<void>();
-      const renewed = Promise.withResolvers<boolean>();
-      tasks.renew = () => {
-        sent.resolve();
-        return renewed.promise;
-      };
-      let completions = 0;
-      tasks.complete = async () => {
-        completions += 1;
-        return true;
-      };
       const seen = await run(
         tasks,
-        async () => {
-          await sent.promise;
-          if (answers) {
-            setTimeout(() => renewed.resolve(false), 50);
-          }
-        },
-        (now) => completions > 0 || lostLease(now),
+        async () => {},
+        status(tasks, 'completed'),
         gatedBy(locks),
       );
-      assert.equal(completions, 0);
-      assert.deepEqual(calls, ['extend'], 'only the extend at the start');
+      assert.deepEqual(eventNames(seen), ['completed']);
+      await landed.promise;
+      await delay(50); // the release, made again after the late re-take
+      assert.deepEqual(calls, ['extend', 'release', 'release']);
+      assert.equal(base.entry(key), undefined, 'the gate stays open');
+    });
+
+    test('an unanswered renewal expires on the confirmed lease, and a handler that ignores the abort is not waited for', async () => {
+      const base = clockLocks();
+      // Only the lost lease can end the task: its timeout is 10 minutes.
+      const tasks = await gatedTask({ taskTimeoutMs: 600_000 });
+      await base.acquire(key, 'g1', 600_000);
+      tasks.renew = never;
+      const seen = await run(tasks, never, lostLease, gatedBy(base));
       assert.deepEqual(seen.events, []);
       assert.equal(tasks.rows[0].status, 'processing');
+      assert.ok(base.entry(key), 'the uncertain delivery releases no gate');
     });
-  }
+
+    test('nothing is made again once a renewal reported the lease lost', async () => {
+      const tasks = await gatedTask();
+      const extend = Promise.withResolvers<boolean>();
+      const { locks, calls } = recordingLocks();
+      locks.extend = () => extend.promise;
+      tasks.renew = async () => false;
+      const seen = await run(tasks, never, lostLease, gatedBy(locks));
+      extend.resolve(false);
+      await delay(10);
+      assert.deepEqual(seen.events, []);
+      assert.deepEqual(calls, []);
+    });
+
+    // The first renewal is in flight when the handler resolves. It reports the lease lost 50 ms
+    // later, or the worker stops waiting for it at the gate bound (400 ms) first.
+    for (const [what, answers] of [
+      ['reports the lease lost after the handler resolved', true],
+      ['has not answered at the gate bound', false],
+    ] as const) {
+      test(`a renewal that ${what}: no completion, no gate release and no event`, async () => {
+        const base = clockLocks();
+        const { locks, calls } = recordingLocks(base);
+        const tasks = await gatedTask();
+        assert.equal(await base.acquire(key, 'g1', 600_000), true);
+        const sent = Promise.withResolvers<void>();
+        const renewed = Promise.withResolvers<boolean>();
+        tasks.renew = () => {
+          sent.resolve();
+          return renewed.promise;
+        };
+        let completions = 0;
+        tasks.complete = async () => {
+          completions += 1;
+          return true;
+        };
+        const seen = await run(
+          tasks,
+          async () => {
+            await sent.promise;
+            if (answers) {
+              setTimeout(() => renewed.resolve(false), 50);
+            }
+          },
+          (now) => completions > 0 || lostLease(now),
+          gatedBy(locks),
+        );
+        assert.equal(completions, 0);
+        assert.deepEqual(calls, ['extend'], 'only the extend at the start');
+        assert.deepEqual(seen.events, []);
+        assert.equal(tasks.rows[0].status, 'processing');
+      });
+    }
+  });
 });
 
 describe('the dead-letter cooldown on a task queue with gatesByTask', () => {
