@@ -30,16 +30,24 @@ engine versions, deterministic steps give the same pixels across those requests.
 Encoded files can still differ across codec versions or thread settings.
 
 Raster `beforeSteps` see the full upright source. After a crop the renderer recalculates
-the shared size from the resulting dimensions. SVG uses one raster size for the pipeline,
-subject to side and pixel limits. It is at least the natural size, with or without
-`beforeSteps`. An enlarged scale is rounded up until both sides are whole pixels, because a
-partly covered edge pixel shows as a light line. A 300×200 source for a 1000-pixel preview is
-rasterized at 1002×668. Sides without a common divisor need a whole multiple of the natural
-size. The drawing is scaled as a vector and its `pt`, `mm` and `in` lengths keep their
-proportions.
+the shared size from the resulting dimensions.
 
-A vector decoder of your own also gets one box for the whole pipeline, within
-`min(limits.sourcePixels, limits.inputPixels)`. An output that needs more is enlarged from it.
+An SVG is rasterized at its natural size for every profile that needs no more. The profiles that
+enlarge it share a second raster, sized for the largest of them. So an enlarged profile never
+changes or slows a smaller one, and if it fails the smaller ones are still stored. A request for
+both kinds renders the SVG twice. With `beforeSteps`, which run once, one raster of at least the
+natural size serves all profiles.
+
+An enlarged scale is subject to side and pixel limits. It is rounded up until both sides are whole
+pixels, because a partly covered edge pixel shows as a light line. A 300×200 source for a
+1000-pixel preview is rasterized at 1002×668. Sides without a common divisor need a whole multiple
+of the natural size. The drawing is scaled as a vector and its `pt`, `mm` and `in` lengths keep
+their proportions. An SVG without a `viewBox` and without a full size of its own cannot be
+enlarged: its drawing stays at its own size in a corner. Give it a `viewBox`.
+
+A vector decoder of your own is called the same way: once for the outputs up to its own size and
+once for the enlarged ones. Its box stays within `min(limits.sourcePixels, limits.inputPixels)`. An
+output that needs more is enlarged from it.
 
 Large siblings may increase memory use and render time for a small request. For a
 4000×3000 photo, a lone 360×270 card can use a 360×270 intermediate. Adding an

@@ -68,7 +68,8 @@ Unknown fields such as `format` or `pipline` fail at setup.
 
 Each pipeline sizes its shared raster from all of its configured profiles. A card uses the
 same sampling alone, in a batch or when other profiles are cached. Only missing requested
-variants are encoded. A large profile can increase the cost of smaller ones. See
+variants are encoded. A large profile can increase the cost of smaller ones, except when it enlarges
+an SVG: that has a raster of its own. See
 [consistent sampling](./docs/render.md#consistent-sampling) for sizing and cache behaviour.
 
 | Need | Call |
@@ -1176,9 +1177,9 @@ or a key of the wrong type, does not compile.
 private original, and is an input format only. Its size comes from Sharp, including one derived from
 `viewBox`; `mm`, `in` and `pt` count at 72 dpi, so A4 is 595×842; a fractional natural size is stored
 rounded, at least 1 px a side; unreadable or unsized SVG is rejected. The module does not sanitize
-SVG markup. It renders an SVG once per task, before any pipeline step, in a separate Node process. The
-largest scale required by the pipeline's configured profiles determines the raster size, at least the
-natural size and subject to renderer limits. Steps get pixels.
+SVG markup. It renders an SVG before any pipeline step, in a separate Node process: at its natural
+size, and once more when a requested profile enlarges it. With `beforeSteps` one raster, sized for the
+largest configured profile, serves all. Steps get pixels. See [SVG sizing](./docs/render.md).
 
 `namespace` is a placement hint, not authorization. Previews inherit it, so it appears in their
 public URLs: put nothing in it you would not publish, such as a user id. Set it at upload and keep
@@ -1234,7 +1235,8 @@ A decoder extends `SourceDecoder`, or is any object of the same shape (the core 
   colour-converted to sRGB with the embedded profile and carrying no profile, with `opts.frames`
   frames (one when the decoder cannot animate), at least `box` on both sides where the decoder's
   limits allow. The core resizes it to each exact size either way, and a raster source smaller
-  than the box is never enlarged. It respects `opts.limits` and stops when `opts.signal` aborts, if
+  than the box is never enlarged. A task can call it twice for a `vector` source: once for the outputs
+  up to its own size and once for the enlarged ones. It respects `opts.limits` and stops when `opts.signal` aborts, if
   its engine can. With `upload.verify: 'decode'` a host's `render` also runs in the API process
   during `uploadOriginal()`, and it always runs during `adoptOriginal()`, with no `opts.signal`, so
   the decoder bounds its own time; a source that reports `vector` is not rendered there. A raster

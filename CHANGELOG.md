@@ -9,11 +9,11 @@ for cache behaviour, resource use and setup checks. Task queue drivers can add t
 - Use the same intermediate dimensions for a profile rendered alone, in a batch or
   with cached siblings. Sample animated frames separately so still outputs stay
   consistent too. Only requested missing variants are encoded.
+- Render the enlarged profiles of an SVG apart from the others. An enlarged profile no longer
+  changes, slows or fails the smaller ones on its pipeline, unless it has `beforeSteps`.
 - Enlarge an SVG without changing its density. Text and shapes sized in `pt`, `mm` or `in`
-  keep their proportions, a background reaches every edge, and a drawing without a
-  `viewBox` or a size of its own is enlarged too, not left in a corner.
-- Keep the box given to a vector decoder within the pixel limits. One enlarged profile no
-  longer fails the smaller ones on its pipeline.
+  keep their proportions, and a background reaches every edge.
+- Keep the box given to a vector decoder within the pixel limits.
 - Accept an SVG whose own `width` or `height` is in `mm`, `cm`, `in`, `pt` or `pc`. Its
   upload failed with `RESIZE_ORIGINAL_INSPECT_FAILED`.
 - Apply `limits.sourcePixels` per frame on both upload and adoption. Rendering

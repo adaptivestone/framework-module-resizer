@@ -13,6 +13,7 @@ and producers with the same catalog and settings. Call `verify()` at startup.
   now uses all profiles on that pipeline to choose a stable intermediate size.
   A large sibling can increase the cost of a small request. Put large outputs on a
   separate pipeline if they rarely run together. Drain old tasks before changing profiles.
+  Profiles that enlarge an SVG have a raster of their own and do not affect the others.
 - Plain pipeline objects accept only `beforeSteps`, `steps`, `version` and
   `serveStale`. Fix misspellings such as `beforeStep`. Class getters now take effect
   at construction, including pipeline versions and S3 `publicBaseUrl`.

@@ -1263,13 +1263,32 @@ export class Processor {
     const rules = planRules(config, scope, pipeline, engine.animatedFormats);
     let plans = planVariants(info, pending, rules);
 
+    // An enlarged drawing is not the small one with more pixels: a stroke may not scale, and a heavy
+    // filter may not finish in time. So the outputs up to a vector's own size have a raster of their
+    // own, whatever the other profiles enlarge. The beforeSteps run once, on one raster for all.
+    const splits = info.vector === true && beforeSteps.length === 0;
+    const enlarged = ({ size }: VariantPlan) =>
+      splits &&
+      (size.width > Math.max(1, Math.round(info.width)) ||
+        size.height > Math.max(1, Math.round(info.height)));
+    const passes = [
+      plans.filter((plan) => !enlarged(plan)),
+      plans.filter(enlarged),
+    ].filter((pass) => pass.length > 0);
+
     // Every sampling pass must be stable across request subsets and cache hits.
     // Raster beforeSteps see the full source. Size their reduction from the step
     // result, since a crop can change which profile needs the largest scale.
-    const pipelineBox = (source: SourceInfo, atLeastOwnSize: boolean) =>
+    const pipelineBox = (
+      source: SourceInfo,
+      atLeastOwnSize: boolean,
+      ofEnlarged = false,
+    ) =>
       decodeBox(
         source,
-        planVariants(source, catalog.forDecode(pipelineName), rules),
+        planVariants(source, catalog.forDecode(pipelineName), rules).filter(
+          (plan) => enlarged(plan) === ofEnlarged,
+        ),
         {
           atLeastOwnSize,
           pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
@@ -1277,24 +1296,26 @@ export class Processor {
       );
     // Resampling a GIF stack in the decoder can change the first frame when more
     // pages are requested. Let renderSize resize each budgeted frame separately.
-    const inputBox =
-      !info.vector &&
-      (beforeSteps.length > 0 || (rules.animate && info.animated))
-        ? { width: info.width, height: info.height }
-        : pipelineBox(info, beforeSteps.length > 0);
-    let raster: Raster | undefined = await decodeSource(
-      source,
-      inputBox,
-      {
-        limits,
-        signal,
-        source: info,
-        frames: framesToDecode(plans),
-      },
-      mediaId,
-    );
-    // The encoded original is not read again: drop it before the pixel work.
-    source = undefined;
+    const decode = (loaded: LoadedSource, pass: readonly VariantPlan[]) =>
+      decodeSource(
+        loaded,
+        !info.vector &&
+          (beforeSteps.length > 0 || (rules.animate && info.animated))
+          ? { width: info.width, height: info.height }
+          : pipelineBox(info, beforeSteps.length > 0, pass.some(enlarged)),
+        {
+          limits,
+          signal,
+          source: info,
+          frames: framesToDecode(pass),
+        },
+        mediaId,
+      );
+    let raster: Raster | undefined = await decode(source, passes[0] ?? plans);
+    if (passes.length < 2) {
+      // The encoded original is not read again: drop it before the pixel work.
+      source = undefined;
+    }
 
     if (beforeSteps.length > 0) {
       const rendered = {
@@ -1346,10 +1367,6 @@ export class Processor {
       }
     }
 
-    // From here only `sized` holds the raster; it is cleared once the variants are done, so the
-    // persist and the observers below do not keep the pixels alive.
-    const sized = new SizedRasters(raster, plans, engine, engineOptions);
-    raster = undefined;
     const encodeOptions = {
       steps,
       encode: config.encode,
@@ -1366,7 +1383,38 @@ export class Processor {
     // shared by the formats of that size) through its encode to the end of its upload. It is
     // recorded once the persist says what became of the row.
     const durations = new Map<VariantPlan, number>();
-    const renderVariant = async (plan: VariantPlan): Promise<void> => {
+    const variantFailed = (
+      plan: VariantPlan,
+      err: unknown,
+      started: number,
+    ) => {
+      // One bad variant must not fail the whole task; the caller decides what the failures mean.
+      // A media error from the pixel work (an SVG output) does not know its media: add it.
+      const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
+      // A warning: the task may still succeed, and a task's `error` line is its dead line. An
+      // inline caller receives per-variant failures.
+      logNeverThrow(
+        logger,
+        `${who}: variant ${plan.identity} failed for media ${mediaId}`,
+        failure,
+        'warn',
+      );
+      failures.set(plan.identity, failure);
+      if (notRetryable(failure)) {
+        finalFailures.add(plan.identity);
+      }
+      recordVariant(
+        plan.identity,
+        plan.variant.format,
+        performance.now() - started,
+        'failed',
+        errorCodeLabel(failure),
+      );
+    };
+    const renderVariant = async (
+      sized: SizedRasters,
+      plan: VariantPlan,
+    ): Promise<void> => {
       const started = performance.now();
       try {
         let encoded: EncodedVariant;
@@ -1401,45 +1449,54 @@ export class Processor {
         durations.set(plan, performance.now() - started);
         rows.set(plan, previewRow(plan, encoded, ref, { scope, origin }));
       } catch (err) {
-        // One bad variant must not fail the whole task; the caller decides what the failures mean.
-        // A media error from the pixel work (an SVG output) does not know its media: add it.
-        const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
-        // A warning: the task may still succeed, and a task's `error` line is its dead line. An
-        // inline caller receives per-variant failures.
-        logNeverThrow(
-          logger,
-          `${who}: variant ${plan.identity} failed for media ${mediaId}`,
-          failure,
-          'warn',
-        );
-        failures.set(plan.identity, failure);
-        if (notRetryable(failure)) {
-          finalFailures.add(plan.identity);
-        }
-        recordVariant(
-          plan.identity,
-          plan.variant.format,
-          performance.now() - started,
-          'failed',
-          errorCodeLabel(failure),
-        );
+        variantFailed(plan, err, started);
       }
     };
 
     // Bounded pool over the variants (NOT unbounded Promise.all), each size's variants together,
     // so at most `concurrency` sized rasters are held at once; between variants stop launching new
     // ones if the lease was lost (best-effort — correctness holds via the fencing token).
-    await runRenderPlans(
-      groupBySize(plans),
-      {
-        concurrency: config.concurrency,
-        pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
-        steps: steps.length > 0,
-        signal,
-      },
-      renderVariant,
-    );
-    sized.clear();
+    const renderPass = async (
+      pass: readonly VariantPlan[],
+      sized: SizedRasters,
+    ): Promise<void> => {
+      await runRenderPlans(
+        groupBySize(pass),
+        {
+          concurrency: config.concurrency,
+          pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
+          steps: steps.length > 0,
+          signal,
+        },
+        (plan) => renderVariant(sized, plan),
+      );
+      sized.clear();
+    };
+    // Only the SizedRasters holds the raster. It is cleared once its variants are done, so the next
+    // pass, the persist and the observers below do not keep the pixels alive.
+    const sizedOf = (pass: readonly VariantPlan[], pixels: Raster) =>
+      new SizedRasters(pixels, pass, engine, engineOptions);
+    // The beforeSteps may have planned anew, and then there is one pass.
+    const [first = plans, second] = splits ? passes : [plans];
+    const sized = sizedOf(first, raster);
+    raster = undefined;
+    await renderPass(first, sized);
+    if (second && source && !signal?.aborted) {
+      const started = performance.now();
+      let enlargedSized: SizedRasters | undefined;
+      try {
+        enlargedSized = sizedOf(second, await decode(source, second));
+      } catch (err) {
+        // The first pass is rendered: keep it, and report only the enlarged outputs as failed.
+        for (const plan of second) {
+          variantFailed(plan, err, started);
+        }
+      }
+      source = undefined;
+      if (enlargedSized) {
+        await renderPass(second, enlargedSized);
+      }
+    }
     // The rows in request order, whatever order the pool finished them in.
     const rendered = plans.flatMap((plan) => {
       const row = rows.get(plan);

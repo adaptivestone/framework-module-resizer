@@ -279,16 +279,27 @@ for (const kind of ['jpeg', 'cropped PNG', 'svg'] as const) {
 }
 
 // An SVG preview at `width`, alone in its catalog or beside an enlarged profile.
-async function svgPreview(
+function svgPreview(
   inner: string,
   [w, h]: readonly [number | string, number | string],
   width: number,
   enlarged?: number,
 ): Promise<{ data: Buffer; info: OutputInfo }> {
+  return svgPreviewOf(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${inner}</svg>`,
+    width,
+    enlarged,
+  );
+}
+
+async function svgPreviewOf(
+  svg: string,
+  width: number,
+  enlarged?: number,
+  requested = ['small'],
+): Promise<{ data: Buffer; info: OutputInfo }> {
   const { images, doc, files } = await profileWorld({
-    body: Buffer.from(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${inner}</svg>`,
-    ),
+    body: Buffer.from(svg),
     config,
     profiles: {
       small: { mode: 'inside', width, formats: ['png'] },
@@ -304,8 +315,9 @@ async function svgPreview(
           }),
     },
   });
-  assert.ok((await images.ensure('m', 'small', { mode: 'inline' })).ready);
-  const bytes = files.get(refKey(doc.previews?.[0]?.storageRef));
+  assert.ok((await images.ensure('m', requested, { mode: 'inline' })).ready);
+  const row = doc.previews?.find((p) => p.sizeKey === '@small');
+  const bytes = files.get(refKey(row?.storageRef));
   assert.ok(bytes);
   return sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
 }
@@ -516,6 +528,28 @@ test('no steps, a small source keeps its own size and is not resized', async () 
     '300x300',
     await decoded(bytes, { width: 150, height: 100 }),
     STILL,
+  );
+});
+
+test('an SVG preview does not depend on an enlarged profile of its pipeline', async () => {
+  const icon =
+    '<rect x="10" y="10" width="80" height="80" fill="none" stroke="#000" stroke-width="2" vector-effect="non-scaling-stroke"/>';
+  const box = 'width="100" height="100" viewBox="0 0 100 100"';
+  await Promise.all(
+    [
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box}>${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box} clip-path="url(#c)"><clipPath id="c"><rect width="50" height="50"/></clipPath>${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box} transform="translate(50 0)">${icon}</svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" ${box}><style>svg[width="100"] rect{fill:#f00}</style>${icon}</svg>`,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="-50-50 100 100"><circle r="50"/></svg>',
+      '<!DOCTYPE svg [<!ENTITY w "50">]><svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 &w; &w;"><circle r="50"/></svg>',
+    ].map(async (svg) => {
+      const alone = await svgPreviewOf(svg, 50);
+      const beside = await svgPreviewOf(svg, 50, 1000);
+      const batch = await svgPreviewOf(svg, 50, 1000, ['large', 'small']);
+      assert.ok(beside.data.equals(alone.data), svg);
+      assert.ok(batch.data.equals(alone.data), svg);
+    }),
   );
 });
 

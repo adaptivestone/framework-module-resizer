@@ -253,9 +253,44 @@ test('an enlarged sibling over the pixel budget leaves the other profiles of a v
   });
   assert.ok((await images.ensure('m', 'thumb')).ready);
   assert.ok((await images.ensure('m', 'hero')).ready);
-  for (const { width, height } of decoder.renders) {
-    assert.ok(width * height <= 1_000_000, `${width}×${height}`);
-    // As sharp as the budget allows, in the page's proportions.
-    assert.ok(width >= 310 && Math.abs(height / width - 10) < 0.05);
+  const [small, large] = decoder.renders;
+  assert.deepEqual([small?.width, small?.height], [10, 100]);
+  // As sharp as the budget allows, in the page's proportions.
+  assert.ok(large && large.width >= 310);
+  assert.ok(large.width * large.height <= 1_000_000);
+  assert.ok(Math.abs(large.height / large.width - 10) < 0.05);
+});
+
+test('an enlarged render that fails leaves the smaller profiles of its batch ready', async () => {
+  class Heavy extends TestPdfDecoder {
+    override async render(...args: Parameters<TestPdfDecoder['render']>) {
+      if (args[1].width > 100) {
+        throw new ResizeMediaError('too heavy', {
+          code: 'RESIZE_SVG_RENDER_TIMEOUT',
+          retryable: false,
+        });
+      }
+      return super.render(...args);
+    }
   }
+  const { images, doc } = await profileWorld({
+    body: fakePdf(100, 100, red),
+    profiles: {
+      hero: { mode: 'inside', width: 400, upscale: true, formats: ['webp'] },
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      own: { mode: 'inside', width: 100, formats: ['webp'] },
+    },
+    decoders: [new Heavy()],
+    config,
+  });
+  const report = await images.ensure('m', ['hero', 'thumb', 'own']);
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    report.issues.map(({ profile, reason }) => [profile, reason]),
+    [['hero', 'RESIZE_SVG_RENDER_TIMEOUT']],
+  );
+  assert.deepEqual(doc.previews?.map((p) => p.sizeKey).sort(), [
+    '@own',
+    '@thumb',
+  ]);
 });

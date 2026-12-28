@@ -63,11 +63,12 @@ export async function svgNaturalSize(
 }
 
 /**
- * Size of the shared SVG raster: the source at `largestScale` or a little above, or undefined when
- * the capped raster has a zero-sized side. Only a limit takes it below the natural size: a stroke
- * that does not scale, say, would grow thicker in the smaller drawing. librsvg covers a fractional
- * edge pixel only partly, which leaves a light line there. So the scale is rounded up until both
- * sides are whole pixels, unless that is over a limit. A fractional source has no such scale.
+ * Size of the shared SVG raster, and the density to open the source with: the source at
+ * `largestScale` or a little above, or undefined when the capped raster has a zero-sized side.
+ * Only a limit takes it below the natural size: a stroke that does not scale, say, would grow
+ * thicker in the smaller drawing. librsvg covers a fractional edge pixel only partly, which leaves
+ * a light line there. So the scale is rounded up until both sides are whole pixels, unless that is
+ * over a limit. A fractional source has no such scale.
  */
 export function svgRasterSize(
   width: number,
@@ -76,10 +77,17 @@ export function svgRasterSize(
     pixelBudget,
     largestScale = 1,
   }: { pixelBudget: number; largestScale?: number },
-): { width: number; height: number } | undefined {
+): { width: number; height: number; density: number } | undefined {
+  let sideScale = SVG_MAX_SIDE / Math.max(width, height);
+  let density = 72;
+  if (sideScale < 1) {
+    // Sharp cannot open such a source at its own size, so only here the density scales it.
+    density = Math.floor(72 * sideScale);
+    sideScale = density / 72;
+  }
   const maxScale = Math.min(
     Math.sqrt(pixelBudget / (width * height)),
-    SVG_MAX_SIDE / Math.max(width, height),
+    sideScale,
   );
   const wanted = Math.max(1, largestScale);
   let whole = wanted;
@@ -92,6 +100,7 @@ export function svgRasterSize(
   const sides = (round: (n: number) => number) => ({
     width: round(width * scale),
     height: round(height * scale),
+    density,
   });
   const size = sides(Math.round);
   if (size.width < 1 || size.height < 1) {

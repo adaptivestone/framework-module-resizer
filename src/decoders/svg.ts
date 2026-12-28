@@ -22,7 +22,7 @@ function rasterSize(
   source: { width: number; height: number },
   limits: ResizeLimits,
   largestScale: number,
-): { width: number; height: number } {
+): { width: number; height: number; density: number } {
   const size = svgRasterSize(source.width, source.height, {
     pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
     largestScale,
@@ -108,7 +108,6 @@ export class SvgDecoder extends SourceDecoder {
     // No media id: the decoder does not know it, and the caller adds its own context.
     const png = await rasterizeSvg(bytes, {
       ...rasterSize(source, limits, largestScale),
-      natural: { width: source.width, height: source.height },
       limitInputPixels: limits.inputPixels,
       timeoutMs: limits.processingTimeoutSeconds * 1000,
       signal,
