@@ -22,7 +22,7 @@ function rasterSize(
   source: { width: number; height: number },
   limits: ResizeLimits,
   largestScale: number,
-): { width: number; height: number; density: number } {
+): { width: number; height: number } {
   const size = svgRasterSize(source.width, source.height, {
     pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
     largestScale,

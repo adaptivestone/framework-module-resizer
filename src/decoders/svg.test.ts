@@ -238,8 +238,8 @@ test('render takes the larger scale of a box that is not proportional to the sou
 test('render scales down an SVG with a side over the 32767 pixels of the renderer', async () => {
   const decoder = new SvgDecoder();
   for (const [width, height, expected] of [
-    [1, 40000, [1, 32222]],
-    [40000, 100, [32222, 81]],
+    [1, 40000, [1, 32767]],
+    [40000, 100, [32767, 82]],
   ] as const) {
     const svg = sizedSvg(width, height);
     const source = await decoder.inspect(svg, limits);
@@ -250,6 +250,104 @@ test('render scales down an SVG with a side over the 32767 pixels of the rendere
     );
     assert.deepEqual([info.width, info.height], expected);
   }
+});
+
+test('an SVG with a fractional side fills its enlarged raster', async () => {
+  const decoder = new SvgDecoder();
+  await Promise.all(
+    (
+      [
+        [200, 1.5, 4, [800, 6]],
+        [1000, 0.6, 10, [10000, 6]],
+        [24.5, 1.5, 4, [98, 6]],
+        [23.4, 18.7, 1.1, [26, 21]],
+        ['210mm', '297mm', 2, [1191, 1684]],
+      ] as const
+    ).map(async ([width, height, scale, expected]) => {
+      // The x and y of a root mean nothing, whatever holds the drawing.
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" x="5" y="5" width="${width}" height="${height}"><rect width="100%" height="100%"/></svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const box = {
+        width: source.width * scale,
+        height: source.height * scale,
+      };
+      const { data, info } = await decoder.render(svg, box, {
+        limits,
+        source,
+        frames: 1,
+      });
+      const message = `${width}×${height} × ${scale}`;
+      assert.deepEqual([info.width, info.height], expected, message);
+      const alphas = new Set(data.filter((_, i) => i % 4 === 3));
+      assert.deepEqual([...alphas], [255], message);
+    }),
+  );
+});
+
+test('the styles of an SVG root apply once to its enlarged raster', async () => {
+  const decoder = new SvgDecoder();
+  const rect = '<rect width="100%" height="100%"/>';
+  const rule = 'opacity:.5;width:50.4px;height:40.3px';
+  await Promise.all(
+    [
+      `viewBox="0 0 50.4 40.3"><style>svg{${rule}}</style>${rect}`,
+      `viewBox="0 0 50.4 40.3"><style>:root{${rule}}</style>${rect}`,
+      `viewBox="0 0 50.4 40.3" style='${rule}'>${rect}`,
+      `data-note='a width="7"' width="50.4" height="40.3" opacity=".5">${rect}`,
+    ].map(async (rest) => {
+      const svg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" ${rest}</svg>`,
+      );
+      const source = await decoder.inspect(svg, limits);
+      const { data, info } = await decoder.render(
+        svg,
+        { width: source.width * 6, height: source.height * 6 },
+        { limits, source, frames: 1 },
+      );
+      assert.deepEqual([info.width, info.height], [302, 242], rest);
+      const alphas = [...new Set(data.filter((_, i) => i % 4 === 3))];
+      assert.ok(
+        alphas.every((alpha) => Math.abs(alpha - 128) <= 1),
+        `${rest}: ${alphas}`,
+      );
+    }),
+  );
+});
+
+test('an SVG root is found after a DOCTYPE and comments that hold another one', async () => {
+  const decoder = new SvgDecoder();
+  const svg = Buffer.from(
+    `<?xml version="1.0"?><!-- <svg> --><!DOCTYPE svg [<!ENTITY dot "<svg width='9' height='9'><rect width='9' height='9'/></svg>">]><svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="50" height="40" fill="red"/>&dot;</svg><!-- end -->`,
+  );
+  const source = await decoder.inspect(svg, limits);
+  const { data, info } = await decoder.render(
+    svg,
+    { width: 200, height: 160 },
+    { limits, source, frames: 1 },
+  );
+  assert.deepEqual(info, { width: 200, height: 160, channels: 4 });
+  const pixel = (x: number, y: number) => [
+    ...data.subarray((y * 200 + x) * 4, (y * 200 + x) * 4 + 4),
+  ];
+  assert.deepEqual(pixel(10, 10), [0, 0, 0, 255]);
+  assert.deepEqual(pixel(199, 159), [255, 0, 0, 255]);
+});
+
+test('an SVG over the side limit of the renderer keeps its lengths in inches', async () => {
+  const decoder = new SvgDecoder();
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="500in" height="1in"><rect width="500in" height="1in"/></svg>',
+  );
+  const source = await decoder.inspect(svg, limits);
+  const { data, info } = await decoder.render(svg, source, {
+    limits,
+    source,
+    frames: 1,
+  });
+  assert.ok(info.width <= 32767 && info.width > 32000, String(info.width));
+  assert.deepEqual([...data.subarray(-4)], [0, 0, 0, 255]);
 });
 
 test('render refuses a source without a raster pixel on a side with RESIZE_SVG_DIMENSIONS_UNSUPPORTED', async () => {

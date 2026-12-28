@@ -202,12 +202,17 @@ export function decodeBox(
   if (!info.vector || box.width * box.height <= pixelBudget) {
     return box;
   }
+  // The source's own size, when that fits, before the scale of a box that just fits the budget.
+  const own = { width: Math.ceil(w), height: Math.ceil(h) };
   // The scale at which (w × scale + 1) × (h × scale + 1) is the budget: the box is rounded down,
   // and a decoder that keeps the proportions may round each side up.
   const area = w * h;
   const sum = w + h;
   scale =
     (Math.sqrt(sum ** 2 + 4 * area * (pixelBudget - 1)) - sum) / (2 * area);
+  if (scale < 1 && own.width * own.height <= pixelBudget) {
+    return own;
+  }
   const cappedSide = (n: number) => Math.max(1, Math.floor(n * scale));
   return { width: cappedSide(w), height: cappedSide(h) };
 }

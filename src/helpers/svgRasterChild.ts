@@ -1,7 +1,7 @@
 // Child process of svgRaster.ts — never import this module: it reads stdin and exits.
 // Renders ONE SVG to a lossless PNG. librsvg renders inside one native call that sharp's
 // `.timeout()` cannot interrupt, so the parent runs it here and kills this process at its deadline.
-//   argv[2]: JSON { width, height, natural, density, limitInputPixels, timeoutMs }
+//   argv[2]: JSON { width, height, natural, limitInputPixels, timeoutMs }
 //   stdin:   the SVG bytes
 //   fd 3:    the PNG bytes (a pipe of its own: stdout is discarded, so whatever a host preload
 //            prints there cannot reach the image)
@@ -10,15 +10,15 @@
 import { Socket } from 'node:net';
 import sharp from 'sharp';
 
-const { width, height, natural, density, limitInputPixels, timeoutMs } =
-  JSON.parse(process.argv[2] ?? '{}') as {
-    width: number;
-    height: number;
-    natural?: { width: number; height: number };
-    density: number;
-    limitInputPixels: number;
-    timeoutMs: number;
-  };
+const { width, height, natural, limitInputPixels, timeoutMs } = JSON.parse(
+  process.argv[2] ?? '{}',
+) as {
+  width: number;
+  height: number;
+  natural?: { width: number; height: number };
+  limitInputPixels: number;
+  timeoutMs: number;
+};
 
 // The render runs on a libuv thread, so this timer still fires during it: a safety net if the
 // parent is gone and cannot kill this process. The parent's own deadline comes first.
@@ -28,12 +28,12 @@ sharp.cache(false);
 sharp.concurrency(1);
 
 /**
- * librsvg scales a drawing by its viewBox, or by a width and height that are both set and not in
- * per cent. Any other one would sit at its own size in the corner of a larger raster, so a root
- * without a viewBox gets its natural one. Bytes with no readable root (UTF-16, gzip) are unchanged,
- * and so is an SVG rendered at its own size.
+ * The SVG with the raster's size on its root, so that librsvg scales it exactly. Sharp's own scale
+ * is right only for whole sides and a drawing that librsvg can scale: it takes the scale from the
+ * header, whose sides are rounded, a drawing without a viewBox may stay at its own size, and it
+ * opens no side over 32767. Bytes with no readable root (UTF-16, gzip) are left to it.
  */
-function withViewBox(svg: Buffer): Buffer {
+function atRasterSize(svg: Buffer): Buffer {
   if (
     !natural ||
     (Math.round(natural.width) === width &&
@@ -41,22 +41,55 @@ function withViewBox(svg: Buffer): Buffer {
   ) {
     return svg;
   }
-  // One character per byte. A comment before the root can hold an `<svg` of its own.
-  const text = svg
-    .toString('latin1')
-    .replace(/<!--.*?-->/gs, (comment) => ' '.repeat(comment.length));
-  const root = /<(?:[\w.-]+:)?svg(?=[\s/>])((?:[^"'>]|"[^"]*"|'[^']*')*)/.exec(
-    text,
-  );
-  if (!root || /\sviewBox\s*=/.test(root[1])) {
+  // One character per byte. A comment or an entity before the root can hold an `<svg` of its own.
+  const text = svg.toString('latin1');
+  const blank = (part: string) => ' '.repeat(part.length);
+  const root =
+    /(<(?:[\w.-]+:)?svg)(?=[\s/>])((?:[^"'>]|"[^"]*"|'[^']*')*)/.exec(
+      text
+        .replace(/<!--.*?-->/gs, blank)
+        .replace(
+          /<!DOCTYPE(?:[^[>"']|"[^"]*"|'[^']*')*(?:\[(?:[^\]"']|"[^"]*"|'[^']*')*\]\s*)?>/,
+          blank,
+        ),
+    );
+  if (!root) {
     return svg;
   }
-  const at = root.index + root[0].length - root[1].length;
-  return Buffer.concat([
-    svg.subarray(0, at),
-    Buffer.from(` viewBox="0 0 ${natural.width} ${natural.height}"`),
-    svg.subarray(at),
-  ]);
+  const [tag, name = '', attributes = ''] = root;
+  const own = new Map<string, string>();
+  const others = attributes.replace(
+    /\s([\w:.-]+)\s*=\s*("[^"]*"|'[^']*')/g,
+    (whole, key: string, value: string) => {
+      if (!/^(?:width|height|viewBox|preserveAspectRatio|style)$/.test(key)) {
+        return whole;
+      }
+      own.set(key, value);
+      return '';
+    },
+  );
+  const viewBox =
+    own.get('viewBox') ?? `"0 0 ${natural.width} ${natural.height}"`;
+  const [, , boxWidth = 0, boxHeight = 0] = viewBox
+    .slice(1, -1)
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  // A drawing that misses its raster by a part of a pixel, from rounding, fills it.
+  const fit = Math.min(width / boxWidth, height / boxHeight);
+  const fills =
+    width - boxWidth * fit < 1 && height - boxHeight * fit < 1
+      ? '"none"'
+      : own.get('preserveAspectRatio');
+  // A stylesheet can size the root too, and wins over the attributes.
+  const style = own.get('style') ?? '""';
+  const size = `;width:${width}px!important;height:${height}px!important`;
+  return Buffer.from(
+    `${text.slice(0, root.index)}${name} width="${width}" height="${height}" viewBox=${viewBox}${
+      fills ? ` preserveAspectRatio=${fills}` : ''
+    } style=${style.slice(0, -1)}${size}${style.slice(-1)}${others}${text.slice(root.index + tag.length)}`,
+    'latin1',
+  );
 }
 
 try {
@@ -66,8 +99,7 @@ try {
   }
   // Same safety options as any decode in the worker. A buffer input has no base location, so
   // librsvg loads no external file, URL or stylesheet reference.
-  const png = await sharp(withViewBox(Buffer.concat(chunks)), {
-    density,
+  const png = await sharp(atRasterSize(Buffer.concat(chunks)), {
     failOn: 'warning',
     limitInputPixels,
   })

@@ -46,10 +46,8 @@ export interface SvgRasterOptions {
   /** The raster's sides. The drawing is scaled to them as a vector. */
   width: number;
   height: number;
-  /** The SVG's own size, given to a root without a `viewBox`: without one it may not scale. */
+  /** The SVG's own size, for an exact scale when the raster has another one. */
   natural?: { width: number; height: number };
-  /** The dpi to open the SVG with; default 72, its own size. */
-  density?: number;
   limitInputPixels: number;
   /** Kill the render after this long. */
   timeoutMs: number;
@@ -65,7 +63,6 @@ export function rasterizeSvg(
     width,
     height,
     natural,
-    density = 72,
     limitInputPixels,
     timeoutMs,
     signal,
@@ -103,7 +100,6 @@ export function rasterizeSvg(
             width,
             height,
             natural,
-            density,
             limitInputPixels,
             timeoutMs,
           }),
