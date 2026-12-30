@@ -6,8 +6,8 @@
 //   release  = ChangeMessageVisibility(0)
 // `gateOwner` is the core's gate-lock token; SQS only carries it.
 // `@aws-sdk/client-sqs` is an optional peer: it is imported, and the client built from
-// region/endpoint unless the host passes `client`, on the first call that sends something, so this
-// file loads without it. Credentials come from the AWS provider chain.
+// region/endpoint unless the host passes `client`, once a task queue is constructed, so this file
+// loads without it. Credentials come from the AWS provider chain.
 import type { Message, SQSClient } from '@aws-sdk/client-sqs';
 import type { DriverContext, QueueEntry } from '../contracts/drivers.ts';
 import {
@@ -91,7 +91,7 @@ export class SqsTaskQueue extends TaskQueue {
   readonly #opts: SqsTaskQueueOptions;
   // What selected this task queue, for the message of a missing SDK.
   #where = 'new SqsTaskQueue()';
-  // The SDK and the client, loaded by the first call that needs them. A missing package is
+  // The SDK and the client, loaded once. A missing package is
   // RESIZE_PEER_MISSING, and the next call tries again.
   readonly #load = once(async (): Promise<Aws> => {
     const sdk = await importDriver(
@@ -124,10 +124,16 @@ export class SqsTaskQueue extends TaskQueue {
         { code: 'RESIZE_SQS_QUEUE_URL_REQUIRED' },
       );
     }
+    // Load the SDK now, so that the import does not spend the time limit of the first request; in a
+    // microtask, since fromConfig() sets `#where` first. A failure is met again, and reported, by
+    // the first call.
+    queueMicrotask(() => {
+      this.#load().catch(() => {});
+    });
   }
 
   /**
-   * The task queue of the SQS `queues` entries, already checked (see validateSqsEntries). Each
+   * The task queue of the SQS `queues` entries, already checked (see resolveQueueEntries). Each
    * name is served from its own queueUrl with its own timing, dead-letter queue and long poll;
    * region and endpoint are read from the first entry, as every entry has the same ones. It sends
    * nothing.
@@ -155,9 +161,6 @@ export class SqsTaskQueue extends TaskQueue {
       logger: ctx.logger,
     });
     tasks.#where = `\`queues.${entries[0]?.name}\` in ${ctx.where}`;
-    // Now, so that the import does not spend the time limit of the first request. A failure is met
-    // again, and reported, by the first call.
-    tasks.#load().catch(() => {});
     return tasks;
   }
 

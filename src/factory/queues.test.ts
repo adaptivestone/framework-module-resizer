@@ -199,25 +199,57 @@ describe('the SQS entries of resolveQueueEntries', () => {
     );
   });
 
-  test('SQS entries need their own queueUrl, and one region and endpoint', () => {
+  const refused = (queues: Record<string, unknown>, message: string) =>
     assert.throws(
-      () => resolveQueueEntries({ bulk: { driver: 'sqs' } }, WHERE),
-      configError('RESIZE_CONFIG_INVALID', '`queues.bulk.queueUrl`'),
+      () => resolveQueueEntries(queues, WHERE),
+      (err: unknown) =>
+        err instanceof ResizeConfigError &&
+        err.code === 'RESIZE_CONFIG_INVALID' &&
+        err.message === `resize config: ${message}`,
     );
-    assert.throws(
-      () =>
-        resolveQueueEntries(
-          {
-            default: sqs({ region: 'eu-west-1' }),
-            bulk: sqs({ queueUrl: 'https://sqs.example/b' }),
-          },
-          WHERE,
-        ),
-      configError(
-        'RESIZE_CONFIG_INVALID',
-        '`queues.default` and `queues.bulk`',
-        'different `region` values',
-      ),
+
+  test('each SQS entry needs its own non-empty queueUrl', () => {
+    for (const queueUrl of [undefined, '']) {
+      refused(
+        { bulk: sqs({ queueUrl }) },
+        `\`queues.bulk.queueUrl\` in ${WHERE} is required for the 'sqs' driver`,
+      );
+    }
+    refused(
+      { default: sqs({}), bulk: sqs({}) },
+      `\`queues.default\` and \`queues.bulk\` in ${WHERE} have the same queueUrl https://sqs.example/bulk — give each queue name its own SQS queue`,
     );
+  });
+
+  test('all SQS entries have one region and one endpoint', () => {
+    for (const [key, a, b] of [
+      ['region', 'eu-west-1', 'us-east-1'],
+      ['region', undefined, 'us-east-1'],
+      ['endpoint', 'http://localhost:4566', undefined],
+    ] as const) {
+      refused(
+        {
+          default: sqs({ queueUrl: 'u1', [key]: a }),
+          bulk: sqs({ queueUrl: 'u2', [key]: b }),
+        },
+        `\`queues.default\` and \`queues.bulk\` in ${WHERE} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+      );
+    }
+  });
+
+  test('SQS entries keep their own URL, dead-letter queue, long poll and timing', () => {
+    const region = 'eu-west-1';
+    const bulk = sqs({
+      region,
+      deadLetterQueueUrl: 'https://sqs.example/dead',
+      waitTimeSeconds: 20,
+      maxAttempts: 3,
+    });
+    const entries = resolveQueueEntries(
+      { default: sqs({ queueUrl: 'u1', region }), bulk },
+      WHERE,
+    );
+    assert.strictEqual(entries[1].section, bulk);
+    assert.equal(entries[1].timing.maxAttempts, 3);
   });
 });

@@ -3,9 +3,13 @@
 import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError, ResizeError } from '../errors.ts';
 import { invalidConfig, isRecord } from '../helpers/checks.ts';
-import { validateSqsEntries } from '../helpers/queueSections.ts';
+import { validateSqsTiming } from '../helpers/sqsTiming.ts';
 import { fillTiming } from '../timing.ts';
-import type { QueueConfig, QueueTimingOptions } from '../types.d.ts';
+import type {
+  QueueConfig,
+  QueueTimingOptions,
+  SqsQueueConfig,
+} from '../types.d.ts';
 
 /** The driver names a message offers, as 'a', 'b' or 'c'. */
 export const driverChoice = (names: readonly string[]): string => {
@@ -64,9 +68,44 @@ export function resolveQueueEntries(
     );
   }
   if (first?.section.driver === 'sqs') {
-    validateSqsEntries(entries, { where });
+    checkSqsEntries(entries, where);
   }
   return entries;
+}
+
+/**
+ * Each SQS entry needs its own non-empty queueUrl, so one SQS queue never carries the tasks of two
+ * names (each name's worker would take the other's), and all have one region and one endpoint,
+ * since one client serves them.
+ */
+function checkSqsEntries(entries: readonly QueueEntry[], where: string): void {
+  const [first] = entries;
+  // A queue URL → the entry that uses it.
+  const urls = new Map<string, string>();
+  for (const { name, section, timing } of entries) {
+    validateSqsTiming(timing, name);
+    const sqs = section as Partial<SqsQueueConfig>;
+    const url = sqs.queueUrl;
+    if (typeof url !== 'string' || url.length === 0) {
+      throw invalidConfig(
+        `\`queues.${name}.queueUrl\` in ${where} is required for the 'sqs' driver`,
+      );
+    }
+    const other = urls.get(url);
+    if (other !== undefined) {
+      throw invalidConfig(
+        `\`queues.${other}\` and \`queues.${name}\` in ${where} have the same queueUrl ${url} — give each queue name its own SQS queue`,
+      );
+    }
+    urls.set(url, name);
+    for (const key of ['region', 'endpoint'] as const) {
+      if (sqs[key] !== (first.section as Partial<SqsQueueConfig>)[key]) {
+        throw invalidConfig(
+          `\`queues.${first.name}\` and \`queues.${name}\` in ${where} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+        );
+      }
+    }
+  }
 }
 
 /** An entry's timing; an invalid one keeps its code and names the entry. */

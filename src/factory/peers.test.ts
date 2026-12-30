@@ -151,8 +151,18 @@ test('the ready factory rejects a selected SQS queue without its SDK and names t
       { queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } } },
       { profiles, storage: fakes.memoryStorage().storage, media: fakes.docMedia(new Map()), locks: fakes.memoryLocks(), logger: silent },
     ));
-    console.log(JSON.stringify({ error }));
+    // Without verify(), the first queued request reports it.
+    const { SqsTaskQueue } = await import(${href('../drivers/sqs.ts')});
+    const { Resizer } = await import(${href('../resizer.ts')});
+    const media = fakes.docMedia(new Map([['m1', { id: 'm1', original: { storageRef: { key: 'o' }, sourceRevision: 'r', format: 'png', width: 64, height: 48 }, previews: [] }]]));
+    const images = new Resizer({ profiles, storage: fakes.memoryStorage().storage, media, locks: fakes.memoryLocks(), logger: silent, tasks: new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' }) });
+    const { issues } = await images.ensure('m1', 'thumb');
+    console.log(JSON.stringify({ error, issues }));
   `,
+  );
+  assert.equal(
+    (seen.issues as { reason: string }[])[0].reason,
+    'RESIZE_PEER_MISSING',
   );
   const error = seen.error as { code: string; message: string };
   assert.equal(error.code, 'RESIZE_PEER_MISSING');
@@ -165,23 +175,37 @@ test('the ready factory rejects a selected SQS queue without its SDK and names t
   assert.ok(error.message.includes('@aws-sdk/client-sqs'));
 });
 
-test('the SQS package starts to load with the first use of a Resizer, not in the time limit of its first request', async () => {
-  const seen = await inChild(
-    undefined,
-    `
-    const { buildLazyResizer } = await import(${href('./createResizer.ts')});
-    const asked = () => resolved.includes('@aws-sdk/client-sqs');
-    const images = buildLazyResizer(
-      { queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } } },
-      { profiles, storage: fakes.memoryStorage().storage, media: fakes.docMedia(new Map()), locks: fakes.memoryLocks(), logger: silent },
-    );
-    const built = asked();
-    images.read({ id: 'm1' }, 'thumb');
-    await new Promise((resolve) => setImmediate(resolve));
-    console.log(JSON.stringify({ built, used: asked() }));
-  `,
-  );
-  assert.deepEqual(seen, { built: false, used: true });
+test('the SQS package starts to load when the queue is built, not in the time limit of its first request', async () => {
+  const [fromConfig, fromHost] = await Promise.all([
+    inChild(
+      undefined,
+      `
+      const { buildLazyResizer } = await import(${href('./createResizer.ts')});
+      const asked = () => resolved.includes('@aws-sdk/client-sqs');
+      const images = buildLazyResizer(
+        { queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } } },
+        { profiles, storage: fakes.memoryStorage().storage, media: fakes.docMedia(new Map()), locks: fakes.memoryLocks(), logger: silent },
+      );
+      const before = asked();
+      images.read({ id: 'm1' }, 'thumb');
+      await new Promise((resolve) => setImmediate(resolve));
+      console.log(JSON.stringify({ before, after: asked() }));
+    `,
+    ),
+    inChild(
+      undefined,
+      `
+      const { SqsTaskQueue } = await import(${href('../drivers/sqs.ts')});
+      const asked = () => resolved.includes('@aws-sdk/client-sqs');
+      const before = asked();
+      new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' });
+      await new Promise((resolve) => setImmediate(resolve));
+      console.log(JSON.stringify({ before, after: asked() }));
+    `,
+    ),
+  ]);
+  assert.deepEqual(fromConfig, { before: false, after: true });
+  assert.deepEqual(fromHost, { before: false, after: true });
 });
 
 test('local storage and the database queue work without the AWS packages, and ask for none', async () => {
