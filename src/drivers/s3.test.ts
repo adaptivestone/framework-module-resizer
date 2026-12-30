@@ -342,6 +342,16 @@ describe('S3Storage', () => {
     });
   }
 
+  test('a bucket with a dot in its name has a path-style URL, which the certificate of AWS covers', () => {
+    assert.equal(
+      new S3Storage({
+        bucketPublic: 'media.example.com',
+        region: 'eu-west-1',
+      }).publicUrl({ bucket: 'media.example.com', key: 'previews/a.jpg' }),
+      'https://s3.eu-west-1.amazonaws.com/media.example.com/previews/a.jpg',
+    );
+  });
+
   test('AWS China regions use the amazonaws.com.cn domain in both URL forms', () => {
     const ref = { bucket: 'pub', key: 'previews/a.jpg' };
     assert.equal(

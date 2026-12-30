@@ -410,7 +410,8 @@ export class S3Storage extends ResizeStorage {
 
   // PURE string building — no SDK, no I/O (called on the read path). Three forms:
   // explicit publicBaseUrl → CDN; endpoint/forcePathStyle → path-style; else
-  // virtual-hosted.
+  // virtual-hosted. A bucket with a dot in its name also gets path-style, as in the SDK: the
+  // certificate of AWS covers one label before `s3.`.
   publicUrl(ref: StorageRef): string {
     const { bucket, key } = this.#ref(ref);
     // A ref explicitly pointing at the configured private bucket must never be turned into a
@@ -435,7 +436,11 @@ export class S3Storage extends ResizeStorage {
     // AWS's own host name: the China regions live under amazonaws.com.cn.
     const region = this.#opts.region ?? 'us-east-1';
     const awsHost = `s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;
-    if (this.#opts.endpoint !== undefined || this.#opts.forcePathStyle) {
+    if (
+      this.#opts.endpoint !== undefined ||
+      this.#opts.forcePathStyle ||
+      bucket.includes('.')
+    ) {
       const base = (this.#opts.endpoint ?? `https://${awsHost}`).replace(
         /\/+$/,
         '',
