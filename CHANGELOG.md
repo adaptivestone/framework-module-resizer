@@ -31,8 +31,9 @@ never published: its changes are part of this release.
   `RESIZE_QUEUE_TIMEOUT` or `RESIZE_MONGO_MODEL_MISSING`, and `retryable` is the error's own too.
   Before, the reason was always `RESIZE_ENQUEUE_QUEUE_FAILED`, `RESIZE_ENQUEUE_LOCK_FAILED` or
   `RESIZE_ENQUEUE_UNCONFIRMED`, which stay for errors without a code.
-- `ResizeGenerateError` is removed. A task that could not make every preview fails with a
-  `ResizeError`, whose `code` is `RESIZE_WORKER_INCOMPLETE` as before.
+- `ResizeGenerateError` is removed, with its fields `requested`, `failed` and `missing`. A task that
+  could not make every preview fails with a `ResizeError`, whose `code` is
+  `RESIZE_WORKER_INCOMPLETE` as before.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
 - `resizer.hasPipeline()` is removed.
 - These codes are removed: `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_DECODER_INVALID`,
@@ -80,6 +81,9 @@ never published: its changes are part of this release.
 - A storage can have a `verify()`, which `resizer.verify()` calls.
 - `SqsTaskQueue` takes a URL or `{ queueUrl, deadLetterQueueUrl, waitTimeSeconds }` for each queue.
 - A custom queue may add `checkTiming(queue, timing)` to refuse timing it cannot serve.
+- `verify()` warns when `cleanupRetentionMs` is set and `cleanup` is not.
+- The log summary calls the worker's time without work `average idle time`. It was `average wait`,
+  which read like the wait of the tasks.
 
 **Fixes**
 

@@ -44,8 +44,10 @@ The decoded source is:
 - its own size or larger, for an SVG;
 - near the size of the largest profile of the pipeline, for any other image.
 
+A preview that has exactly the size of the decoded source, and is not sharpened, uses the same pixels: count them once.
+
 Pipeline steps need copies: `beforeSteps` count the decoded source twice, and `steps` add two copies of the preview. Memory that a step allocates itself is not counted.
 
-**`limits.previewMemoryBytes`** refuses a preview whose prediction is over the limit, before it is decoded where possible. That preview fails with `RESIZE_SOURCE_TOO_LARGE` and is not tried again. The other previews of the task are still made.
+**`limits.previewMemoryBytes`** refuses a preview that needs more than the limit, before it is decoded where possible. That preview fails with `RESIZE_SOURCE_TOO_LARGE` and is not tried again. The other previews of the task are still made. The other profiles do not count here: a preview that does not fit beside them gets a decode of its own size. So a 1600×1200 `inside` preview of a photo needs 4 × 1,920,000 bytes (7.7 MB), and a `cover` preview of that size about twice as much, because it is sharpened.
 
 The limit does not cover the encoder. For a 4000-pixel photo with a prediction of 43 MB, we measured up to 160 MB for JPEG and WebP and 440 MB for AVIF. Add this, the bytes of the original, and everything that runs at the same time.

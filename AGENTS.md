@@ -5,7 +5,7 @@ version, so trust it over what you remember about this API. More detail is in th
 
 - [`README.md`](./README.md): every option and driver contract, and all [error codes](./README.md#error-codes).
 - [`UPGRADING.md`](./UPGRADING.md): read it first when the app moves from an older version.
-- `dist/index.d.ts` and `dist/types.d.ts`: the exact types.
+- `dist/resizer.d.ts` (the methods) and `dist/types.d.ts` (settings and results): the exact types.
 - For people: https://framework.adaptivestone.com/docs/resize. It describes the newest release.
 
 **What it does.** The app stores an original image once. Preview sizes are named profiles in code. The
@@ -21,6 +21,7 @@ Readers get only stored previews, never the original.
    npm i @adaptivestone/framework-module-resize
    # SQS queue:  npm i @aws-sdk/client-sqs
    # S3 storage: npm i @aws-sdk/client-s3   (not 3.729 to 3.734; add @aws-sdk/s3-request-presigner for signedUrl)
+   # Pipeline steps that import Sharp themselves: npm i sharp
    ```
 
 2. **Scaffold.** Existing files are never overwritten. Always write `--no` and `--`: without `--no`,
@@ -63,8 +64,7 @@ Readers get only stored previews, never the original.
    export default {
      mediaModelName: 'File', // the registered name of your media model
      storage: { driver: 's3', bucketPublic: 'app-previews', bucketPrivate: 'app-originals' },
-     queue: 'default', // a key of `queues`, or false to render inline only
-     queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl }
+     queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl }. No queue: `queue: false`
    } satisfies FrameworkResizeConfig;
    ```
 
@@ -147,8 +147,19 @@ if (!report.ok) logger.warn('previews failed', report.issues);
   stored. `report.results` has one entry for each format. A `superseded` entry means that the original
   changed, the previews were invalidated, or another process wrote them at that moment: load the
   document again.
-- `uploadOriginal` rejects with a `ResizeError`: `error.code` says why, for example a file that is not
-  an image. Catch it in the upload route.
+- A bad file rejects with a `ResizeOriginalError`. Answer it in the upload route, and let the other
+  errors be server errors:
+
+  ```ts
+  import { ResizeOriginalError } from '@adaptivestone/framework-module-resize/errors.js';
+
+  try {
+    file.original = await resizer.uploadOriginal({ body: buffer });
+  } catch (error) {
+    if (!(error instanceof ResizeOriginalError) || error.retryable) throw error;
+    return res.status(400).json({ code: error.code }); // e.g. RESIZE_ORIGINAL_INVALID
+  }
+  ```
 
 **Read.** `url` and `read` are synchronous, use the document you pass, and never start work:
 

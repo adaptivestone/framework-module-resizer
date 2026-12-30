@@ -20,13 +20,13 @@ sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
 **Check in every app**
 
 1. **Cleanup is off by default.** If you relied on it (you call `drainCleanup()` or set
-   `cleanupRetentionMs`), add `cleanup: true` to the image config in the same deploy: nothing warns
-   you at boot, and files replaced in between are never recorded. Without it the module does not
-   record replaced files, so they stay in storage, and so does a file it uploaded for a preview that
-   was not recorded (the original changed during the render, for example). Then `revoke()` deletes
-   only the files of the stored previews, not files that were replaced earlier. Entries already in
-   `resizeCleanup` can still be deleted with `drainCleanup()`. Leave cleanup off when two documents
-   or two databases can name the same preview file. See
+   `cleanupRetentionMs`), add `cleanup: true` to the image config in the same deploy: files replaced
+   in between are never recorded. `verify()` warns you only if you set `cleanupRetentionMs`. Without
+   `cleanup: true` the module does not record replaced files, so they stay in storage, and so does a
+   file it uploaded for a preview that was not recorded (the original changed during the render, for
+   example). Then `revoke()` deletes only the files of the stored previews, not files that were
+   replaced earlier. Entries already in `resizeCleanup` can still be deleted with `drainCleanup()`.
+   Leave cleanup off when two documents or two databases can name the same preview file. See
    [Deleting files](./README.md#deleting-files).
 2. **Remove unknown keys from the image config.** A misspelled or old key was ignored, and now
    stops the app with `RESIZE_CONFIG_INVALID`. The error comes from `verify()`, at worker start, or
@@ -61,7 +61,7 @@ for (const entry of resizer.read(file, ['card', 'gallery'])) {
   const { profile, format, url, contentType, width, height } = entry;
   sizes[profile] = { ...sizes[profile], [format]: { url, contentType, width, height } };
 }
-const picture = { id: String(file.id), sizes }; // was formatPictureUrls(view, { id })
+const picture = { sizes, id: String(file.id) }; // was formatPictureUrls(view, { id })
 ```
 
 **If you listen to `resize:<hook>` on the app event bus**, or pass the `events` option, which is now
@@ -81,7 +81,8 @@ resizer.hook('onPreviewGenerated', onPreview);
 - `decoders`: convert HEIC, PDF and similar files before the upload, and replace the originals that
   are already stored in such a format. A step can type its source as
   `Parameters<BeforeStep>[1]['source']`.
-- `metrics`: feed your backend from the [hooks](./README.md#hooks). To silence the log lines, pass a
+- `metrics`: feed your backend from the [hooks](./README.md#hooks). Uploads and reads have no hook:
+  count them where your code calls `uploadOriginal()` and `read()`. To silence the log lines, pass a
   `logger` whose `info` does nothing.
 
 **If your `queues` use both drivers**, choose one, and let the old workers finish the tasks of the
@@ -89,8 +90,9 @@ other. With SQS, give every entry the same `region` and `endpoint`.
 
 **If your code checks error codes**, search it for the removed ones in the
 [changelog](./CHANGELOG.md#090). A missing AWS package is now `RESIZE_PEER_MISSING`, not
-`ERR_MODULE_NOT_FOUND`. The class `ResizeGenerateError` is gone: check for the code
-`RESIZE_WORKER_INCOMPLETE`, and throw a `ResizeError` where your code created one.
+`ERR_MODULE_NOT_FOUND`. The class `ResizeGenerateError` is gone, with its fields `requested`,
+`failed` and `missing`: check for the code `RESIZE_WORKER_INCOMPLETE`, and throw a `ResizeError` where
+your code created one. To see which previews are missing, call `read()`.
 
 **If you render animations** (`animated: true`), check the memory of each process that renders. It
 holds the frames at the size of the original, even for a small preview: up to 200 MB of raw pixels

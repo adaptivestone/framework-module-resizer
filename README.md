@@ -703,7 +703,7 @@ export default {
 
 ### Deleting files
 
-The module never deletes an original by itself. These calls remove previews:
+The module never deletes an original by itself. When you replace one on the same document, delete the old file after the save, if nothing else names it: `await resizer.storage.delete?.(oldOriginal.storageRef)`. These calls remove previews:
 
 | Call | What it does |
 |---|---|
