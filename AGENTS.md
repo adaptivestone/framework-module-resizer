@@ -86,9 +86,10 @@ Readers get only stored previews, never the original.
 
    Keep `minimize: false` on the schema. The framework's `BaseModel` already sets it.
 
-6. **Create the queue indexes in a migration**, before the API and the worker start. The module never
-   creates them, and the worker and `verify()` fail without the gate index. Create `src/migrations` if it is
-   missing, then run `npm run cli migration/create -- --name=resizeIndexes` and put this in `up()`:
+6. **Create the indexes of the database queue in a migration**, before the API and the worker start.
+   The module never creates them, and the worker and `verify()` fail without the gate index. Create
+   `src/migrations` if it is missing, then run `npm run cli migration/create -- --name=resizeIndexes`
+   and put this in `up()`:
 
    ```ts
    const ResizeTask = this.app.getModel('ResizeTask');
@@ -100,8 +101,8 @@ Readers get only stored previews, never the original.
    `npm run gen` first.
 
 7. **Check at boot.** Call `await resizer.verify()` after `Server.init()`. A wrong config, model or
-   index then stops the deploy. It does not contact S3 or run pipeline steps. `read` and `url` need a
-   Resizer that is ready, and `verify()` makes it ready.
+   index then stops the deploy. It does not contact S3 or SQS, or run pipeline steps. `read` and `url`
+   need a Resizer that is ready, and `verify()` makes it ready.
 
 8. **Run the worker** as its own process: `npm run cli ResizeWorker`. It consumes the queue `default`.
    Name others with `-- --queue=default --queue=bulk`.

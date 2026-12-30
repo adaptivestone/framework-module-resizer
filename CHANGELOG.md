@@ -20,7 +20,7 @@ never published: its changes are part of this release.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
 - Custom queues: `findActive` and its type `EnqueueReceipt` are removed from the `TaskQueue`
   contract. When `add()` answers `in-flight`, its `taskId` and `previews` say which variants the
-  active task holds.
+  active task holds. A stopping worker no longer aborts a waiting `claim()`, so keep the wait short.
 - Custom media stores: the worker no longer reads rows back to check that the store kept them. Only
   `MongoMediaStore` throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
 - An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
@@ -54,6 +54,10 @@ never published: its changes are part of this release.
 - Retention is measured on the MongoDB clock.
 - A drain keeps a file that a preview names by a `Buffer` locator, also when many entries are due.
 - S3 and pipeline options given through class getters are read.
+- S3 URLs of a bucket with a dot in its name use the path style, which the certificate of AWS covers.
+- An inline `ensure()` logs the error behind the reason `driver`, such as a refused download.
+- A stopping SQS worker gives back the task that its last long poll brings. Before, that task waited
+  for a whole lease.
 - Rendering and queues keep working when the host's logger throws.
 
 # 0.8.1

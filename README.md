@@ -76,7 +76,7 @@ import { resizeMediaSchemaFragment } from '@adaptivestone/framework-module-resiz
 await resizer.verify(); // rejects on a wrong config, a missing index or a missing package
 ```
 
-It does not contact S3: test the buckets and the credentials yourself.
+It does not contact S3 or SQS: test the buckets, the queue and the credentials yourself.
 
 **6. Upload, render, read:**
 
@@ -423,7 +423,7 @@ An entry of `queues`:
 | Key | Default | Meaning |
 |---|---|---|
 | `driver` | required | `'database'`: the `ResizeTask` model, for media whose `_id` is an ObjectId. `'sqs'`: an SQS queue |
-| `queueUrl` | required for SQS | Each entry needs its own SQS queue |
+| `queueUrl` | required for SQS | Each entry needs its own SQS queue: a standard one, not FIFO |
 | `deadLetterQueueUrl` | | SQS. Without it a dead task is logged and deleted |
 | `waitTimeSeconds` | `10` | SQS long poll, 0 to 20 |
 | `region`, `endpoint` | from AWS | SQS |
@@ -433,7 +433,7 @@ An entry of `queues`:
 | `idlePollMs` | `1000` | Pause after an empty poll |
 | `taskTimeoutMs` | `600000` | A longer task fails |
 | `operationTimeoutMs` | `30000` | Longest wait of a worker for one queue call. Keep it above the SQS long poll |
-| `enqueueTimeoutMs` | `250` | Longest wait of a request for the queue |
+| `enqueueTimeoutMs` | `250` | Longest wait of a request for the queue. Raise it for SQS in a distant region |
 
 Times are at most `2147483647` ms. On SQS `leaseMs` and `retryBackoffMs.max` are at most `43200000` (12 h).
 
@@ -646,7 +646,7 @@ export default bootHttp;
 | `bucketPublic` | required | Previews |
 | `bucketPrivate` | | Originals. Must differ from `bucketPublic`. Private uploads fail without it |
 | `publicBaseUrl` | the bucket's own URL | Your CDN |
-| `region`, `endpoint`, `forcePathStyle` | from AWS | For MinIO, R2 and other S3 services. Without `region`, `AWS_REGION` and `publicBaseUrl`, URLs use `us-east-1` |
+| `region`, `endpoint`, `forcePathStyle` | from AWS | For MinIO, R2 and other S3 services. MinIO needs `forcePathStyle: true`. Without `region`, `AWS_REGION` and `publicBaseUrl`, URLs use `us-east-1` |
 | `cacheControl` | `'public, max-age=31536000, immutable'` | Header of public objects. `false` sends none |
 | `client` | | Your own `S3Client`, in code only |
 
@@ -680,7 +680,8 @@ const tasks = new SqsTaskQueue({
 - Other options: `timing`, `getTiming(queue)`, `waitTimeSeconds`, `region`, `endpoint`, `client` and `logger`.
 - The Resizer also needs `locks`. A framework app uses the framework's `Lock` model.
 - The module itself sends dead tasks to `deadLetterQueueUrl`. If the queue also has a redrive policy, set its `maxReceiveCount` above `maxAttempts`.
-- Use a separate SQS queue for each environment and for each group of workers.
+- The API needs `sqs:SendMessage`. The worker needs `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility` and `sqs:DeleteMessage`, and `sqs:SendMessage` on the dead-letter queue.
+- Use a separate SQS queue for each environment and for each group of workers. A worker gives back a task of a Resizer that it does not know, and the task is dead after `maxAttempts` deliveries, which takes only seconds.
 
 ### Drivers by name
 
@@ -791,7 +792,7 @@ export default class HostResizeWorker extends ResizeWorker {
 
 ### Stopping a worker
 
-On `SIGTERM` or `SIGINT` the worker takes no new task. It finishes and stores the previews it is making, and gives the rest of the task back to the queue.
+On `SIGTERM` or `SIGINT` the worker takes no new task. It finishes and stores the previews it is making, and gives the rest of the task back to the queue. An idle SQS worker stops when its long poll ends, after `waitTimeSeconds` at most.
 
 `worker.stopGraceMs` limits this time. After it the worker leaves the running task: that counts as an attempt, and the task waits until its lease ends (`leaseMs`). `SIGKILL` has the same cost and can leave files that no document names.
 
