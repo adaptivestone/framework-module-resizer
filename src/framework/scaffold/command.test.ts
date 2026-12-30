@@ -783,7 +783,7 @@ describe('runScaffold — local storage', () => {
     assert.equal(await read('.gitignore'), IGNORE_BLOCK);
   });
 
-  test('next steps name verify, the card, the queue, the worker switch, the serving rule and the indexes', async () => {
+  test('next steps name verify, the card, the queue, the worker, the serving rule and the indexes', async () => {
     const { out } = await run([]);
     assert.match(out, /resizer\.verify\(\) after server\.init\(\)/);
     assert.match(out, /resizer\.url\(file, 'card'\)/);

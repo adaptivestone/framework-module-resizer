@@ -259,7 +259,7 @@ export interface ResizeConfig {
   upload: {
     maxBytes: number;
     formats: OriginalFormat[];
-    verify: 'none' | 'decode'; // default 'none' — 'decode' also decodes a raster original once before storing it
+    verify: 'none' | 'decode'; // default 'decode' — decode a raster original once before storing it; 'none' reads only its header
   };
   animated: boolean; // default false — true keeps GIF/WebP frames
 

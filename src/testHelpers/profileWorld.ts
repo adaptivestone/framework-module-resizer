@@ -1,4 +1,5 @@
 // Real profile-only integration harness: named recipes, revisioned originals and atomic media writes.
+import defaultResizeConfig from '../config/resize.ts';
 import type { SourceDecoder } from '../contracts/decoder.ts';
 import type { ImageEngine } from '../contracts/engine.ts';
 import type { MediaStore } from '../contracts/media.ts';
@@ -26,6 +27,17 @@ export const previewProfiles = {
   },
 } as const satisfies ProfileCatalog;
 
+/** SVG is not in the default `upload.formats`, and the rendering tests use it. */
+const withSvg = (
+  config: DeepPartial<ResizeConfig> = {},
+): DeepPartial<ResizeConfig> => ({
+  ...config,
+  upload: {
+    formats: [...defaultResizeConfig.upload.formats, 'svg'],
+    ...config.upload,
+  },
+});
+
 export async function profileWorld(
   opts: {
     body?: Buffer;
@@ -51,7 +63,7 @@ export async function profileWorld(
       pipelines?: Record<string, Pipeline>;
     } = {},
   ) =>
-    createResizer(changes.config ?? opts.config ?? {}, {
+    createResizer(withSvg(changes.config ?? opts.config), {
       profiles,
       storage: files.storage,
       media,

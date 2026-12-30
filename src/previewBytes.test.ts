@@ -23,6 +23,7 @@ import type { ProfileGeometry } from './types.d.ts';
 sharp.concurrency(1); // AVIF bytes depend on the thread count; a test file has its own process
 
 const config = makeImageConfig({
+  upload: { formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'] },
   animated: true,
   encode: {
     formats: {

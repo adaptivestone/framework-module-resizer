@@ -193,7 +193,7 @@ The module writes to the database, not to your object: reload the document after
 
 A refused file throws a `ResizeOriginalError`. With `retryable: false` the file is bad: refuse it. With `true` there is no verdict: try again.
 
-**SVG** is an input format only. Its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused.
+**SVG** is accepted only when `upload.formats` lists `'svg'`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -330,8 +330,8 @@ The image settings. All are optional. An unknown key is refused, except inside `
 | Key | Default | Meaning |
 |---|---|---|
 | `upload.maxBytes` | `26214400` (25 MiB) | Largest upload. `limits.sourceBytes` applies too |
-| `upload.formats` | `['jpeg', 'png', 'webp', 'avif', 'gif', 'svg']` | Accepted input formats |
-| `upload.verify` | `'none'` | `'decode'`: also decode the first frame before the file is stored. It finds most damaged files at upload and costs one decode |
+| `upload.formats` | `['jpeg', 'png', 'webp', 'avif', 'gif']` | Accepted input formats. Add `'svg'` to accept [SVG](#stored-originals-svg-and-namespace) |
+| `upload.verify` | `'decode'` | Decode the first frame before the file is stored. It finds most damaged files at upload. The API process pays for it: a 12-megapixel JPEG takes about 20 ms, an AVIF about 300 ms and 300 MB of memory. `'none'` reads only the header |
 | `animated` | `false` | `true`: WebP and GIF previews keep their frames, on pipelines without steps |
 | `encode.formats` | see below | Sharp's options per output format. Setting it replaces the whole map |
 | `encode.sharpen` | `{ cover: true, inside: false }` | Sharpen after a resize, per profile mode. `false`: never |

@@ -495,7 +495,11 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   [
     'RESIZE_ORIGINAL_SVG_PUBLIC',
     false,
-    () => upload(svg(' width="4" height="4"'), { visibility: 'public' }),
+    () =>
+      upload(svg(' width="4" height="4"'), {
+        visibility: 'public',
+        config: { upload: { formats: ['svg'] } },
+      }),
   ],
   [
     'RESIZE_ORIGINAL_TOO_MANY_PIXELS',

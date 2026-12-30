@@ -66,7 +66,6 @@ describe('getResizeConfig', () => {
       'webp',
       'avif',
       'gif',
-      'svg',
     ]);
     // The core config holds image settings only. Storage and the queue are the host's choice:
     // no defaults (no queue = inline only).
@@ -243,9 +242,9 @@ describe('config split: core validation vs framework loading', () => {
     assert.doesNotThrow(() => validateResizeConfig(makeImageConfig()));
   });
 
-  test('upload.verify defaults to none and rejects anything else', () => {
-    assert.equal(defaultResizeConfig.upload.verify, 'none');
-    assert.equal(makeResizeConfig().upload.verify, 'none');
+  test('upload.verify defaults to decode and rejects anything else', () => {
+    assert.equal(defaultResizeConfig.upload.verify, 'decode');
+    assert.equal(makeResizeConfig().upload.verify, 'decode');
     assert.equal(
       makeResizeConfig({ upload: { maxBytes: 8 } }).upload.verify,
       'decode',

@@ -243,7 +243,8 @@ them, so keep them short.
   keep replacing each other's previews. Deploy the worker before the API requests a new pipeline.
 - Save the whole `original`, including `sourceRevision`, each time it is replaced. Upload to a new
   object, never over the old one.
-- Keep originals private. SVG originals must be private, and the module does not clean their markup.
+- Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`. SVG originals must be
+  private, and the module does not clean their markup.
 - Build a `storageRef` only from your own records, never from client input. It could publish
   previews of another user's file.
 - Never adopt a preview's own file as an original. Copy it to a new key first.
@@ -282,7 +283,7 @@ them, so keep them short.
 | `RESIZE_DUPLICATE_RESIZER` | import the one instance, or call `getResizer(name)` |
 | `RESIZE_PIPELINE_UNKNOWN` | register the pipeline in `src/resizer.ts` and deploy the worker |
 | `RESIZE_PEER_MISSING`, or `ERR_MODULE_NOT_FOUND` for `@aws-sdk/…` | install the package from step 1 |
-| `RESIZE_SOURCE_DAMAGED` | the file is broken: replace the original. `upload.verify: 'decode'` finds this at upload |
+| `RESIZE_SOURCE_DAMAGED` | the file is broken: replace the original. The check at upload finds most such files, unless `upload.verify` is `'none'` |
 | `unavailable`, reason `no-original` | save the whole `original`, and check step 5 |
 | `unavailable`, reason `projection` | select `...resizeMediaPaths`, and check that `original.sourceRevision` is stored |
 | previews never appear, tasks stay `pending` | start a worker for that queue |

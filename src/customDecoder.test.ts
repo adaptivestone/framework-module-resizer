@@ -166,6 +166,7 @@ test('host decoders take precedence over the built-in decoder for supported form
     .toBuffer();
   const world = await profileWorld({
     body: png,
+    config: { upload: { verify: 'none' } },
     decoders: [
       {
         formats: ['png'],

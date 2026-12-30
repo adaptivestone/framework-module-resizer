@@ -58,7 +58,6 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
     'webp',
     'avif',
     'gif',
-    'svg',
   ]);
   assert.equal(resolved.mediaModelName, 'File');
   assert.equal(resolved.queue, undefined); // The default lane is chosen by the factory.

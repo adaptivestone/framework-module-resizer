@@ -402,6 +402,7 @@ test('when every decode of a task fails, it is retried if one of them can succee
       queue,
       decoders: [new Failing()],
       config: {
+        upload: { verify: 'none' },
         animated: true,
         limits: { previewMemoryBytes: MOVING_BYTES },
       },

@@ -1257,7 +1257,6 @@ describe('Resizer registry', () => {
       'webp',
       'avif',
       'gif',
-      'svg',
     ]);
   });
 

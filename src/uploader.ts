@@ -1,5 +1,5 @@
-// Stores an original as uploaded. The decoders measure it (format, size, frames) to check the
-// upload rules, and with `upload.verify: 'decode'` decode it once; the bytes go to storage unchanged.
+// Stores an original as uploaded. The decoders measure it (format, size, frames) to check the upload
+// rules, and decode it once unless `upload.verify` is 'none'; the bytes go to storage unchanged.
 // It also measures an object already in storage, and always decodes it once, so a host can put what
 // it holds on the module without uploading it again. It needs only the storage, the decoders and the
 // image config; it creates no media, queues no work and logs nothing. Each upload and each adoption

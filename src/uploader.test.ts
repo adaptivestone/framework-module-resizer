@@ -232,7 +232,7 @@ test('uploadOriginal on a Resizer stores the original and queues nothing', async
     resetAppInstance();
   });
   setAppInstance({
-    getConfig: () => makeResizeConfig(),
+    getConfig: () => makeResizeConfig({ upload: { formats: ['svg'] } }),
     getModel: () => ({}),
     logger: { info() {}, warn() {}, error() {} },
   } as never);
@@ -864,7 +864,7 @@ describe('uploadOriginal', () => {
       [
         'a public SVG',
         { body: smallSvg, visibility: 'public' },
-        {},
+        { formats: ['svg'] },
         'RESIZE_ORIGINAL_SVG_PUBLIC',
         /SVG originals must be stored privately/,
       ],
@@ -908,8 +908,10 @@ describe('uploadOriginal', () => {
     );
   });
 
-  test("upload.verify is 'none' by default, and then a cut JPEG is stored", async () => {
-    const { uploader, files } = world();
+  test("with upload.verify 'none' a cut JPEG is stored", async () => {
+    const { uploader, files } = world({
+      config: { upload: { verify: 'none' } },
+    });
     await uploader.upload({ body: cutJpeg });
     assert.deepEqual([...files.values()], [cutJpeg]);
   });
@@ -1087,7 +1089,9 @@ describe('uploadOriginal — accept', () => {
   });
 
   test('the minimums count the upright size the Original records', async () => {
-    const { uploader } = world();
+    const { uploader } = world({
+      config: { upload: { formats: ['jpeg', 'svg'] } },
+    });
     await assert.rejects(
       uploader.upload({ body: orientedJpeg, accept: { minWidth: 30 } }),
       { message: /20x40 is under accept\.minWidth \(30\)/ },
@@ -1463,7 +1467,9 @@ describe('adoptOriginal', () => {
       [smallSvg, 'private'],
     ] as const) {
       const namespace = 'avatars';
-      const stored = await uploader().upload({ body, visibility, namespace });
+      const stored = await uploader({
+        upload: { formats: ['png', 'svg'] },
+      }).upload({ body, visibility, namespace });
       const { path } = stored.storageRef as { path: string };
       assert.deepEqual(stored.storageRef, { path, visibility, namespace });
       const adopted = await uploader().adopt(stored);
@@ -1537,4 +1543,15 @@ test('each upload and each adoption is timed with its outcome; only an upload co
       `${kind} ${value}`,
     );
   }
+});
+
+test('the default settings refuse a cut file and an SVG', async () => {
+  const { uploader, uploads } = world();
+  for (const [body, code] of [
+    [cutJpeg, 'RESIZE_ORIGINAL_DAMAGED'],
+    [svg('width="10" height="10"'), 'RESIZE_ORIGINAL_FORMAT_DISABLED'],
+  ] as const) {
+    await assert.rejects(uploader.upload({ body }), { code });
+  }
+  assert.equal(uploads.length, 0);
 });
