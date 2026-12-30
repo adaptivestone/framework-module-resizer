@@ -440,6 +440,10 @@ export class Uploader {
         ...(opts.namespace === undefined ? {} : { namespace: opts.namespace }),
       });
     } catch (cause) {
+      // A package the storage needs is missing: a setup error, which stays itself.
+      if (isModuleError(cause) && cause.code === 'RESIZE_PEER_MISSING') {
+        throw cause;
+      }
       // A driver's final refusal (an invalid namespace, no private bucket) fails the same upload the
       // same way, so it stays final here; any other failure gives no verdict on the upload.
       throw new ResizeStorageError(

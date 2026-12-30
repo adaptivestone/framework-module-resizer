@@ -37,7 +37,8 @@ Readers get only stored previews, never the original.
    files.
 
 3. **Declare the profiles** in `src/resizer.ts`. This file has one construction call and can be
-   imported anywhere, also before `Server.init()`:
+   imported anywhere, also before `Server.init()`: the config is read and the drivers are built by
+   the first call of a method.
 
    ```ts
    import { FrameworkResizer } from '@adaptivestone/framework-module-resize/framework.js';
@@ -100,8 +101,8 @@ Readers get only stored previews, never the original.
    `npm run gen` first.
 
 7. **Check at boot.** Call `await resizer.verify()` after `Server.init()`. A wrong config, model or
-   index then stops the deploy. It does not contact S3 or SQS, or run pipeline steps. `read` and `url`
-   need a Resizer that is ready, and `verify()` makes it ready.
+   index, or a missing AWS package, then stops the deploy. It does not contact S3 or SQS, or run
+   pipeline steps. Without it the same errors come from the first call that meets them.
 
 8. **Run the worker** as its own process: `npm run cli ResizeWorker`. It consumes the queue `default`.
    Name others with `-- --queue=default --queue=bulk`.
@@ -276,14 +277,13 @@ waits for them, so keep them short.
 | `RESIZE_CONFIG_STORAGE_MISSING` | add `storage` to the config file |
 | `RESIZE_CONFIG_FORMATS_INVALID` | use `jpeg`, `webp` or `avif`, or add the format to `encode.formats` |
 | `RESIZE_APP_NOT_INITIALIZED` | create the framework's `Server` before the first call. In a test, use `setAppInstance` from `@adaptivestone/framework/helpers/appInstance.js` |
-| `RESIZE_NOT_READY` | call `await resizer.verify()` or `await resizer.ready()` before `read`, `url` or `resizer.storage` |
 | `RESIZE_MONGO_INDEX_MISSING` | run the migration of step 6 |
 | `RESIZE_MONGO_MODEL_MISSING` | scaffold `src/models/ResizeTask.ts`. SQS also needs the framework's `Lock` model |
 | `RESIZE_MONGO_NOT_CONNECTED` | call `verify()` after the database is connected |
 | `RESIZE_NO_RESIZER` at worker start | `src/commands/ResizeWorker.ts` must import `../resizer.ts` |
 | `RESIZE_DUPLICATE_RESIZER` | import the one instance, or call `getResizer(name)` |
 | `RESIZE_PIPELINE_UNKNOWN` | register the pipeline in `src/resizer.ts` and deploy the worker |
-| `RESIZE_PEER_MISSING`, or `ERR_MODULE_NOT_FOUND` for `@aws-sdk/…` | install the package from step 1 |
+| `RESIZE_PEER_MISSING` | install the package from step 1 |
 | `RESIZE_SOURCE_DAMAGED` | the file is broken: replace the original. The check at upload finds most such files, unless `upload.verify` is `'none'` |
 | `unavailable`, reason `no-original` | save the whole `original`, and check step 5 |
 | `unavailable`, reason `projection` | select `...resizeMediaPaths`, and check that `original.sourceRevision` is stored |

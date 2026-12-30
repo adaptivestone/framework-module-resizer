@@ -218,7 +218,7 @@ test("a queue named '__proto__' is served like any other name", async (t) => {
       logger: silentLogger,
     },
   );
-  await resizer.ready();
+  // No ready() before it: the getter builds the task queue.
   assert.strictEqual(resizer.tasks, fake.built[0].built[0]);
   assert.deepEqual(fake.built[0].taskQueueCalls[0].queues, [
     'default',
@@ -237,7 +237,6 @@ test("database queues get no lock store; SQS queues are one task queue with the 
     { ...base, queues: { default: { driver: 'database' } } },
     { drivers: drivers(), logger: silentLogger },
   );
-  await single.ready();
   assert.ok(single.tasks instanceof MemoryTaskQueue);
   assert.equal(single.locks, undefined);
 
@@ -271,7 +270,6 @@ test("database queues get no lock store; SQS queues are one task queue with the 
     tasks: new PlainTaskQueue(),
     logger: silentLogger,
   });
-  await given.ready();
   assert.strictEqual(given.locks, fake.built[2].locks);
   const gated = buildLazyResizer(base, {
     name: 'gated',
@@ -279,7 +277,6 @@ test("database queues get no lock store; SQS queues are one task queue with the 
     tasks: new MemoryTaskQueue(),
     logger: silentLogger,
   });
-  await gated.ready();
   assert.equal(gated.locks, undefined);
 });
 
@@ -652,8 +649,52 @@ test('a host driver under a built-in name wins', async () => {
     },
     { drivers: { storage: { local: memory } }, media: fakeMedia() },
   );
-  await resizer.ready();
   assert.strictEqual(resizer.storage, memory.built[0]);
+});
+
+test('a storage driver whose fromConfig returns a promise is RESIZE_DRIVER_INVALID, and says so', async () => {
+  const resizer = buildLazyResizer(
+    { storage: { driver: 'slow' } },
+    {
+      drivers: {
+        storage: {
+          slow: { fromConfig: (async () => memoryStorage().storage) as never },
+        },
+      },
+      media: fakeMedia(),
+    },
+  );
+  const promised = fails(
+    ResizeSetupError,
+    'RESIZE_DRIVER_INVALID',
+    `\`drivers.storage.slow\` (\`storage\` in ${WHERE}): fromConfig returned a promise — it must return the storage itself`,
+  );
+  assert.throws(() => resizer.storage, promised);
+  await assert.rejects(resizer.ready(), promised);
+});
+
+test('`storage` given as a function is called once, on first use', async () => {
+  const { storage } = memoryStorage();
+  let calls = 0;
+  const build = () => {
+    calls += 1;
+    return storage;
+  };
+  const lazy = buildLazyResizer(
+    {},
+    { storage: build, media: fakeMedia(), profiles, logger: silentLogger },
+  );
+  assert.equal(calls, 0);
+  assert.equal(lazy.read({ id: 'm1' }, ['thumb'])[0].status, 'unavailable');
+  assert.strictEqual(lazy.storage, storage);
+  assert.equal(calls, 1);
+  resetResizerForTests();
+  const verified = await createResizer(
+    {},
+    { storage: build, media: fakeMedia(), logger: silentLogger },
+  );
+  assert.strictEqual(verified.storage, storage);
+  assert.equal(calls, 2);
 });
 
 test('without a database section or media, first use is RESIZE_MEDIA_REQUIRED naming the config', async () => {
@@ -791,7 +832,7 @@ test('a metrics option reaches the Resizer; without one it is a LogMetrics on it
   assert.ok(plain.metrics instanceof LogMetrics);
 });
 
-test('configuredOptions: `parts` gives media (and locks beside a task queue in code) at once; shareQueues keeps the task queue in the registry', async () => {
+test('configuredOptions: media (and locks beside a task queue in code) are readable at once; shareQueues keeps the task queue in the registry', async () => {
   const parts = fakeDatabaseParts();
   const drivers = { storage: { memory: memoryStorageDriver() } };
   const process: ProcessSections = {
@@ -805,7 +846,6 @@ test('configuredOptions: `parts` gives media (and locks beside a task queue in c
     own: () => ({ image: {}, storage: { driver: 'memory' } }),
     process: () => process,
     database: () => parts,
-    parts,
     where: { own: 'the own file', process: 'the shared file' },
     storageAdvice: 'or pass `storage` to the test',
   });
@@ -841,10 +881,10 @@ test('configuredOptions: `parts` gives media (and locks beside a task queue in c
   assert.strictEqual(a.tasks, c.tasks);
   assert.equal(parts.built.length, 1);
   assert.deepEqual(parts.taskQueueCalls[0].queues, ['default', 'bulk']);
-  const notShared = async (): Promise<never> => {
+  const notShared = (): never => {
     throw new Error('not shared');
   };
-  assert.strictEqual(await sharedPart('test', notShared), a.tasks);
+  assert.strictEqual(sharedPart('test', notShared), a.tasks);
   // Without shareQueues, each Resizer keeps its own task queue.
   const d = new Resizer(
     configuredOptions(source(), { name: 'd', drivers, logger: silentLogger }),

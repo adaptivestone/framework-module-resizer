@@ -12,6 +12,7 @@ import type {
 import type { ResizeStorage } from '../contracts/storage.ts';
 import { LocalFsStorage } from '../drivers/fs.ts';
 import { S3Storage } from '../drivers/s3.ts';
+import { buildLazyResizer } from '../factory/createResizer.ts';
 import type { ResizerConfig } from '../factory/types.ts';
 import { FrameworkResizer } from '../framework/resizer.ts';
 import { Resizer } from '../resizer.ts';
@@ -146,6 +147,10 @@ export const memoryStorage: StorageDriver<{ driver: 'memory' }> = {
 export const allDrivers: DriverRegistry = {
   storage: { memory: memoryStorage, memoryClass: MemoryStorageDriver },
 };
+export const asyncStorage: StorageDriver<{ driver: 'memory' }> = {
+  // @ts-expect-error fromConfig returns the storage itself, never a promise
+  fromConfig: async () => storage,
+};
 export const queueDrivers: DriverRegistry = {
   // @ts-expect-error `drivers` holds storage drivers only
   queue: { redis: memoryStorage },
@@ -197,6 +202,24 @@ export function frameworkResizers(): Resizer[] {
       },
     }),
     new FrameworkResizer({ config: { ...ownFile, queue: 'bulk' } }),
+    // A storage built in code is an object or a synchronous function, called on first use.
+    new FrameworkResizer({
+      storage: () => new S3Storage({ bucketPublic: 'cdn' }),
+    }),
+    buildLazyResizer(
+      {},
+      { storage: () => new S3Storage({ bucketPublic: 'b' }) },
+    ),
+    new Resizer({ storage: () => storage, media: () => media }),
+    new FrameworkResizer({
+      // @ts-expect-error a part is built synchronously: no promise
+      storage: async () => new S3Storage({ bucketPublic: 'cdn' }),
+    }),
+    new Resizer({
+      storage,
+      // @ts-expect-error a part is built synchronously: no promise
+      media: async () => media,
+    }),
     new FrameworkResizer({
       drivers: { storage: { memory: MemoryStorageDriver } },
       config: {

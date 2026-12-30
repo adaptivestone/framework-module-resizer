@@ -19,16 +19,13 @@ export interface DriverContext {
 }
 
 /**
- * Builds the storage from the config's `storage` section. `S` is its section type; the default
- * holds every concrete driver.
+ * Builds the storage from the config's `storage` section, synchronously: it connects on first
+ * use. `S` is its section type; the default holds every concrete driver.
  */
 export interface StorageDriver<
   S extends { driver: string } = { driver: string },
 > {
-  fromConfig(
-    section: S,
-    ctx: DriverContext,
-  ): ResizeStorage | Promise<ResizeStorage>;
+  fromConfig(section: S, ctx: DriverContext): ResizeStorage;
 }
 
 /** The parts on one database: the media store, and what shares its connection. */

@@ -132,7 +132,7 @@ A name has letters, digits, `_` and `-`. Both modes keep the proportions. A 100�
 | `ensure(id, names, options?)` | Makes the missing previews: in the queue when the Resizer has one, else inline. Choose with `{ mode: 'inline' }` or `{ mode: 'queue', queue? }` |
 | `readAndQueue(media, names, queue?)` | `read()`, and queues what is missing. Returns the report of `ensure()` with the rows of `read()` in `view` |
 
-`names` is one name or a list. An unknown name throws `RESIZE_SIZE_INVALID`. `read()` and `url()` need a ready Resizer: call `await resizer.verify()` or `await resizer.ready()` first.
+`names` is one name or a list. An unknown name throws `RESIZE_SIZE_INVALID`. No call needs another before it: the Resizer reads its config and builds its drivers on the first call, and a wrong config throws from that call.
 
 `read()` returns one row per profile and format, with `profile`, `format` and `status`:
 
@@ -309,7 +309,7 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | `name` | `'default'` | One per Resizer; elsewhere call `getResizer(name)`. Stored with every preview: do not change it later |
 | `pipelines` | `{ default: {} }` | See **Pipelines** in the [Config reference](#config-reference) |
 | `hooks` | | See [Hooks](#hooks) |
-| `storage`, `media`, `locks` | from the config | Your own [drivers](#drivers) |
+| `storage`, `media`, `locks` | from the config | Your own [drivers](#drivers). `storage` can be a function that builds it on first use: `storage: () => new S3Storage({ … })` |
 | `tasks` | from the config | Your own task queue. `false`: inline only; for `new Resizer()` leave it out |
 | `drivers` | | Your storage drivers [by name](#drivers-by-name). Not for `new Resizer()` |
 | `decoders` | | More [input formats](./docs/render.md#a-decoder-of-your-own) |
@@ -320,7 +320,7 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | `config` | | The config in code. For `new Resizer()` only the image settings; for `createResizer()` it is the first argument |
 | `configName` | `'resize'` | `FrameworkResizer` only: the config file to read |
 
-Pass the same `pipelines` and `decoders` in every process, the API and the worker. `new Resizer()` has no config sections: it needs `storage` and `media`, each an object or a function that builds it on first use.
+Pass the same `pipelines` and `decoders` in every process, the API and the worker. `new Resizer()` has no config sections: it needs `storage` and `media`. Each of its drivers is an object, or a synchronous function that builds it on first use. A function that returns a promise is refused with `RESIZE_DRIVER_INVALID`: build the driver at once and let it connect on its first call.
 
 ## Config reference
 
@@ -478,7 +478,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID` | — | See `RESIZE_CONFIG_UPLOAD_INVALID`. |
 | `RESIZE_DECODER_INVALID` | `true` | An entry of `decoders` is not a decoder, or it returned a wrong result → fix the decoder |
 | `RESIZE_DECODER_MISSING` | `true` | No decoder in this process reads the stored format → pass the same `decoders` in the API and the worker, or fix `original.format` |
-| `RESIZE_DRIVER_INVALID` | — | A storage driver in `drivers` has no `fromConfig`, or it built something that is not a storage, or `drivers` has another key than `storage` → fix what the message names |
+| `RESIZE_DRIVER_INVALID` | — | A storage driver in `drivers` has no `fromConfig`, or it built something that is not a storage, or `drivers` has another key than `storage`, or a function that builds a driver returned a promise → fix what the message names |
 | `RESIZE_DUPLICATE_RESIZER` | — | `a Resizer named '…' already exists` → construct each name once and use `getResizer(name)` elsewhere. In a test runner see [Tests that evaluate `src/resizer.ts` twice](#tests-that-evaluate-srcresizerts-twice) |
 | `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | The engine cannot write a format of a profile → use another format |
 | `RESIZE_ENGINE_INVALID` | `true` | The image engine is incomplete or returned a wrong result → fix the engine |
@@ -514,7 +514,6 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_MONGO_MODEL_REQUIRED` | — | A Mongo driver needs exactly one of `model` and `getModel` → pass one |
 | `RESIZE_MONGO_NOT_CONNECTED` | — | The database connection is closed or did not open → call `verify()` after it opens |
 | `RESIZE_NAME_INVALID` | — | `name` is not a non-empty string → fix it or leave it out |
-| `RESIZE_NOT_READY` | — | A synchronous call (`read`, `url`, `resizer.storage`) came before the Resizer was ready → `await resizer.verify()` at boot |
 | `RESIZE_NO_ORIGINAL` | `false` | The document has no original → upload it first |
 | `RESIZE_NO_RESIZER` | `true` | No Resizer of that name in this process → import `src/resizer.ts`. For the worker, delete `src/commands/ResizeWorker.ts` and scaffold it again |
 | `RESIZE_ORIGINAL_BODY_INVALID` | `false` | `body` is not a `Buffer` or `Uint8Array` → pass the bytes |
@@ -649,6 +648,7 @@ export default bootHttp;
 - It reads and writes only these two buckets.
 - The key of an adopted object must not have control characters, a leading `/`, an empty part (`a//b`), or a `.` or `..` part.
 - In a bucket with versioning a delete keeps the old version: add a lifecycle rule.
+- The AWS package is loaded by the first call that sends something, and `verify()` checks that it is installed. `publicUrl()` needs none.
 
 ### MongoDB
 
@@ -677,6 +677,7 @@ const tasks = new SqsTaskQueue({
 - The module itself sends dead tasks to `deadLetterQueueUrl`. If the queue also has a redrive policy, set its `maxReceiveCount` above `maxAttempts`.
 - The API needs `sqs:SendMessage`. The worker needs `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility` and `sqs:DeleteMessage`, and `sqs:SendMessage` on the dead-letter queue.
 - Use a separate SQS queue for each environment and for each group of workers. A worker gives back a task of a Resizer that it does not know, and the task is dead after `maxAttempts` deliveries, which takes only seconds.
+- `verify()` checks that the AWS package is installed.
 
 ### Drivers by name
 
@@ -704,7 +705,8 @@ export default {
 
 - `drivers` holds storage drivers only. Pass a task queue of your own as `tasks` and a media store as `media`.
 - A driver is a class or an object with `fromConfig(section, context)`. One under a built-in name replaces the built-in driver.
-- `context` has `logger` and `where`, the name of the config for your messages. `fromConfig` must not wait for the network. Check the connection in the part's `verify()`.
+- `context` has `logger` and `where`, the name of the config for your messages.
+- `fromConfig` is synchronous: it returns the storage, never a promise. Connect on the first call, and check what must exist in the storage's `verify()`.
 
 ### Deleting files
 

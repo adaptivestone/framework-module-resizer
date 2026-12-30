@@ -254,7 +254,7 @@ describe('Resizer constructor — driver wiring', () => {
 describe('drivers given as functions', () => {
   const silent = { info() {}, warn() {}, error() {} };
 
-  test('are called once, on first use, sync or async — even under concurrent calls', async () => {
+  test('each is called once, on its first use, and no other part with it', async () => {
     const storage = fakeStorage();
     const media = fakeMedia();
     const locks = memoryLocks();
@@ -266,7 +266,7 @@ describe('drivers given as functions', () => {
         calls.push('storage');
         return storage;
       },
-      media: async () => {
+      media: () => {
         calls.push('media');
         return media;
       },
@@ -274,76 +274,91 @@ describe('drivers given as functions', () => {
         calls.push('locks');
         return locks;
       },
-      tasks: async () => {
+      tasks: () => {
         calls.push('tasks');
         return tasks;
       },
     });
     assert.deepEqual(calls, []);
-    for (const part of ['storage', 'media', 'locks', 'tasks'] as const) {
-      assert.throws(
-        () => r[part],
-        (err: unknown) =>
-          err instanceof ResizeSetupError &&
-          err.code === 'RESIZE_NOT_READY' &&
-          err.message.includes(part),
-      );
-    }
+    // A getter builds its own part only, with no ready() before it.
+    assert.equal(r.storage, storage);
+    assert.deepEqual(calls, ['storage']);
+    assert.equal(r.tasks, tasks);
+    assert.deepEqual(calls, ['storage', 'tasks']);
     await Promise.all([r.ready(), r.ready(), r.verify()]);
     assert.deepEqual(calls.sort(), ['locks', 'media', 'storage', 'tasks']);
-    assert.equal(r.storage, storage);
     assert.equal(r.media, media);
     assert.equal(r.locks, locks);
-    assert.equal(r.tasks, tasks);
     await r.ready();
     assert.equal(calls.length, 4);
   });
 
-  test('a part given as an object is usable while another is still loading', () => {
+  test('read() and url() work directly after construction, with every part a function', () => {
+    const r = new Resizer({
+      profiles,
+      logger: silent,
+      storage: () => fakeStorage(),
+      media: () => fakeMedia(),
+      locks: () => memoryLocks(),
+      tasks: () => new PlainTaskQueue(),
+      queueName: () => 'bulk',
+    });
+    assert.equal(r.read(source(), ['card'])[0].status, 'missing');
+    assert.equal(r.url(source(), 'card'), undefined);
+    assert.equal(r.queueName, 'bulk');
+  });
+
+  test('a part given as an object is usable when another cannot be built', () => {
     const media = fakeMedia();
     const r = new Resizer({
       logger: silent,
-      storage: async () => fakeStorage(),
+      storage: () => {
+        throw new Error('no storage yet');
+      },
       media,
     });
     assert.equal(r.media, media);
-    assert.equal(r.locks, undefined); // not given: inline only, nothing to wait for
+    assert.equal(r.locks, undefined); // not given: inline only
     assert.equal(r.tasks, undefined);
-    assert.throws(() => r.storage, /has not loaded `storage`/);
+    assert.throws(() => r.storage, /no storage yet/);
   });
 
-  test('a failed load rejects, and the next call tries again', async () => {
+  test('a failed build throws from the first use, and the next use tries again', async () => {
     let attempts = 0;
     const storage = fakeStorage();
     const r = new Resizer({
+      profiles,
       logger: silent,
       media: fakeMedia(),
-      storage: async () => {
+      storage: () => {
         attempts += 1;
-        if (attempts === 1) {
-          throw new Error('optional peer missing');
+        if (attempts < 3) {
+          throw new Error('not configured yet');
         }
         return storage;
       },
     });
-    await assert.rejects(() => r.verify(), /optional peer missing/);
+    assert.throws(() => r.read(source(), ['card']), /not configured yet/);
+    await assert.rejects(() => r.verify(), /not configured yet/);
     await r.ready();
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 3);
     assert.equal(r.storage, storage);
+    assert.equal(r.read(source(), ['card'])[0].status, 'missing');
+    assert.equal(attempts, 3);
   });
 
-  test('a part that loaded is kept when a sibling fails; only the failed part is retried', async () => {
+  test('a part that was built is kept when a sibling fails; only the failed part is retried', async () => {
     let storageCalls = 0;
     let mediaCalls = 0;
     const storage = fakeStorage();
     const media = fakeMedia();
     const r = new Resizer({
       logger: silent,
-      storage: async () => {
+      storage: () => {
         storageCalls += 1;
         return storage;
       },
-      media: async () => {
+      media: () => {
         mediaCalls += 1;
         if (mediaCalls === 1) {
           throw new Error('db not up');
@@ -352,7 +367,6 @@ describe('drivers given as functions', () => {
       },
     });
     await assert.rejects(() => r.ready(), /db not up/);
-    // Concurrent calls after the failure share one retry of the failed part.
     await Promise.all([r.ready(), r.ready()]);
     await r.ready();
     assert.equal(storageCalls, 1);
@@ -383,51 +397,71 @@ describe('drivers given as functions', () => {
     assert.equal(reads, 2);
   });
 
-  test('a failed lazy task queue stays not ready until it loads', async () => {
+  test('a task queue that cannot be built fails every use with its error until it builds', async () => {
     let taskCalls = 0;
     const tasks = new MemoryTaskQueue();
     const r = new Resizer({
+      profiles,
       logger: silent,
       storage: fakeStorage(),
       media: fakeMedia(),
       locks: memoryLocks(),
-      tasks: async () => {
+      tasks: () => {
         taskCalls += 1;
-        if (taskCalls === 1) {
-          throw new Error('queue not up');
+        if (taskCalls < 3) {
+          throw new Error('queue not configured');
         }
         return tasks;
       },
     });
-    await assert.rejects(() => r.ready(), /queue not up/);
-    assert.throws(
-      () => r.tasks,
-      (err: unknown) =>
-        err instanceof ResizeSetupError && err.code === 'RESIZE_NOT_READY',
-    );
+    await assert.rejects(() => r.ready(), /queue not configured/);
+    assert.throws(() => r.tasks, /queue not configured/);
     await r.ready();
     assert.equal(r.tasks, tasks);
-    assert.equal(taskCalls, 2);
+    assert.equal(taskCalls, 3);
   });
 
-  test('a loader that returns nothing for a required part is a setup error', async () => {
+  test('a lock store that cannot be built fails the call like any part, and is not logged as a queue failure', async () => {
+    const logged: unknown[] = [];
+    const log = (message: unknown) => {
+      logged.push(message);
+    };
+    const r = new Resizer({
+      profiles,
+      logger: { info: log, warn: log, error: log },
+      storage: fakeStorage(),
+      media: fakeMedia(),
+      tasks: new PlainTaskQueue(),
+      locks: () => {
+        throw new Error('no lock model');
+      },
+    });
+    await assert.rejects(r.ready(), /no lock model/);
+    assert.throws(() => r.read(source(), ['card']), /no lock model/);
+    assert.deepEqual(logged, []);
+  });
+
+  test('a function that returns nothing for a required part is a setup error, and is called again', async () => {
+    let calls = 0;
     const noStorage = new Resizer({
       name: 'a',
       logger: silent,
-      storage: () => undefined as never,
+      storage: () => {
+        calls += 1;
+        return undefined as never;
+      },
       media: fakeMedia(),
     });
-    await assert.rejects(
-      () => noStorage.ready(),
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_STORAGE_REQUIRED',
-    );
+    const storageRequired = (err: unknown) =>
+      err instanceof ResizeSetupError && err.code === 'RESIZE_STORAGE_REQUIRED';
+    await assert.rejects(() => noStorage.ready(), storageRequired);
+    assert.throws(() => noStorage.storage, storageRequired);
+    assert.equal(calls, 2);
     const noMedia = new Resizer({
       name: 'b',
       logger: silent,
       storage: fakeStorage(),
-      media: async () => null as never,
+      media: () => null as never,
     });
     await assert.rejects(
       () => noMedia.ready(),
@@ -436,19 +470,39 @@ describe('drivers given as functions', () => {
     );
   });
 
-  test('sync reads require ready, and lazy setup failures reject the call', async () => {
+  test('a function that returns a promise is RESIZE_DRIVER_INVALID, naming the part', async () => {
+    const r = new Resizer({
+      profiles,
+      logger: silent,
+      storage: (async () => fakeStorage()) as never,
+      media: fakeMedia(),
+      tasks: (async () => new MemoryTaskQueue()) as never,
+    });
+    const promised = (part: string) => (err: unknown) =>
+      err instanceof ResizeSetupError &&
+      err.code === 'RESIZE_DRIVER_INVALID' &&
+      err.retryable === false &&
+      err.message.includes(
+        `the \`${part}\` function of Resizer 'default' returned a promise`,
+      );
+    assert.throws(() => r.storage, promised('storage'));
+    assert.throws(() => r.tasks, promised('tasks'));
+    await assert.rejects(r.ready(), promised('tasks'));
+  });
+
+  test('a build failure throws from a sync read and rejects an async call, with its own code', async () => {
     const r = new Resizer({
       profiles,
       logger: silent,
       media: fakeMedia(),
-      storage: async () => {
+      storage: () => {
         throw new ResizeConfigError('no storage configured', {
           code: 'TEST_NO_STORAGE',
         });
       },
     });
     assert.throws(() => r.read(source(), ['card']), {
-      code: 'RESIZE_NOT_READY',
+      code: 'TEST_NO_STORAGE',
     });
     await assert.rejects(r.readAndQueue(source(), ['card']), {
       code: 'TEST_NO_STORAGE',
@@ -905,12 +959,7 @@ describe('coordination', () => {
       tasks: new MemoryTaskQueue(),
       coordination: { cooldownMs: 30_000, gateTtlMs: 90_000 },
     });
-    assert.throws(
-      () => taskCoordinationOf(r),
-      (e: unknown) =>
-        e instanceof ResizeSetupError && e.code === 'RESIZE_NOT_READY',
-    );
-    await r.ready();
+    // No ready() before it: the first use builds the services.
     const own = taskCoordinationOf(r);
     assert.equal(own.cooldownMs, 30_000);
     assert.equal(own.gateTtlMs, 90_000);
@@ -997,16 +1046,9 @@ describe('queueName', () => {
         return 'bulk';
       },
     });
-    assert.throws(
-      () => lazy.queueName,
-      (err: unknown) =>
-        err instanceof ResizeSetupError &&
-        err.code === 'RESIZE_NOT_READY' &&
-        /queueName/.test(err.message),
-    );
     assert.equal(calls, 0);
-    await lazy.ready();
     assert.equal(lazy.queueName, 'bulk');
+    assert.equal(calls, 1);
     await lazy.readAndQueue(cold, ['card']);
     await lazy.ready();
     assert.equal(calls, 1);
@@ -1197,16 +1239,16 @@ describe('Resizer registry', () => {
     assert.throws(() => getResizer('listings'), /no Resizer named 'listings'/);
   });
 
-  test('resetResizerForTests() forgets the shared parts', async () => {
+  test('resetResizerForTests() forgets the shared parts', () => {
     let builds = 0;
-    const build = async () => {
+    const build = () => {
       builds += 1;
       return builds;
     };
-    assert.equal(await sharedPart('k', build), 1);
-    assert.equal(await sharedPart('k', build), 1);
+    assert.equal(sharedPart('k', build), 1);
+    assert.equal(sharedPart('k', build), 1);
     resetResizerForTests();
-    assert.equal(await sharedPart('k', build), 2);
+    assert.equal(sharedPart('k', build), 2);
   });
 });
 

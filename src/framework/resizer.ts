@@ -15,8 +15,8 @@
 // - coordination: `coordination` in src/config/resize.ts, which the core validates;
 // - logger: the app's;
 // - metrics: a LogMetrics on that logger, whose open window is written on the app's `shutdown`.
-// Options win over the config files. Nothing is read from the app until first use, and the AWS
-// drivers (optional peers) are imported only when a queue or storage on them is used.
+// Options win over the config files. Every part is built on first use: nothing is read from the
+// app before, and an AWS package (an optional peer) is imported by the first call that needs it.
 
 import type { DriverRegistry } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
@@ -75,7 +75,8 @@ export interface FrameworkResizerOptions<
   // are built in; a host driver of the same name replaces one).
   drivers?: D;
   config?: ResizerConfig<D>; // an explicit config instead of reading `configName`
-  storage?: ResizeStorage; // default: built from the config's `storage`
+  // default: built from the config's `storage`; a function is called once, on first use
+  storage?: ResizeStorage | (() => ResizeStorage);
   media?: MediaStore; // default: FrameworkMediaStore over the config's `mediaModelName`
   // default: FrameworkLockStore (the framework's Lock model) beside a task queue that takes gate
   // locks (SQS); none beside the database queue or without a task queue
@@ -144,18 +145,17 @@ function frameworkSource(
   const source: ConfigSource = { configName, explicit: config !== undefined };
   const explicit =
     config === undefined ? undefined : resolveFrameworkConfig(config, source);
-  const parts = frameworkDatabase(
-    configName,
-    config as FrameworkResizeConfig | undefined,
-  );
   return {
     own: () => explicit ?? getResizeConfig(configName),
     process: () => {
       const { queues, coordination } = getProcessConfig();
       return { queues: [...queues.values()], coordination };
     },
-    database: () => parts,
-    parts,
+    database: () =>
+      frameworkDatabase(
+        configName,
+        config as FrameworkResizeConfig | undefined,
+      ),
     ...(explicit ? { eager: true as const } : {}),
     where: {
       own: sourceName(source),

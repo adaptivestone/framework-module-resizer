@@ -1,9 +1,9 @@
 // createResizer: a whole Resizer from one config object. The config holds the image settings
 // (merged over the package defaults) and the sections `storage`, `database`, `queue`, `queues` and
 // `coordination`; a section names its driver, a built-in one (src/factory/builtins.ts) or, for the
-// storage, one the host registers in `drivers`. The public factory verifies the complete instance.
-// configuredOptions turns any config source into Resizer options; the framework adapter passes it
-// a source over its config files.
+// storage, one the host registers in `drivers`. Every part is built synchronously on first use.
+// The public factory verifies the complete instance. configuredOptions turns any config source
+// into Resizer options; the framework adapter passes it a source over its config files.
 
 import type {
   DatabaseParts,
@@ -48,7 +48,8 @@ export interface CreateResizerOptions<
   // The host's storage drivers by name; each must have a fromConfig function. One under a built-in
   // name ('local', 's3') replaces that one.
   drivers?: D;
-  storage?: ResizeStorage; // default: built from the config's `storage`
+  // default: built from the config's `storage`; a function is called once, on first use
+  storage?: ResizeStorage | (() => ResizeStorage);
   media?: MediaStore; // default: the media store of the config's `database`
   // default: the lock store of the config's `database`, beside a task queue that takes gate locks
   locks?: LockStore;
@@ -75,13 +76,10 @@ export interface ProcessSections {
 export interface ConfigSource {
   own(): OwnSections;
   process(): ProcessSections; // read only when needed: the lane, or `coordination`
-  // The database parts, if any; called on first need.
-  database(): DatabaseParts | undefined | Promise<DatabaseParts | undefined>;
+  // The database parts, if any; called on first need, and kept.
+  database(): DatabaseParts | undefined;
   // own() can be read at construction: the image settings are merged and validated then.
   eager?: true;
-  // The database parts when they exist already: `media` (and `locks` beside a task queue in code)
-  // are then readable at once.
-  parts?: DatabaseParts;
   where: {
     own: string; // the Resizer's config, as messages name it
     process: string; // the config of `queues` and `coordination`, as messages name it
@@ -197,7 +195,8 @@ function splitConfig(value: unknown): Split {
  * The Resizer options of `source`, with `opts` winning over it. The host's drivers are checked
  * now (RESIZE_DRIVER_INVALID), before the Resizer claims its name. Each part is a function the
  * Resizer calls on first use: the storage through the driver its section names, the media store
- * and the locks from the database parts, the task queue from `queues`.
+ * and the locks from the database parts, the task queue from `queues`. A build that throws runs
+ * again on the next use.
  */
 export function configuredOptions(
   source: ConfigSource,
@@ -248,22 +247,17 @@ export function configuredOptions(
     return lane;
   };
 
-  // The database parts, built once; a failed build is built again on the next need.
-  let building: Promise<DatabaseParts | undefined> | undefined;
-  const databaseParts = (): Promise<DatabaseParts | undefined> => {
-    building ??= (async () =>
-      source.parts ?? (await source.database()))().catch((err: unknown) => {
-      building = undefined;
-      throw err;
-    });
-    return building;
+  let parts: DatabaseParts | undefined;
+  const databaseParts = (): DatabaseParts | undefined => {
+    parts ??= source.database();
+    return parts;
   };
-  const mediaOfParts = async (): Promise<MediaStore> => {
-    const parts = await databaseParts();
-    if (!parts) {
+  const mediaOfParts = (): MediaStore => {
+    const database = databaseParts();
+    if (!database) {
       throw mediaRequired(where.own);
     }
-    return parts.media;
+    return database.media;
   };
 
   // The task queue of `queues`, built once (in the process registry with `shareQueues`).
@@ -273,24 +267,20 @@ export function configuredOptions(
       logger: queueLogger ?? logger,
       database: databaseParts,
     });
-  let ownQueue: Promise<TaskQueue> | undefined;
-  const tasksPart = async (): Promise<TaskQueue | undefined> => {
+  let ownQueue: TaskQueue | undefined;
+  const tasksPart = (): TaskQueue | undefined => {
     if (!readLane().entry) {
       return undefined;
     }
     if (shareQueues) {
       return sharedPart(shareQueues, buildQueue);
     }
-    ownQueue ??= buildQueue().catch((err: unknown) => {
-      ownQueue = undefined;
-      throw err;
-    });
+    ownQueue ??= buildQueue();
     return ownQueue;
   };
-  const locksOf = async (
-    queue: TaskQueue | undefined,
-  ): Promise<LockStore | undefined> =>
-    queue && !queue.gatesByTask ? (await databaseParts())?.locks : undefined;
+  // A task queue that takes gate locks gets the database's lock store.
+  const locksOf = (queue: TaskQueue | undefined): LockStore | undefined =>
+    queue && !queue.gatesByTask ? databaseParts()?.locks : undefined;
 
   const imageOf = (own: OwnSections): ResizeConfigInput =>
     own.image as ResizeConfigInput;
@@ -303,16 +293,10 @@ export function configuredOptions(
       storage ??
       (() =>
         storageOf(readOwn().storage, drivers, ownCtx, source.storageAdvice)),
-    media: media ?? source.parts?.media ?? mediaOfParts,
+    media: media ?? mediaOfParts,
     locks:
       locks ??
-      (tasks === false
-        ? undefined
-        : tasks && source.parts
-          ? tasks.gatesByTask
-            ? undefined
-            : source.parts.locks
-          : async () => locksOf(tasks || (await tasksPart()))),
+      (tasks === false ? undefined : () => locksOf(tasks || tasksPart())),
     ...(tasks === false ? {} : { tasks: tasks ?? tasksPart }),
     // Only `undefined` takes the defaults: null and any other value go to the core, which
     // validates them.
@@ -384,12 +368,12 @@ function selected<T>(
 }
 
 /** The storage of `section` through its driver; no section is RESIZE_CONFIG_STORAGE_MISSING. */
-async function storageOf(
+function storageOf(
   section: unknown,
   drivers: Record<string, StorageDriver>,
   ctx: DriverContext,
   advice: string,
-): Promise<ResizeStorage> {
+): ResizeStorage {
   if (section === undefined) {
     throw new ResizeConfigError(
       `resize config: \`storage\` is missing — set storage: { driver: 'local', rootDir, publicBaseUrl } (or driver 's3') in ${ctx.where}, ${advice}`,
@@ -397,10 +381,12 @@ async function storageOf(
     );
   }
   const [name, driver] = selected(section, drivers, ctx.where);
-  const built: unknown = await driver.fromConfig(
-    section as { driver: string },
-    ctx,
-  );
+  const built: unknown = driver.fromConfig(section as { driver: string }, ctx);
+  if (typeof (built as { then?: unknown } | null)?.then === 'function') {
+    throw driverInvalid(
+      `\`drivers.storage.${name}\` (\`storage\` in ${ctx.where}): fromConfig returned a promise — it must return the storage itself: build it synchronously and let it connect on first use`,
+    );
+  }
   if (!hasMethods(built, ['upload', 'download', 'publicUrl'])) {
     throw driverInvalid(
       `\`drivers.storage.${name}\` (\`storage\` in ${ctx.where}) built something that is not a storage (upload, download and publicUrl)`,

@@ -62,4 +62,7 @@ export abstract class ResizeStorage {
    * through the Resizer's `cleanup` and `deleteMedia()`.
    */
   delete?(ref: StorageRef): Promise<void>;
+
+  /** Optional startup check: throw when the storage cannot work. It runs in the Resizer's verify(). */
+  verify?(): void | Promise<void>;
 }

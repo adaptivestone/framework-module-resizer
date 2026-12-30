@@ -33,14 +33,13 @@ import {
   processorOf,
   type Resizer,
   taskCoordinationOf,
-  tasksPartOf,
   verifyQueueOf,
   verifyServicesOf,
 } from './resizer.ts';
 import { timingOf } from './timing.ts';
 import type { ResizeLogger } from './types.d.ts';
 
-/** Run one task with `resizer`, once its parts and services are ready. */
+/** Run one task with `resizer`. */
 async function runTask(
   resizer: Resizer,
   task: LeasedTask,
@@ -48,7 +47,6 @@ async function runTask(
     | { signal: AbortSignal; stop?: AbortSignal; detached?: AbortSignal }
     | undefined,
 ): Promise<ProcessTaskResult> {
-  await resizer.ready();
   return processorOf(resizer).processTask(task, taskOpts);
 }
 
@@ -56,22 +54,22 @@ async function runTask(
  * Refuse to start when a Resizer of this process that the worker does not serve has one of
  * `consumed`, the consumed task queues that cannot filter claims: the worker would claim that
  * Resizer's tasks without running them. This is an early error only; the loop never runs such a
- * task either (see depsOf). Only the task queue part of each such Resizer is loaded, so a failure
- * of its other parts cannot hide it; a task queue that cannot be loaded fails startup too, since
+ * task either (see depsOf). Only the task queue part of each such Resizer is built, so a failure
+ * of its other parts cannot hide it; a task queue that cannot be built fails startup too, since
  * it may be one of these. Resizers constructed in other processes cannot be seen here.
  */
-async function refuseUnservedSharers(
+function refuseUnservedSharers(
   queue: string,
   consumed: Set<TaskQueue>,
   unserved: Resizer[],
-): Promise<void> {
+): void {
   const sharing: string[] = [];
   const unknown: string[] = [];
   let loadError: unknown;
   for (const resizer of unserved) {
     let tasks: TaskQueue | undefined;
     try {
-      tasks = await tasksPartOf(resizer);
+      tasks = resizer.tasks;
     } catch (err) {
       unknown.push(`'${resizer.name}'`);
       loadError ??= err;
@@ -296,7 +294,7 @@ export async function prepareServing(
     }
     names.add(name);
   }
-  // Drivers given as functions load now, so each Resizer's task queue is known.
+  // Every served Resizer builds its parts now, so a part that cannot be built stops the start.
   await Promise.all(resizers.map((resizer) => resizer.ready()));
   if (!resizers.some((resizer) => resizer.tasks)) {
     logNeverThrow(
@@ -315,14 +313,14 @@ export async function prepareServing(
     });
   }
   // A task queue that filters claims never hands this worker an unserved Resizer's task, so it may
-  // be shared. Only the others are compared; with none, no unserved Resizer's task queue is loaded.
+  // be shared. Only the others are compared; with none, no unserved Resizer's task queue is built.
   const unserved = registered.filter((resizer) => !resizers.includes(resizer));
   for (const { queue, carriers } of lanes) {
     const unfiltered = new Set(
       [...carriers].filter((carrier) => !carrier.claimFilters),
     );
     if (unfiltered.size > 0) {
-      await refuseUnservedSharers(queue, unfiltered, unserved);
+      refuseUnservedSharers(queue, unfiltered, unserved);
     }
   }
   // Fail before claiming anything: a bad config, queue or store (e.g. a wrong mediaModelName)
@@ -381,9 +379,6 @@ export async function prepareServing(
       );
       return;
     }
-    // A served Resizer was readied at startup, so this resolves at once; it is kept so the
-    // Processor is never read before ready().
-    await owner.ready();
     await processorOf(owner).notify(event, task, error);
   };
 

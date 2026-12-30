@@ -321,7 +321,7 @@ const WORDINGS: Wording[] = [
       const served = make({ tasks: new PlainTaskQueue() });
       make({
         name: 'other',
-        tasks: async () => {
+        tasks: () => {
           throw new Error('no load');
         },
       });

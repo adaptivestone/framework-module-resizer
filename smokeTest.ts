@@ -84,25 +84,27 @@ assert.equal(
 console.log('  ok  main entry: ' + expected.length + ' core exports, no driver leakage');
 console.log('  ok  Resizer has no runtime queue preparation API');
 
-// (b) optional AWS-backed subpaths must FAIL loudly (module-not-found naming the SDK).
+// (b) the AWS-backed subpaths load without their SDK: publicUrl needs none, and verify() and the
+// first call that sends something reject with RESIZE_PEER_MISSING naming the package.
+const { S3Storage } = await import(PKG + '/drivers/s3.js');
+const { SqsTaskQueue } = await import(PKG + '/drivers/sqs.js');
+const s3 = new S3Storage({ bucketPublic: 'cdn', region: 'eu-west-1' });
+const sqs = new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' });
+const ref = { bucket: 'cdn', key: 'a.webp' };
+assert.equal(s3.publicUrl(ref), 'https://cdn.s3.eu-west-1.amazonaws.com/a.webp');
 const optional = [
-  ['/drivers/sqs.js', '@aws-sdk/client-sqs'],
-  ['/drivers/s3.js', '@aws-sdk/client-s3'],
+  ['S3Storage verify()', () => s3.verify(), '@aws-sdk/client-s3'],
+  ['S3Storage download()', () => s3.download(ref), '@aws-sdk/client-s3'],
+  ['SqsTaskQueue verify()', () => sqs.verify(), '@aws-sdk/client-sqs'],
+  ['SqsTaskQueue claim()', () => sqs.claim('default', 1000), '@aws-sdk/client-sqs'],
 ];
-for (const [sub, sdk] of optional) {
-  let err = null;
-  try {
-    await import(PKG + sub);
-  } catch (e) {
-    err = e;
-  }
-  assert.ok(err, sub + ' should FAIL to import while its SDK is absent');
-  assert.equal(err.code, 'ERR_MODULE_NOT_FOUND', sub + ' wrong error code: ' + err.code);
-  assert.ok(
-    String(err.message).includes(sdk),
-    sub + ' error should name ' + sdk + ', got: ' + err.message,
-  );
-  console.log('  ok  ' + sub + ' fails loudly (missing ' + sdk + ')');
+for (const [what, call, sdk] of optional) {
+  await assert.rejects(call(), (err) => {
+    assert.equal(err.code, 'RESIZE_PEER_MISSING', what + ' wrong error code: ' + err.code);
+    assert.ok(err.message.includes(sdk), what + ' error should name ' + sdk + ', got: ' + err.message);
+    return true;
+  });
+  console.log('  ok  ' + what + ' names the missing ' + sdk);
 }
 
 // (c) always-safe subpaths import successfully.
@@ -189,7 +191,7 @@ const resizer = new mod.Resizer({
   },
 });
 assert.equal(resizer.name, 'default');
-await resizer.ready();
+assert.deepEqual(resizer.read({ id: 'm1' }, []), []); // no ready() before a read
 const mongo = await import(PKG + '/drivers/mongo.js');
 const fs = await import(PKG + '/drivers/fs.js');
 const drivers = await import(PKG + '/drivers.js');
@@ -223,7 +225,7 @@ new mongo.MongoLockStore({
 assert.equal(typeof mongo.mongoParts, 'function');
 assert.equal(typeof fs.LocalFsStorage.fromConfig, 'function');
 console.log('  ok  drivers/fs.js and drivers/mongo.js load without mongoose; custom drivers extend MediaStore and LockStore');
-// createResizer builds the local storage through its built-in driver, imported on first use.
+// createResizer builds the local storage through its built-in driver, on first use.
 const factory = await mod.createResizer(
   { storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
   { name: 'factory', media: new MemoryMedia(), logger: { info() {}, warn() {}, error() {} } },
@@ -445,6 +447,13 @@ const factoryConfig = {
   queues: { default: { driver: 'database' } },
 } satisfies ResizerConfig;
 const factoryOptions: CreateResizerOptions = { name: 'factory', media: plainMedia };
+// A storage in code is an object or a synchronous function, called on first use.
+const lazyStorage = (storage: ResizeStorage) => [
+  createResizer({}, { storage: () => storage, media: plainMedia }),
+  new FrameworkResizer({ storage: () => storage }),
+  // @ts-expect-error a part is built synchronously: no promise
+  new FrameworkResizer({ name: 'slow', storage: async () => storage }),
+];
 const viaFactory = (): Promise<Resizer> => createResizer(factoryConfig, factoryOptions);
 // Host drivers registered by name: their sections type-check through the registry generics.
 interface MemoryStorageSection { driver: 'memory'; prefix: string }
@@ -499,6 +508,7 @@ void [
   media,
   core,
   viaFactory,
+  lazyStorage,
   viaHostDrivers,
   otherQueueDriver,
   missingPrefix,
@@ -664,9 +674,9 @@ try {
     '  ok  installed declarations type-check without runtime preparation APIs',
   );
 
-  // (a) main entry imports + exposes the core exports, (b) optional subpaths fail loudly
-  // without their SDKs, (c) the always-safe subpaths import. Runs INSIDE the consumer so
-  // module resolution is the consumer's, exercising the real published resolution.
+  // (a) main entry imports + exposes the core exports, (b) the AWS subpaths load without their
+  // SDKs and name the package at first use, (c) the always-safe subpaths import. Runs INSIDE the
+  // consumer so module resolution is the consumer's, exercising the real published resolution.
   writeFileSync(join(consumer, 'checkCore.mjs'), CHECK_CORE);
   console.log(
     '→ Verifying the installed package (core surface, AWS SDKs absent)',

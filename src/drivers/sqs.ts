@@ -5,17 +5,10 @@
 //   retry    = ChangeMessageVisibility(delay) dead     = send to deadLetterQueueUrl (if set), delete
 //   release  = ChangeMessageVisibility(0)
 // `gateOwner` is the core's gate-lock token; SQS only carries it.
-// The SQS client is built from region/endpoint on first use unless the host passes `client`;
-// credentials come from the AWS provider chain. Subpath-only entry: the optional AWS SDK peer is
-// resolved only when this file is imported, so a missing SDK fails at the host's import line.
-import {
-  ChangeMessageVisibilityCommand,
-  DeleteMessageCommand,
-  type Message,
-  ReceiveMessageCommand,
-  SendMessageCommand,
-  SQSClient,
-} from '@aws-sdk/client-sqs';
+// `@aws-sdk/client-sqs` is an optional peer: it is imported, and the client built from
+// region/endpoint unless the host passes `client`, on the first call that sends something, so this
+// file loads without it. Credentials come from the AWS provider chain.
+import type { Message, SQSClient } from '@aws-sdk/client-sqs';
 import type { DriverContext, QueueEntry } from '../contracts/drivers.ts';
 import {
   type ClaimedTask,
@@ -28,6 +21,7 @@ import {
 } from '../contracts/taskQueue.ts';
 import { ResizeSetupError } from '../errors.ts';
 import { logNeverThrow } from '../helpers/log.ts';
+import { importDriver, once } from '../helpers/peers.ts';
 import {
   sqsVisibilitySeconds,
   validateSqsTiming,
@@ -67,6 +61,11 @@ export interface SqsTaskQueueOptions {
   client?: SQSClient; // an existing client (custom credentials, proxy, shared instance)
 }
 
+interface Aws {
+  sdk: typeof import('@aws-sdk/client-sqs');
+  client: SQSClient;
+}
+
 // The message body: the durable, ctx-free task payload.
 interface TaskBody {
   resizer?: string;
@@ -90,7 +89,28 @@ const isLostReceipt = (err: unknown): boolean => {
 
 export class SqsTaskQueue extends TaskQueue {
   readonly #opts: SqsTaskQueueOptions;
-  #client: SQSClient | undefined;
+  // What selected this task queue, for the message of a missing SDK.
+  #where = 'new SqsTaskQueue()';
+  // The SDK and the client, loaded by the first call that needs them. A missing package is
+  // RESIZE_PEER_MISSING, and the next call tries again.
+  readonly #load = once(async (): Promise<Aws> => {
+    const sdk = await importDriver(
+      () => import('@aws-sdk/client-sqs'),
+      'sqs',
+      ['@aws-sdk/client-sqs'],
+      this.#where,
+    );
+    const { client, region, endpoint } = this.#opts;
+    return {
+      sdk,
+      client:
+        client ??
+        new sdk.SQSClient({
+          ...(region !== undefined ? { region } : {}),
+          ...(endpoint !== undefined ? { endpoint } : {}),
+        }),
+    };
+  });
   #warnedNoReceiveCount = false;
 
   constructor(opts: SqsTaskQueueOptions) {
@@ -109,8 +129,8 @@ export class SqsTaskQueue extends TaskQueue {
   /**
    * The task queue of the SQS `queues` entries, already checked (see validateSqsEntries). Each
    * name is served from its own queueUrl with its own timing, dead-letter queue and long poll;
-   * region and endpoint are read from the first entry, as every entry has the same ones. It builds
-   * no client and sends nothing: the client is made on first use.
+   * region and endpoint are read from the first entry, as every entry has the same ones. It sends
+   * nothing.
    */
   static fromConfig(
     entries: readonly QueueEntry<SqsQueueConfig>[],
@@ -118,7 +138,7 @@ export class SqsTaskQueue extends TaskQueue {
   ): SqsTaskQueue {
     const timing = new Map(entries.map((entry) => [entry.name, entry.timing]));
     const { region, endpoint } = entries[0]?.section ?? {};
-    return new SqsTaskQueue({
+    const tasks = new SqsTaskQueue({
       queues: Object.fromEntries(
         entries.map(({ name, section }) => [
           name,
@@ -134,23 +154,20 @@ export class SqsTaskQueue extends TaskQueue {
       getTiming: (queue) => timing.get(queue),
       logger: ctx.logger,
     });
+    tasks.#where = `\`queues.${entries[0]?.name}\` in ${ctx.where}`;
+    // Now, so that the import does not spend the time limit of the first request. A failure is met
+    // again, and reported, by the first call.
+    tasks.#load().catch(() => {});
+    return tasks;
   }
 
   get #logger(): ResizeLogger {
     return this.#opts.logger ?? console;
   }
 
-  #sqs(): SQSClient {
-    if (this.#opts.client) {
-      return this.#opts.client;
-    }
-    this.#client ??= new SQSClient({
-      ...(this.#opts.region !== undefined ? { region: this.#opts.region } : {}),
-      ...(this.#opts.endpoint !== undefined
-        ? { endpoint: this.#opts.endpoint }
-        : {}),
-    });
-    return this.#client;
+  /** The startup check: the SDK is installed. It does not contact SQS. */
+  async verify(): Promise<void> {
+    await this.#load();
   }
 
   // A queue name's own settings: its `queues` entry.
@@ -214,9 +231,11 @@ export class SqsTaskQueue extends TaskQueue {
       ...(task.gateOwner !== undefined ? { gateOwner: task.gateOwner } : {}),
       ...(task.gateKey !== undefined ? { gateKey: task.gateKey } : {}),
     };
-    const out = await this.#sqs().send(
-      new SendMessageCommand({
-        QueueUrl: this.#queueUrl(task.queue),
+    const QueueUrl = this.#queueUrl(task.queue);
+    const { sdk, client } = await this.#load();
+    const out = await client.send(
+      new sdk.SendMessageCommand({
+        QueueUrl,
         MessageBody: JSON.stringify(body),
       }),
       opts?.signal ? { abortSignal: opts.signal } : {},
@@ -235,8 +254,9 @@ export class SqsTaskQueue extends TaskQueue {
     _opts?: ClaimOptions,
   ): Promise<ClaimedTask | null> {
     const queueUrl = this.#queueUrl(queue);
-    const out = await this.#sqs().send(
-      new ReceiveMessageCommand({
+    const { sdk, client } = await this.#load();
+    const out = await client.send(
+      new sdk.ReceiveMessageCommand({
         QueueUrl: queueUrl,
         MaxNumberOfMessages: 1,
         WaitTimeSeconds:
@@ -276,9 +296,10 @@ export class SqsTaskQueue extends TaskQueue {
     opts?: QueueOperationOptions,
   ): Promise<boolean> {
     const [queueUrl, receiptHandle] = parseToken(task.token);
+    const { sdk, client } = await this.#load();
     try {
-      await this.#sqs().send(
-        new DeleteMessageCommand({
+      await client.send(
+        new sdk.DeleteMessageCommand({
           QueueUrl: queueUrl,
           ReceiptHandle: receiptHandle,
         }),
@@ -310,13 +331,14 @@ export class SqsTaskQueue extends TaskQueue {
       );
     }
     const [queueUrl, receiptHandle] = parseToken(task.token);
+    const { sdk, client } = await this.#load();
     // Copy first, then delete: a failed send leaves the message for a retry, so a dead task is
     // never lost. If the delete then finds the lease lost, another worker holds the task and the
     // dead-letter queue may get a second copy later — a rare duplicate, never a loss.
     const deadLetterUrl = this.#deadLetterUrl(task.queue);
     if (deadLetterUrl) {
-      await this.#sqs().send(
-        new SendMessageCommand({
+      await client.send(
+        new sdk.SendMessageCommand({
           QueueUrl: deadLetterUrl,
           MessageBody: JSON.stringify({
             resizer: task.resizer,
@@ -337,8 +359,8 @@ export class SqsTaskQueue extends TaskQueue {
       );
     }
     try {
-      await this.#sqs().send(
-        new DeleteMessageCommand({
+      await client.send(
+        new sdk.DeleteMessageCommand({
           QueueUrl: queueUrl,
           ReceiptHandle: receiptHandle,
         }),
@@ -369,9 +391,10 @@ export class SqsTaskQueue extends TaskQueue {
     opts?: QueueOperationOptions,
   ): Promise<boolean> {
     const [queueUrl, receiptHandle] = parseToken(task.token);
+    const { sdk, client } = await this.#load();
     try {
-      await this.#sqs().send(
-        new ChangeMessageVisibilityCommand({
+      await client.send(
+        new sdk.ChangeMessageVisibilityCommand({
           QueueUrl: queueUrl,
           ReceiptHandle: receiptHandle,
           VisibilityTimeout: visibilitySeconds,
@@ -445,15 +468,16 @@ export class SqsTaskQueue extends TaskQueue {
     if (!deadLetterUrl || !message.ReceiptHandle) {
       return;
     }
-    await this.#sqs().send(
-      new SendMessageCommand({
+    const { sdk, client } = await this.#load();
+    await client.send(
+      new sdk.SendMessageCommand({
         QueueUrl: deadLetterUrl,
         MessageBody: message.Body ?? '',
       }),
       signal ? { abortSignal: signal } : {},
     );
-    await this.#sqs().send(
-      new DeleteMessageCommand({
+    await client.send(
+      new sdk.DeleteMessageCommand({
         QueueUrl: queueUrl,
         ReceiptHandle: message.ReceiptHandle,
       }),

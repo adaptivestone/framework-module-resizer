@@ -1,8 +1,8 @@
 // The constructor-wired public surface: every driver is injected in ONE visible options literal
 // at construction and fixed for the process lifetime — no register-call sequence. The Resizer
 // holds its named pipelines (src/pipelines.ts) and its hook bus (src/hooks.ts), and registers
-// itself by name in the process registry below. It is the composition root: ready() builds the
-// services from the parts, and no service receives the Resizer.
+// itself by name in the process registry below. It is the composition root: the first use builds
+// the services from the parts, and no service receives the Resizer.
 // Each Resizer owns its config and logger, both passed in explicitly: the core never
 // reads a framework app. Framework hosts use FrameworkResizer (src/framework/resizer.ts), which
 // builds every part from the app's config file.
@@ -91,7 +91,7 @@ export interface ResizerOptions {
   // hosts may omit it.
   locks?: LockStore | LazyPart<LockStore | undefined>;
   // Queued work (ensure, lazy reads, the worker): where tasks wait, e.g. mongoParts(…).tasks or
-  // an SqsTaskQueue. Omit (or resolve to undefined) for inline-only hosts.
+  // an SqsTaskQueue. Omit (or return undefined) for inline-only hosts.
   tasks?: TaskQueue | LazyPart<TaskQueue | undefined>;
   // How queued work is coordinated (`gateTtlMs`, `cooldownMs`; missing values default), or a
   // function returning it. Read only beside a task queue, when the Resizer sets it up (a function
@@ -119,21 +119,15 @@ const registry = new Registry<Resizer>();
 // it alone can read its private services and parts. Internal: the main entry exports none of them,
 // and they may change in any release.
 
-/** The processor of queued tasks and inline renders. RESIZE_NOT_READY before ready(). */
+/** The processor of queued tasks and inline renders. */
 export let processorOf: (resizer: Resizer) => Processor;
 
 /** The guarded metrics sink: labelled with the Resizer, its labels bounded, never throwing. */
 export let metricsOf: (resizer: Resizer) => ReturnType<typeof boundMetrics>;
 
 /**
- * The task queue (undefined: inline only), loading only that part, so a failure of another part
- * cannot hide it. Rejects when the task queue itself cannot be loaded.
- */
-export let tasksPartOf: (resizer: Resizer) => Promise<TaskQueue | undefined>;
-
-/**
  * The validated `cooldownMs` and `gateTtlMs` (the defaults without a task queue it can use) and the
- * lock store. RESIZE_NOT_READY before ready().
+ * lock store.
  */
 export let taskCoordinationOf: (resizer: Resizer) => TaskCoordination;
 
@@ -169,11 +163,15 @@ async function verifyPart(
   verified?.add(part);
 }
 
-const PART_NAMES = ['storage', 'media', 'locks', 'tasks'] as const;
-type PartName = (typeof PART_NAMES)[number];
+interface Parts {
+  storage: ResizeStorage;
+  media: MediaStore;
+  locks: LockStore | undefined;
+  tasks: TaskQueue | undefined;
+}
 
-// What the Resizer's methods run on, built once by ready() from the loaded parts and the
-// validated config. Dispatch is looked up lazily so it can recover after a queue failure.
+// What the Resizer's methods run on, built once on first use from the parts and the validated
+// config. Dispatch is looked up lazily so it can recover after a queue failure.
 interface Services {
   operations: ProfileOperations;
   catalog: Catalog;
@@ -223,8 +221,8 @@ const locksRequired = (name: string) =>
 /**
  * A named Resizer: config, drivers, pipelines and hooks. Most hosts construct one
  * (named 'default'); a host that needs different storage, media models or formats constructs
- * more, each under its own name. Drivers are fixed at construction: objects, or functions called
- * once on first use (see `ready()`).
+ * more, each under its own name. Drivers are fixed at construction: objects, or synchronous
+ * functions called once on first use.
  */
 export class Resizer<Name extends string = string> {
   readonly registered: boolean;
@@ -240,17 +238,11 @@ export class Resizer<Name extends string = string> {
   // every call with this Resizer and never throws.
   readonly #metrics: ResizeMetrics;
   readonly #boundMetrics: ReturnType<typeof boundMetrics>;
-  // The drivers. A part given as a function stays unset until ready() has loaded it.
-  readonly #sources: Pick<ResizerOptions, PartName>;
-  #storage: ResizeStorage | undefined;
-  #media: MediaStore | undefined;
-  #locks: LockStore | undefined;
-  #tasks: TaskQueue | undefined;
+  // The drivers as given, and the ones built so far: a part given as a function is built on its
+  // first use, and a build that throws runs again on the next.
+  readonly #sources: Pick<ResizerOptions, keyof Parts>;
+  readonly #parts: Partial<Parts> = {};
   readonly #coordinationSource: ResizerOptions['coordination'];
-  // Each part loads once: the parts usable now (given as objects, or loaded) and the loads in
-  // flight. A part whose function failed is retried alone; the parts that loaded are kept.
-  readonly #loadedParts = new Set<PartName>();
-  readonly #loadingParts = new Map<PartName, Promise<void>>();
   readonly #pipelines: PipelineRegistry;
   readonly #hooks: HookBus;
   // The decoders that read originals, built once: the Processor renders every task through them.
@@ -269,23 +261,16 @@ export class Resizer<Name extends string = string> {
   #warnedNoDelete = false;
 
   static {
-    processorOf = (resizer) =>
-      resizer.#builtServices?.processor ?? resizer.#notReady('processor');
+    processorOf = (resizer) => resizer.#services().processor;
     metricsOf = (resizer) => resizer.#boundMetrics;
-    tasksPartOf = async (resizer) => {
-      await resizer.#loadTasks();
-      return resizer.#tasks;
-    };
     taskCoordinationOf = (resizer) => {
-      if (!resizer.#builtServices) {
-        resizer.#notReady('coordination');
-      }
+      resizer.#services();
       return {
         cooldownMs:
           resizer.#coordination?.cooldownMs ?? defaultCoordination.cooldownMs,
         gateTtlMs:
           resizer.#coordination?.gateTtlMs ?? defaultCoordination.gateTtlMs,
-        locks: resizer.#locks,
+        locks: resizer.locks,
       };
     };
     verifyServicesOf = (resizer, verified) => resizer.#verifyServices(verified);
@@ -366,23 +351,6 @@ export class Resizer<Name extends string = string> {
       tasks: opts.tasks,
     };
     this.#coordinationSource = opts.coordination;
-    // Parts given as objects are usable at once; functions wait for ready().
-    if (typeof opts.storage !== 'function') {
-      this.#storage = opts.storage;
-      this.#loadedParts.add('storage');
-    }
-    if (typeof opts.media !== 'function') {
-      this.#media = opts.media;
-      this.#loadedParts.add('media');
-    }
-    if (typeof opts.locks !== 'function') {
-      this.#locks = opts.locks;
-      this.#loadedParts.add('locks');
-    }
-    if (typeof opts.tasks !== 'function') {
-      this.#tasks = opts.tasks;
-      this.#loadedParts.add('tasks');
-    }
     this.#profiles = opts.profiles;
     this.#pipelines = new PipelineRegistry(opts.pipelines);
     // The host's decoders are checked here (RESIZE_DECODER_INVALID), before the name is registered.
@@ -409,38 +377,58 @@ export class Resizer<Name extends string = string> {
     this.#hooks.add(name, fn);
   }
 
-  /** Files: originals and previews. Available once the parts are loaded (see `ready()`). */
-  get storage(): ResizeStorage {
-    return this.#storage ?? this.#notReady('storage');
-  }
-
-  /** Media documents and their previews. Available once the parts are loaded (see `ready()`). */
-  get media(): MediaStore {
-    return this.#media ?? this.#notReady('media');
-  }
-
-  /** Locks for queued work (undefined: inline only). Available once the parts are loaded. */
-  get locks(): LockStore | undefined {
-    if (!this.#loadedParts.has('locks')) {
-      this.#notReady('locks');
-    }
-    return this.#locks;
-  }
-
-  /** Where tasks wait (undefined: inline only). Available once the parts are loaded. */
-  get tasks(): TaskQueue | undefined {
-    if (!this.#loadedParts.has('tasks')) {
-      this.#notReady('tasks');
-    }
-    return this.#tasks;
-  }
-
   /**
-   * The queue name of this Resizer's tasks: a call without its own `queue` queues there. Given as a
-   * string, readable at once; given as a function, once the Resizer has been used (see `ready()`).
+   * The part `name`: an object as given; a function is called on first use and its result kept.
+   * A function that throws, or returns nothing for `storage` or `media`, is called again on the
+   * next use. A promise is RESIZE_DRIVER_INVALID: a part is built synchronously.
    */
+  #part<K extends keyof Parts>(name: K): Parts[K] {
+    if (!(name in this.#parts)) {
+      const source = this.#sources[name];
+      const built = typeof source === 'function';
+      const value = built ? source() : source;
+      if (built && typeof (value as { then?: unknown })?.then === 'function') {
+        throw new ResizeSetupError(
+          `resize: the \`${name}\` function of Resizer '${this.name}' returned a promise — return the ${name} itself: build it synchronously and let it connect on first use`,
+          { code: 'RESIZE_DRIVER_INVALID', retryable: false },
+        );
+      }
+      if (!value && name === 'storage') {
+        throw storageRequired();
+      }
+      if (!value && name === 'media') {
+        throw mediaRequired();
+      }
+      this.#parts[name] = (value ?? undefined) as Parts[K];
+    }
+    return this.#parts[name] as Parts[K];
+  }
+
+  /** Files: originals and previews. */
+  get storage(): ResizeStorage {
+    return this.#part('storage');
+  }
+
+  /** Media documents and their previews. */
+  get media(): MediaStore {
+    return this.#part('media');
+  }
+
+  /** Locks for queued work (undefined: inline only). */
+  get locks(): LockStore | undefined {
+    return this.#part('locks');
+  }
+
+  /** Where tasks wait (undefined: inline only). */
+  get tasks(): TaskQueue | undefined {
+    return this.#part('tasks');
+  }
+
+  /** The queue name of this Resizer's tasks: a call without its own `queue` queues there. */
   get queueName(): string {
-    return this.#queueName ?? this.#notReady('queueName');
+    // Given as a function, it is read on first use; an invalid one is read again next time.
+    this.#queueName ??= validQueueName(this.#queueNameSource());
+    return this.#queueName;
   }
 
   /** The metrics sink: the `metrics` option as given, or the default LogMetrics on `logger`. */
@@ -448,79 +436,28 @@ export class Resizer<Name extends string = string> {
     return this.#metrics;
   }
 
-  #notReady(part: string): never {
-    throw new ResizeSetupError(
-      `resize: Resizer '${this.name}' has not loaded \`${part}\` yet — await resizer.ready() or verify() before synchronous access, including read() and url()`,
-      { code: 'RESIZE_NOT_READY' },
-    );
-  }
-
   /**
-   * Load the parts given as functions, each once, then build the services. Async operations
-   * await it first. Call it before synchronous read(), url() or direct access to `storage`,
-   * `media`, `locks`, `tasks` or a `queueName` given as a function directly. In this order: the
-   * parts load; the image config is read and validated; the queue name is read and validated; a
-   * Resizer with a task queue builds its Dispatcher; the services are built. A part, config or
-   * queue name failure rejects. A Dispatcher failure (a task queue without gatesByTask and no lock
-   * store, RESIZE_LOCKS_REQUIRED, or an invalid coordination) does not: it is logged once, reads
-   * serve stored previews and queue nothing, uploads and inline renders work, verify() rejects
-   * with it. A queue name's invalid timing is met per call instead. The next call retries what
-   * failed: a part that did not load, a config or queue name that did not validate, a Dispatcher
-   * that could not be built. The parts that loaded are kept.
+   * Build the parts and the services now, as the first call of any method does. In this order: the
+   * image config is read and validated; the queue name is read and validated; a Resizer with a
+   * task queue builds its Dispatcher; the services are built. A part, config or queue name failure
+   * rejects. A Dispatcher failure (a task queue without gatesByTask and no lock store,
+   * RESIZE_LOCKS_REQUIRED, or an invalid coordination) does not: it is logged once, reads serve
+   * stored previews and queue nothing, uploads and inline renders work, verify() rejects with it.
+   * A queue name's invalid timing is met per call instead. The next call retries what failed.
    */
   async ready(): Promise<void> {
-    await this.#services();
-  }
-
-  /** The services, once the parts are loaded (see ready()). */
-  async #services(): Promise<Services> {
-    await this.#loadParts();
-    return this.#ensureServices();
-  }
-
-  /** Load the parts given as functions, each once; a failure rejects. */
-  async #loadParts(): Promise<void> {
-    if (this.#loadedParts.size < PART_NAMES.length) {
-      await Promise.all([
-        this.#loadPart('storage', this.#sources.storage, (storage) => {
-          if (!storage) {
-            throw storageRequired();
-          }
-          this.#storage = storage;
-        }),
-        this.#loadPart('media', this.#sources.media, (media) => {
-          if (!media) {
-            throw mediaRequired();
-          }
-          this.#media = media;
-        }),
-        this.#loadPart('locks', this.#sources.locks, (locks) => {
-          this.#locks = locks ?? undefined;
-        }),
-        this.#loadTasks(),
-      ]);
-    }
-  }
-
-  /** Load the task queue part alone, once (ready() loads it with the others). */
-  #loadTasks(): Promise<void> {
-    return this.#loadPart('tasks', this.#sources.tasks, (tasks) => {
-      this.#tasks = tasks ?? undefined;
-    });
+    this.#services();
   }
 
   /**
    * The services: built on the first call that succeeds, then the same object (a failed build
    * leaves nothing behind). The image config comes first: a broken config file, which a lazy
    * coordination reads too, fails as itself and is never logged as a queue failure. The Dispatcher
-   * comes next, in its own step, so its failure leaves the others usable. Called only after the
-   * parts are loaded.
+   * comes next, in its own step, so its failure leaves the others usable.
    */
-  #ensureServices(): Services {
+  #services(): Services {
     const config = this.config;
-    // A queue name given as a function is read once, after the config and before the Dispatcher;
-    // an invalid one rejects like an invalid config and is read again on the next call.
-    this.#queueName ??= validQueueName(this.#queueNameSource());
+    const { queueName } = this;
     this.#ensureDispatcher();
     if (!this.#builtServices) {
       const { storage, media } = this;
@@ -568,7 +505,7 @@ export class Resizer<Name extends string = string> {
         media,
         storage,
         metrics: this.#boundMetrics,
-        queueName: this.queueName,
+        queueName,
         dispatcher: () => {
           if (this.#queueFailure) {
             throw this.#queueFailure.error;
@@ -590,13 +527,9 @@ export class Resizer<Name extends string = string> {
     media: MediaInput,
     profiles: Name | readonly Name[],
   ): ProfileRead<Name>[] {
-    if (!this.#builtServices) {
-      this.#notReady('profiles');
-    }
-    return this.#builtServices.operations.read(
-      media,
-      profiles,
-    ) as ProfileRead<Name>[];
+    // Once built, a read retries nothing: the calls that queue rebuild a failed Dispatcher.
+    const { operations } = this.#builtServices ?? this.#services();
+    return operations.read(media, profiles) as ProfileRead<Name>[];
   }
 
   /** The first ready URL in profile format order. */
@@ -615,12 +548,12 @@ export class Resizer<Name extends string = string> {
     profiles: Name | readonly Name[],
     options?: EnsureOptions,
   ): Promise<PreviewReport<Name>> {
-    const { operations } = await this.#services();
+    const { operations } = this.#services();
     const results = await operations.ensure(
       mediaId,
       profiles,
       options === undefined
-        ? { mode: this.#tasks ? 'queue' : 'inline' }
+        ? { mode: this.tasks ? 'queue' : 'inline' }
         : options,
     );
     return previewReport(results as ProfileResult<Name>[]);
@@ -631,7 +564,7 @@ export class Resizer<Name extends string = string> {
     profiles: Name | readonly Name[],
     queue?: string,
   ): Promise<PreviewReport<Name> & { view: ProfileRead<Name>[] }> {
-    const { operations } = await this.#services();
+    const { operations } = this.#services();
     const { view, demand } = await operations.readAndQueue(
       media,
       profiles,
@@ -645,11 +578,11 @@ export class Resizer<Name extends string = string> {
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
-    return (await this.#services()).processor.drainCleanup(opts);
+    return this.#services().processor.drainCleanup(opts);
   }
 
   async revoke(opts: { mediaId: string; pipeline?: string }) {
-    return (await this.#services()).processor.revoke(opts);
+    return this.#services().processor.revoke(opts);
   }
 
   /**
@@ -658,12 +591,13 @@ export class Resizer<Name extends string = string> {
    * call; a later call that succeeds (e.g. a lazy getTiming(queue) that is valid now) clears it.
    */
   #ensureDispatcher(): void {
-    const tasks = this.#tasks;
+    // A task queue or lock store that cannot be built throws: only the set-up below is recorded.
+    const { tasks, locks } = this;
     if (this.#dispatcher || !tasks) {
       return;
     }
     try {
-      this.#dispatcher = this.#buildDispatcher(tasks);
+      this.#dispatcher = this.#buildDispatcher(tasks, locks);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (this.#queueFailure?.message !== message) {
@@ -686,8 +620,8 @@ export class Resizer<Name extends string = string> {
    * coordination is read (a function is called) and validated; it is kept only when the Dispatcher
    * is built, so a failed set-up reads it again on the next call.
    */
-  #buildDispatcher(tasks: TaskQueue): Dispatcher {
-    if (!this.#locks && !tasks.gatesByTask) {
+  #buildDispatcher(tasks: TaskQueue, locks: LockStore | undefined): Dispatcher {
+    if (!locks && !tasks.gatesByTask) {
       throw locksRequired(this.name);
     }
     const source = this.#coordinationSource;
@@ -697,34 +631,12 @@ export class Resizer<Name extends string = string> {
     this.#coordination = coordination;
     return new Dispatcher({
       tasks,
-      locks: this.#locks,
+      locks,
       coordination,
       timingOf: (queue) => timingOf(tasks, queue),
       name: this.name,
       logger: this.logger,
     });
-  }
-
-  /** Load one part given as a function; concurrent callers share its load while it runs. */
-  #loadPart<T>(
-    part: PartName,
-    source: T | LazyPart<T>,
-    keep: (value: T) => void,
-  ): Promise<void> {
-    if (this.#loadedParts.has(part)) {
-      return Promise.resolve();
-    }
-    let loading = this.#loadingParts.get(part);
-    if (!loading) {
-      loading = (async () => {
-        keep(await (source as LazyPart<T>)());
-        this.#loadedParts.add(part);
-      })().finally(() => {
-        this.#loadingParts.delete(part);
-      });
-      this.#loadingParts.set(part, loading);
-    }
-    return loading;
   }
 
   /** The validated image config; a lazy config (a function) is read and validated on first use. */
@@ -742,10 +654,10 @@ export class Resizer<Name extends string = string> {
   }
 
   /**
-   * Optional startup check: load the drivers and resolve and validate the config (see ready());
+   * Optional startup check: build the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
-   * task queue without gatesByTask); run the media store's verify() and check the revisioned write
-   * protocol; run the lock store's verify(), then each decoder's optional verify(), then the
+   * task queue without gatesByTask); run the optional verify() of the storage and of the media
+   * store, and the lock store's verify(), then each decoder's optional verify(), then the
    * engine's optional verify() and its `formats` against the config; then check this Resizer's
    * queueName: its timing, the task queue's own verify(), and that it is served. Framework hosts
    * call it after `Server.init()` to fail at boot instead of at the first upload or read; it is the
@@ -782,15 +694,16 @@ export class Resizer<Name extends string = string> {
 
   /**
    * The checks of verify() that need no queue name: the parts, the config, the Resizer-wide queue
-   * set-up, the media store, the lock store, the decoders and the engine. Reads no timing. A lock
-   * store already in `verified` is not checked again.
+   * set-up, the storage, the media store, the lock store, the decoders and the engine. Reads no
+   * timing. A storage or lock store already in `verified` is not checked again.
    */
   async #verifyServices(verified: Set<object> | undefined): Promise<void> {
     // ready() resolves while the task queue cannot be used; verify() rejects with the reason.
-    const { catalog } = await this.#services();
+    const { catalog } = this.#services();
     if (this.#queueFailure) {
       throw this.#queueFailure.error;
     }
+    await verifyPart(this.storage, verified);
     await this.media.verify?.();
     await verifyPart(this.locks, verified);
     await this.#decoders.verify();
@@ -810,8 +723,8 @@ export class Resizer<Name extends string = string> {
     queue: string,
     verified: Set<object> | undefined,
   ): Promise<void> {
-    await this.ready();
-    const tasks = this.tasks;
+    this.#services();
+    const { tasks } = this;
     if (!tasks) {
       return;
     }
@@ -839,7 +752,7 @@ export class Resizer<Name extends string = string> {
    * enabled it records deferred deletions atomically. Use revoke for immediate deletion.
    */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
-    return (await this.#services()).processor.invalidate(opts);
+    return this.#services().processor.invalidate(opts);
   }
 
   /**
@@ -861,7 +774,7 @@ export class Resizer<Name extends string = string> {
     deleted: StorageRef[];
     failed: { ref: StorageRef; error: unknown }[];
   }> {
-    await this.#services();
+    this.#services();
     const storage = this.storage;
     if (!hasDelete(storage)) {
       throw new ResizeSetupError(
@@ -945,7 +858,7 @@ export class Resizer<Name extends string = string> {
 
   /** Store an untouched, byte-sniffed original. Does not create media or queue work. */
   async uploadOriginal(opts: UploadOriginalOpts): Promise<Required<Original>> {
-    return (await this.#services()).uploader.upload(opts);
+    return this.#services().uploader.upload(opts);
   }
 
   /**
@@ -956,7 +869,7 @@ export class Resizer<Name extends string = string> {
    * `maxBytes`, which lowers `limits.sourceBytes` for this call.
    */
   async adoptOriginal(opts: AdoptOriginalOpts): Promise<Required<Original>> {
-    return (await this.#services()).uploader.adopt(opts);
+    return this.#services().uploader.adopt(opts);
   }
 }
 
@@ -972,15 +885,12 @@ export function listResizers(): Resizer[] {
 
 /**
  * The part shared in this process under `key` (the framework adapter's task queue): built once by
- * `build`, forgotten with the Resizers by resetResizerForTests(). A build that rejects is built
+ * `build`, forgotten with the Resizers by resetResizerForTests(). A build that throws is built
  * again on the next call. Internal: the main entry does not export it, and it may change in any
  * release.
  * @internal
  */
-export function sharedPart<V>(
-  key: string,
-  build: () => Promise<V>,
-): Promise<V> {
+export function sharedPart<V>(key: string, build: () => V): V {
   return registry.shared(key, build);
 }
 

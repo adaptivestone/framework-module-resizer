@@ -945,6 +945,17 @@ describe('uploadOriginal', () => {
     }
   });
 
+  test('a storage whose package is missing rejects the upload with its RESIZE_PEER_MISSING', async () => {
+    const missing = new ResizeSetupError('install the package', {
+      code: 'RESIZE_PEER_MISSING',
+    });
+    const { uploader } = world({ storage: { upload: throwing(missing) } });
+    await assert.rejects(
+      uploader.upload({ body: png }),
+      (err) => err === missing,
+    );
+  });
+
   test('on LocalFsStorage: a private original is kept beside the public files, and a bad namespace is final', async (t) => {
     const { privateDir, uploader } = await localFs(t);
     const { storageRef } = await uploader().upload({ body: png });

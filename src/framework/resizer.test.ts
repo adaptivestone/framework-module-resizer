@@ -375,12 +375,7 @@ test('storage comes from the config file: local', async () => {
     }),
   });
   const r = new FrameworkResizer();
-  assert.throws(
-    () => r.storage,
-    (err: unknown) =>
-      err instanceof ResizeSetupError && err.code === 'RESIZE_NOT_READY',
-  );
-  await r.ready();
+  // No ready() before it: the getter builds the storage.
   assert.ok(r.storage instanceof LocalFsStorage);
   assert.equal(
     r.storage.publicUrl({ path: 'a/b.webp', visibility: 'public' }),
@@ -1258,7 +1253,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   );
 });
 
-test('a queueName option is readable before first use; a name from the file is RESIZE_NOT_READY until then', async () => {
+test('a queueName option is readable without an app; a name from the file is read on first use', async () => {
   resetAppInstance();
   const byOption = new FrameworkResizer({ queueName: 'bulk' });
   assert.equal(byOption.queueName, 'bulk'); // no app yet
@@ -1266,7 +1261,8 @@ test('a queueName option is readable before first use; a name from the file is R
   assert.throws(
     () => byFile.queueName,
     (err: unknown) =>
-      err instanceof ResizeSetupError && err.code === 'RESIZE_NOT_READY',
+      err instanceof ResizeSetupError &&
+      err.code === 'RESIZE_APP_NOT_INITIALIZED',
   );
   installApp({
     resize: makeResizeConfig({
@@ -1275,7 +1271,6 @@ test('a queueName option is readable before first use; a name from the file is R
       queues: { ...databaseQueues, bulk: { driver: 'database' } },
     }),
   });
-  await byFile.ready();
   assert.equal(byFile.queueName, 'bulk');
   await byOption.ready();
   assert.equal(byOption.queueName, 'bulk');

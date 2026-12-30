@@ -217,11 +217,10 @@ export interface MissingPreview {
 // ---------------------------------------------------------------------------
 
 /**
- * A part given as a function: called once, on first use, sync or async. It lets a Resizer be
- * constructed at import time and build a driver later, e.g. from config that is not loaded yet or
- * from an optional peer imported only when selected.
+ * A part given as a function: called once, on first use, and synchronous. It lets a Resizer be
+ * constructed at import time and build a driver later, e.g. from config that is not loaded yet.
  */
-export type LazyPart<T> = () => T | Promise<T>;
+export type LazyPart<T> = () => T;
 
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.
 export interface InvalidateOpts {

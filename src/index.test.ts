@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
 import { describe, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import * as drivers from './drivers.ts';
 import * as api from './index.ts';
 import * as pipeline from './pipeline.ts';
 import * as testing from './testing.ts';
-
-const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 
 // Every VALUE export the main entry is contractually required to expose.
 // Kept as an explicit list so an ACCIDENTAL new value export
@@ -138,57 +133,5 @@ describe('moved exports', () => {
     ]);
     assert.equal('resizeMediaSchemaFragment' in api, false);
     assert.equal('resizeMediaPaths' in api, false);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Import-time isolation. The `import * as api` + Object.keys above already proved the main
-// entry loads with NO app installed and does not throw or construct a Resizer. Here we prove
-// the resolved module graph never REACHES the optional-peer AWS drivers — a source-level walk
-// of index.ts's relative import/export graph (test-local, ~25 lines).
-// ---------------------------------------------------------------------------
-
-// Collect every source file reachable from `entry` via static relative `from '…'` specifiers
-// (import AND export re-exports; type-only ones included — harmless). Specifiers already carry
-// the .ts extension in this codebase, so resolution is a plain path.resolve (no ext guessing).
-function reachableGraph(entry: string): Set<string> {
-  const seen = new Set<string>();
-  const stack = [entry];
-  while (stack.length > 0) {
-    const file = stack.pop();
-    if (!file || seen.has(file)) {
-      continue;
-    }
-    seen.add(file);
-    const src = readFileSync(file, 'utf8');
-    for (const m of src.matchAll(/from\s*['"](\.[^'"]+)['"]/g)) {
-      stack.push(resolve(dirname(file), m[1]));
-    }
-  }
-  return seen;
-}
-
-describe('import-time isolation (no optional peer in the main-entry graph)', () => {
-  const graph = reachableGraph(resolve(SRC_DIR, 'index.ts'));
-
-  test('the graph reaches no driver module', () => {
-    const drivers = [...graph]
-      .map((f) => relative(SRC_DIR, f))
-      .filter((rel) => rel.startsWith('drivers/'));
-    assert.deepEqual(drivers, [], 'drivers are subpath-only');
-  });
-
-  test('no file in the graph imports @aws-sdk/* or sqs-consumer', () => {
-    for (const file of graph) {
-      const src = readFileSync(file, 'utf8');
-      const m = /from\s*['"](@aws-sdk\/[^'"]+|sqs-consumer|mongoose)['"]/.exec(
-        src,
-      );
-      assert.equal(
-        m,
-        null,
-        `${relative(SRC_DIR, file)} statically imports ${m?.[1]} — must stay driver-subpath-only`,
-      );
-    }
   });
 });

@@ -11,9 +11,8 @@
 //   factory that builds a Resizer from a config (factory/createResizer.ts) and the framework adapter
 //   import it, and nothing it reaches imports it back, not even as a type; nor does any other
 //   file import the main entry, which re-exports the Resizer;
-// - outside the drivers, only factory/builtins.ts imports a driver module dynamically (the
-//   framework adapter builds its drivers through it too), so a driver's optional SDK loads only
-//   when a config selects it.
+// - no shipped file imports an AWS package at load: only drivers/s3.ts and drivers/sqs.ts import
+//   one, dynamically, on the first call that needs it.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -312,14 +311,26 @@ test('only index.ts, worker.ts, testing.ts, factory/createResizer.ts and the fra
   );
 });
 
-test('only src/factory/builtins.ts imports a driver dynamically, the framework adapter included', () => {
-  const dynamicDriver = /import\(\s*['"][^'"]*drivers\//;
-  const importers = sourceFiles().filter(
-    (f) =>
-      !f.startsWith('drivers/') &&
-      dynamicDriver.test(readFileSync(resolve(SRC, f), 'utf8')),
+test('no shipped file imports an AWS package at load: only drivers/s3.ts and drivers/sqs.ts import one, dynamically', () => {
+  const isAws = (spec: string) => spec.startsWith('@aws-sdk/');
+  const sources = sourceFiles().map(
+    (f) => [f, readFileSync(resolve(SRC, f), 'utf8')] as const,
   );
-  assert.deepEqual(importers, ['factory/builtins.ts']);
+  assert.deepEqual(
+    sources
+      .filter(([, text]) =>
+        importSpecifiers(text, { types: false }).some(isAws),
+      )
+      .map(([f]) => f),
+    [],
+    'an AWS package is an optional peer: import it as a type, or dynamically on first use',
+  );
+  assert.deepEqual(
+    sources
+      .filter(([, text]) => /import\(\s*['"]@aws-sdk\//.test(text))
+      .map(([f]) => f),
+    ['drivers/s3.ts', 'drivers/sqs.ts'],
+  );
 });
 
 test('only tests and the framework adapter import the main entry (it re-exports the Resizer)', () => {
