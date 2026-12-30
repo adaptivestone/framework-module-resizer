@@ -408,7 +408,7 @@ export class Consumer {
     const deadline = started + timing.leaseMs;
     try {
       const held = await queueIo(
-        Math.min(timing.leaseMs, timing.operationTimeoutMs ?? 30_000),
+        Math.min(timing.leaseMs, timing.operationTimeoutMs),
         (ioSignal) => tasks.renew(task, timing.leaseMs, { signal: ioSignal }),
         AbortSignal.any([signal, this.#cut]),
       );
@@ -523,7 +523,7 @@ export class Consumer {
             Math.max(
               1,
               Math.min(
-                timing.operationTimeoutMs ?? 30_000,
+                timing.operationTimeoutMs,
                 leaseDeadline - renewalStarted,
               ),
             ),
@@ -1270,7 +1270,7 @@ export class Consumer {
   ): Promise<T | typeof TIMED_OUT> {
     const { stopGraceMs, logger } = this.#deps;
     const answer = queueIo(
-      this.#deps.timing.operationTimeoutMs ?? 30_000,
+      this.#deps.timing.operationTimeoutMs,
       call,
       lease ? AbortSignal.any([this.#cut, lease]) : this.#cut,
     );

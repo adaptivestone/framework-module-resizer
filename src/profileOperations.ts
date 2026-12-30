@@ -1,7 +1,7 @@
 import type { Catalog, CompiledProfile } from './catalog.ts';
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
-import { type Dispatcher, noQueueResult } from './dispatcher.ts';
+import type { Dispatcher, EnqueueOutcome } from './dispatcher.ts';
 import { ResizeSetupError } from './errors.ts';
 import { isModuleError, logNeverThrow } from './helpers/log.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
@@ -101,6 +101,13 @@ function failure(error: unknown): {
     ? { status: 'failed', reason: error.code, retryable: error.retryable }
     : { status: 'failed', reason: 'driver', retryable: true };
 }
+
+/** Queued work on an inline-only Resizer: nothing is queued, and no retry helps. */
+const NO_QUEUE: EnqueueOutcome = {
+  status: 'unconfirmed',
+  reason: 'RESIZE_ENQUEUE_NO_QUEUE',
+  retryable: false,
+};
 
 /** The same plan feeds the synchronous read, inline generation and durable dispatch. */
 export class ProfileOperations {
@@ -358,33 +365,18 @@ export class ProfileOperations {
               generation,
             }),
           );
-          const dispatcher = this.#deps.dispatcher();
-          const report = dispatcher
-            ? await dispatcher.enqueueConfirmed({
-                mediaId,
-                pipeline,
-                queue: options.queue ?? queueName,
-                previews,
-              })
-            : noQueueResult(previews);
-          for (const cell of group) {
-            const key = address(cell);
-            const matches = (v: { sizeKey: string; format: string }) =>
-              v.sizeKey === cell.variant.sizeKey && v.format === key.format;
-            const receipt = report.tasks.find((t) => t.previews.some(matches));
-            const issue = report.issues.find((i) => i.previews.some(matches));
-            results.set(
-              cell,
-              receipt
-                ? { ...key, status: 'accepted', taskId: receipt.taskId }
-                : {
-                    ...key,
-                    status: 'unconfirmed',
-                    reason: issue?.code ?? 'RESIZE_ENQUEUE_UNCONFIRMED',
-                    retryable: issue?.retryable ?? true,
-                  },
-            );
-          }
+          const outcomes = await this.#deps.dispatcher()?.enqueue({
+            mediaId,
+            pipeline,
+            queue: options.queue ?? queueName,
+            previews,
+          });
+          group.forEach((cell, i) => {
+            results.set(cell, {
+              ...address(cell),
+              ...(outcomes?.[i] ?? NO_QUEUE),
+            });
+          });
           return;
         }
         const result = await processor.generate(media, pipeline, variants);

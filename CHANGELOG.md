@@ -27,6 +27,9 @@ never published: its changes are part of this release.
 - SQS: `leaseMs` and `retryBackoffMs.max` above 12 hours are refused.
 - A missing AWS package is `RESIZE_PEER_MISSING` from `verify()` and from the first call that needs
   it. Before, the import of `…/drivers/s3.js` or `…/drivers/sqs.js` failed.
+- When a queue call fails, the `reason` of `unconfirmed` is the error's own code, such as
+  `RESIZE_QUEUE_TIMEOUT` or `RESIZE_MONGO_MODEL_MISSING`. Before, it was always
+  `RESIZE_ENQUEUE_QUEUE_FAILED` or `RESIZE_ENQUEUE_UNCONFIRMED`, which stay for errors without one.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
 - `resizer.hasPipeline()` is removed.
 - These codes are removed: `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_DECODER_INVALID`,

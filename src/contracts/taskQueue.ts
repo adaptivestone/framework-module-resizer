@@ -60,14 +60,14 @@ export interface ClaimedTask extends LeasedTask {
  *   complete payload of that pending or processing task, read on a majority: only the variants in
  *   it are accepted. Omit it for a dead task holding the gate during cooldown;
  * - `unconfirmed`: the queue cannot say whether the task was stored (a write error, a response
- *   lost after the write). The core counts nothing as queued: the read path logs it (once, until
- *   an add is confirmed again) and queues nothing more, and queued ensure reports the variants with
- *   RESIZE_ENQUEUE_UNCONFIRMED. On a queue with `gatesByTask` the gate is the queue's
+ *   lost after the write). The core counts nothing as queued and reports the variants with
+ *   `causeCode` as the reason, else RESIZE_ENQUEUE_UNCONFIRMED; a throw is the same, with the
+ *   error's own code. The queue logs what failed. On a queue with `gatesByTask` the gate is the queue's
  *   own: if the task was stored, its row is the active one and the next `add()` reports it
  *   `in-flight`. Beside a queue without `gatesByTask` the core keeps its gate lock for one lease
  *   (at most gateTtlMs), not released: a stored task is claimed and extends it within that time;
  *   otherwise it lapses and a later read queues the task. `retryable: false` means calling again
- *   cannot help until someone fixes what `causeCode` names; dispatch retains both in its issue.
+ *   cannot help until someone fixes what `causeCode` names.
  */
 export type TaskAddResult =
   | { status: 'added'; taskId: string }

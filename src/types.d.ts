@@ -289,8 +289,8 @@ export interface QueueTimingOptions {
   maxAttempts: number; // default 5 — deliveries before dead-letter (every lease counts, incl. reclaims)
   idlePollMs: number; // default 1000, at most 2147483647 — sleep after an empty poll
   taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed (given back when a worker stop came first)
-  operationTimeoutMs?: number; // default 30000 — maximum wait for one worker queue operation
-  enqueueTimeoutMs?: number; // default 250 — total enqueue I/O budget on a read or ensure
+  operationTimeoutMs: number; // default 30000 — maximum wait for one worker queue operation
+  enqueueTimeoutMs: number; // default 250 — total enqueue I/O budget on a read or ensure
 }
 
 // How a Resizer with a task queue coordinates its queued work, in ms

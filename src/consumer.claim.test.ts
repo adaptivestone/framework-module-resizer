@@ -5,15 +5,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Consumer } from './consumer.ts';
 import type { ClaimedTask, NewTask } from './contracts/taskQueue.ts';
 import { MemoryTaskQueue } from './testHelpers/fakes.ts';
+import { fillTiming } from './timing.ts';
 
-const timing = {
+const timing = fillTiming({
   leaseMs: 300,
   idlePollMs: 5,
   taskTimeoutMs: 3000,
   operationTimeoutMs: 2000,
   retryBackoffMs: { base: 5, max: 20 },
   maxAttempts: 3,
-};
+});
 const task: NewTask = {
   resizer: 'default',
   queue: 'default',

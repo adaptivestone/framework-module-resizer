@@ -112,9 +112,13 @@ test('0.6: dispatch deadlines return an ambiguous outcome and cancel the driver'
     coordination: { gateTtlMs: 1000, cooldownMs: 1000 },
     timingOf: () => fillTiming({ enqueueTimeoutMs: 20 }),
   });
-  const result = await dispatcher.enqueueConfirmed(body);
-  assert.equal(result.accepted.length, 0);
-  assert.equal(result.unconfirmed.length, 1);
+  assert.deepEqual(await dispatcher.enqueue(body), [
+    {
+      status: 'unconfirmed',
+      reason: 'RESIZE_QUEUE_TIMEOUT',
+      retryable: true,
+    },
+  ]);
   assert.equal(signal?.aborted, true);
 });
 
@@ -128,8 +132,8 @@ test('0.6: a broker keeps distinct demand while identical payloads remain gated'
     coordination: { gateTtlMs: 1000, cooldownMs: 1000 },
     timingOf: () => fillTiming({}),
   });
-  assert.equal((await dispatcher.enqueueConfirmed(body)).accepted.length, 1);
-  assert.equal((await dispatcher.enqueueConfirmed(body)).accepted.length, 0);
+  assert.equal((await dispatcher.enqueue(body))[0].status, 'accepted');
+  assert.equal((await dispatcher.enqueue(body))[0].status, 'unconfirmed');
   const other = {
     ...body,
     previews: [
@@ -143,7 +147,7 @@ test('0.6: a broker keeps distinct demand while identical payloads remain gated'
       },
     ],
   };
-  assert.equal((await dispatcher.enqueueConfirmed(other)).accepted.length, 1);
+  assert.equal((await dispatcher.enqueue(other))[0].status, 'accepted');
   assert.equal(tasks.rows.length, 2);
   assert.notEqual(tasks.rows[0].task.gateKey, tasks.rows[1].task.gateKey);
   await delay(1);

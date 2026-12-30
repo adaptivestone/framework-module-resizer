@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { MediaLike, MediaStore } from './drivers.ts';
+import { ResizeSetupError } from './errors.ts';
 import { createResizer, type ProfileCatalog } from './index.ts';
 import { metricsOf, processorOf } from './resizer.ts';
 import {
@@ -135,6 +136,57 @@ test('an unconfirmed queue never silently falls back to inline processing', asyn
   assert.equal(issues[0].status, 'unconfirmed');
   assert.equal(images.url(file, 'article'), undefined);
   assert.deepEqual(file.previews, []);
+});
+
+test('a failed queue request names the code of the queue as its reason, else a general one', async () => {
+  const queue = new MemoryTaskQueue({ timing: { enqueueTimeoutMs: 20 } });
+  const { images } = await world(queue);
+  const add = queue.add;
+  for (const [behaviour, reason, retryable] of [
+    [
+      async () => ({ status: 'unconfirmed' }),
+      'RESIZE_ENQUEUE_UNCONFIRMED',
+      true,
+    ],
+    [
+      async () => ({
+        status: 'unconfirmed',
+        retryable: false,
+        causeCode: 'RESIZE_MONGO_MODEL_MISSING',
+      }),
+      'RESIZE_MONGO_MODEL_MISSING',
+      false,
+    ],
+    [
+      async () => {
+        throw new Error('socket hang up');
+      },
+      'RESIZE_ENQUEUE_QUEUE_FAILED',
+      true,
+    ],
+    [
+      async () => {
+        throw new ResizeSetupError('no package', {
+          code: 'RESIZE_PEER_MISSING',
+        });
+      },
+      'RESIZE_PEER_MISSING',
+      true,
+    ],
+    [() => new Promise(() => {}), 'RESIZE_QUEUE_TIMEOUT', true],
+  ] as const) {
+    queue.add = behaviour as typeof add;
+    const { issues } = await images.ensure('a', 'article');
+    assert.deepEqual(issues, [
+      {
+        profile: 'article',
+        format: 'webp',
+        status: 'unconfirmed',
+        reason,
+        retryable,
+      },
+    ]);
+  }
 });
 
 test('url returns the first ready format, never one of other settings or of an old source', async () => {
@@ -439,8 +491,13 @@ test('missing records and absent queues are explicit outcomes', async () => {
   );
   const [result] = (await images.ensure('a', ['article'], { mode: 'queue' }))
     .results;
-  assert.equal(result.status, 'unconfirmed');
-  assert.equal(result.retryable, false);
+  assert.deepEqual(result, {
+    profile: 'article',
+    format: 'webp',
+    status: 'unconfirmed',
+    reason: 'RESIZE_ENQUEUE_NO_QUEUE',
+    retryable: false,
+  });
 });
 
 test('profile geometry, pipeline and encoder are validated at construction', async () => {
