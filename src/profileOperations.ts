@@ -85,6 +85,14 @@ function sourceOf(media: MediaLike):
     : { issue: 'projection' };
 }
 
+/** What a write is fenced by: the original's revision and the generation of each scope. */
+function versionOf(media: MediaLike, cells: readonly Cell[]): string {
+  return JSON.stringify([
+    media.original?.sourceRevision,
+    ...cells.map(({ scope }) => generationOf(media, scope)),
+  ]);
+}
+
 function failure(error: unknown): {
   status: 'failed';
   reason: string;
@@ -243,7 +251,32 @@ export class ProfileOperations {
         retryable: false,
       });
     }
-    return this.#execute(media, mediaId, this.#plan(media, selected), options);
+    const cells = this.#plan(media, selected);
+    // Taken now: a store's cached document can change in place during the render.
+    const version = versionOf(media, cells);
+    const results = await this.#execute(media, mediaId, cells, options);
+    const refused = results.map((entry) => entry.status === 'superseded');
+    if (!refused.includes(true)) {
+      return results;
+    }
+    // The store refuses a whole batch when another writer stored one of its previews first. The
+    // others are still wanted, unless the original or a generation changed.
+    const now = await Promise.try(() => store.loadMedia(mediaId)).catch(
+      () => null,
+    );
+    const cellsNow = now ? this.#plan(now, selected) : [];
+    if (!now || versionOf(now, cellsNow) !== version) {
+      return results;
+    }
+    const again = await this.#execute(
+      now,
+      mediaId,
+      cellsNow.filter((_, i) => refused[i]),
+      options,
+    );
+    return results.map((entry, i) =>
+      refused[i] ? (again.shift() ?? entry) : entry,
+    );
   }
 
   /** Keep the caller's view even when dispatch needs to recover omitted generation counters. */

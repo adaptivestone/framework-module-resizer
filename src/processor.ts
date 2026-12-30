@@ -819,29 +819,34 @@ export class Processor {
       backfilled,
     } = pending;
 
+    // The write stored the whole request, so there is nothing to read back. With a measured size it
+    // is read: the store may have kept a size the host wrote.
+    if (
+      pending.commitStatus === 'committed' &&
+      generated.length === requested.length &&
+      !backfilled
+    ) {
+      await this.#afterPersist(
+        task.mediaId,
+        'resize worker',
+        pending,
+        undefined,
+        opts.detached,
+      );
+      if (mismatch) {
+        throw mismatch;
+      }
+      return { requested: requested.length, rendered: generated.length };
+    }
+
     // A queued task is complete only when every requested identity is now persisted fresh. Re-read
     // once so the rows of a concurrent worker running the same task (after an expired lease) count:
-    // a variant that failed here may be stored there. Our own generated rows are included too:
-    // the persist returned successfully before #renderPending returned. A row of the identity with
-    // other signatures (another worker's, made with other settings) does not count, so the task
-    // fails and its retry replaces that row. The cleanup deletes after this read, and keeps every
-    // file when it fails.
+    // a variant that failed here may be stored there. A row of the identity with other signatures
+    // (another worker's, made with other settings) does not count, so the task fails and its retry
+    // replaces that row. The cleanup deletes after this read, and keeps every file when it fails.
     let refreshed: MediaLike | null;
     try {
-      // A committed write returned every row it stored: nothing to read back when those rows are the
-      // whole request. A row found fresh at load may be gone by now, and the store may keep a size
-      // the host wrote instead of the measured one.
-      refreshed =
-        pending.commitStatus === 'committed' &&
-        generated.length === requested.length &&
-        !backfilled
-          ? {
-              ...media,
-              original: { ...held, ...originDims },
-              previews: [...(media.previews ?? []), ...generated],
-              resizeGenerations: media.resizeGenerations,
-            }
-          : await mediaStore.loadMedia(task.mediaId);
+      refreshed = await mediaStore.loadMedia(task.mediaId);
     } catch (err) {
       await this.#afterPersist(
         task.mediaId,

@@ -9,6 +9,7 @@ import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
 import { ResizeMediaError } from './errors.ts';
 import { processorOf } from './resizer.ts';
 import {
+  type docMedia,
   MemoryTaskQueue,
   recordingMetrics,
   refKey,
@@ -39,6 +40,12 @@ const profiles = {
     formats: ['webp'],
   },
 } as const satisfies ProfileCatalog;
+
+/** Like a database: every load is a copy, so a write shows only in the next load. */
+const copies = (store: ReturnType<typeof docMedia>) => ({
+  ...store,
+  loadMedia: async (id: string) => structuredClone(await store.loadMedia(id)),
+});
 
 async function imageOf(
   world: Awaited<ReturnType<typeof profileWorld>>,
@@ -469,8 +476,7 @@ for (const [change, uncover] of [
       profiles,
       queue,
       wrapMedia: (store) => ({
-        ...store,
-        loadMedia: async (id) => structuredClone(await store.loadMedia(id)),
+        ...copies(store),
         async commit(request) {
           const run = before;
           before = undefined;
@@ -503,6 +509,81 @@ for (const [change, uncover] of [
     );
   });
 }
+
+test('an observer that changes the row it gets does not fail the task', async () => {
+  const queue = new MemoryTaskQueue();
+  const { images } = await profileWorld({
+    body,
+    profiles,
+    queue,
+    wrapMedia: copies,
+  });
+  images.hook('onPreviewGenerated', (preview) => {
+    delete preview.encodeSig;
+    delete preview.origin;
+  });
+  await images.ensure('m', ['article', 'thumb'], { mode: 'queue' });
+  const task = await queue.claim('default', 60000);
+  assert.ok(task);
+  assert.deepEqual(await processorOf(images).processTask(task), {
+    requested: 3,
+    rendered: 3,
+  });
+});
+
+test('an inline call makes the rest again when another writer stored one of its previews first', async () => {
+  let before: (() => Promise<void>) | undefined;
+  let broken = 0;
+  const world = await profileWorld({
+    body,
+    profiles: {
+      broken: { mode: 'inside', width: 20, pipeline: 'broken' },
+      ...profiles,
+    },
+    pipelines: {
+      default: {},
+      broken: {
+        steps: [
+          () => {
+            broken++;
+            throw new Error('broken step');
+          },
+        ],
+      },
+    },
+    wrapMedia: (store) => ({
+      ...copies(store),
+      async commit(request) {
+        const run = before;
+        before = undefined;
+        await run?.();
+        return store.commit(request);
+      },
+    }),
+  });
+  const { images, doc, build } = world;
+  const other = await build();
+  before = async () => {
+    await other.ensure('m', 'article', { mode: 'inline' });
+  };
+  const report = await images.ensure('m', ['broken', 'article', 'thumb'], {
+    mode: 'inline',
+  });
+  assert.deepEqual(
+    report.results.map((r) => [r.profile, r.format, r.status]),
+    [
+      ['broken', 'webp', 'failed'],
+      ['article', 'webp', 'alreadyReady'],
+      ['thumb', 'jpeg', 'created'],
+      ['thumb', 'webp', 'created'],
+    ],
+  );
+  assert.equal(broken, 1, 'a preview that failed is not made again');
+  assert.deepEqual(
+    images.read(doc, ['article', 'thumb']).map((v) => v.status),
+    ['ready', 'ready', 'ready'],
+  );
+});
 
 test('a merged task keeps local recipes in either order and reports unmatched demand after writing', async () => {
   for (const order of ['first', 'last', 'unmatched']) {
