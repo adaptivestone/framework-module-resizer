@@ -13,7 +13,6 @@ import type {
   DecodeBox,
   Raster,
   RenderOptions,
-  SourceDecoder,
   SourceInfo,
 } from './contracts/decoder.ts';
 import type { HookName } from './contracts/hooks.ts';
@@ -21,7 +20,7 @@ import type { MediaStore } from './contracts/media.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { LeasedTask, TaskEvent } from './contracts/taskQueue.ts';
-import type { DecoderSet, IdentifiedSource } from './decoderSet.ts';
+import { decoder } from './decoders/sharp.ts';
 import type { EncodedImage } from './engines/sharp.ts';
 import {
   ResizeError,
@@ -38,7 +37,7 @@ import { hasErrorClass } from './helpers/errorClass.ts';
 import { logNeverThrow, notRetryable } from './helpers/log.ts';
 import { generationOf, writeExpectation } from './helpers/mediaRevision.ts';
 import { randomHex } from './helpers/random.ts';
-import { checkRaster } from './helpers/raster.ts';
+import { rasterProblem } from './helpers/raster.ts';
 import type { HookBus } from './hooks.ts';
 import { requireMediaId } from './images.ts';
 import { errorCodeLabel, NoopMetrics } from './metrics.ts';
@@ -61,7 +60,6 @@ import {
   runBeforeSteps,
   runRenderPlans,
   SizedRasters,
-  straightAlpha,
 } from './render.ts';
 import { locatorJson, previewOrigin } from './signatures.ts';
 import type {
@@ -145,7 +143,7 @@ function fieldOf(err: object, key: string): unknown {
 
 /**
  * A decode failure as the task reports it: a module error that does not know its media gets the
- * media id (the decoders do not know it), any other module error stays as it is, and anything else
+ * media id (the decoder does not know it), any other module error stays as it is, and anything else
  * is RESIZE_SOURCE_DECODE_FAILED with the original error as its cause (retried).
  */
 function sourceError(err: unknown, mediaId: string): unknown {
@@ -162,43 +160,33 @@ function sourceError(err: unknown, mediaId: string): unknown {
   );
 }
 
-/**
- * "Damaged" holds only when the bytes are the object's and a decoder owns the format. A short
- * download looks like a cut file, and a decoder half-reading a container of a format no decoder of
- * this process lists proves nothing: a rolling deploy must not dead-letter good media.
- */
+/** "Damaged" holds only for the object's own bytes: a short download looks like a cut file. */
 function decodeFailure(
   err: unknown,
   mediaId: string,
   bytes: Buffer,
-  { size, unlistedFormat }: { size?: unknown; unlistedFormat?: string },
+  size: unknown,
 ): unknown {
-  if (ResizeError.isResizeError(err) && err.code === 'RESIZE_SOURCE_DAMAGED') {
-    const why =
-      typeof size === 'number' && size !== bytes.length
-        ? `downloaded ${bytes.length} bytes, the upload stored ${size}`
-        : unlistedFormat === undefined
-          ? undefined
-          : `no decoder in this process lists its stored format '${unlistedFormat}'`;
-    if (why !== undefined) {
-      return new ResizeMediaError(
-        `resize: decoding the source failed for media ${mediaId}: ${why}: ${err.message}`,
-        { mediaId, code: 'RESIZE_SOURCE_DECODE_FAILED', cause: err },
-      );
-    }
+  if (
+    ResizeError.isResizeError(err) &&
+    err.code === 'RESIZE_SOURCE_DAMAGED' &&
+    typeof size === 'number' &&
+    size !== bytes.length
+  ) {
+    return new ResizeMediaError(
+      `resize: decoding the source failed for media ${mediaId}: downloaded ${bytes.length} bytes, the upload stored ${size}: ${err.message}`,
+      { mediaId, code: 'RESIZE_SOURCE_DECODE_FAILED', cause: err },
+    );
   }
   return sourceError(err, mediaId);
 }
 
-/** The original's bytes, the decoder that reads them, and what it measured. */
+/** The original's bytes and what the decoder measured. */
 interface LoadedSource {
   bytes: Buffer;
-  decoder: SourceDecoder;
   info: SourceInfo;
   // The stored length of the upload, to tell a short download from a cut file at render.
   size?: number;
-  // The stored format no decoder of this process lists, when one was stored.
-  unlistedFormat?: string;
 }
 
 /**
@@ -381,16 +369,15 @@ function snapshotOriginal(original: Original): {
 }
 
 /**
- * Download the original once and identify its bytes. The bytes must fit `limits.sourceBytes`: a
+ * Download the original once and measure its bytes. The bytes must fit `limits.sourceBytes`: a
  * driver is asked to refuse a larger object before reading it, and one that cannot is caught here,
- * after the memory is spent but before any decoder sees them. The detected format is the truth: a
+ * after the memory is spent but before the decoder sees them. The detected format is the truth: a
  * stored format that does not match is logged once and the bytes are rendered as what they are. One
  * frame must fit `limits.sourcePixels`; how many frames are decoded is bounded by the plan.
  */
 async function loadSource(
   parts: {
     storage: ResizeStorage;
-    decoders: DecoderSet;
     limits: ResizeLimits;
     logger: ResizeLogger;
     who: string; // the start of its log lines: the worker's, or generate()'s
@@ -398,7 +385,7 @@ async function loadSource(
   original: Original,
   mediaId: string,
 ): Promise<LoadedSource> {
-  const { storage, decoders, limits, logger, who } = parts;
+  const { storage, limits, logger, who } = parts;
   let downloaded: Buffer | Uint8Array;
   try {
     downloaded = await storage.download(original.storageRef, {
@@ -422,37 +409,21 @@ async function loadSource(
     );
   }
   const bytes = asBuffer(downloaded);
-  let identified: IdentifiedSource;
+  const { format: stored, size } = original;
+  let info: SourceInfo;
   try {
-    identified = await decoders.identify(bytes, limits, original.format);
+    info = await decoder.inspect(bytes, limits);
   } catch (err) {
-    // No unlisted format here: `identify` already reports damage on one as a missing decoder.
-    throw decodeFailure(err, mediaId, bytes, { size: original.size });
+    throw decodeFailure(err, mediaId, bytes, size);
   }
-  const { decoder, info, mismatch } = identified;
-  if (mismatch !== undefined) {
-    if (info.format === mismatch.stored) {
-      // A host decoder lists a built-in format and refused these bytes; a later decoder read them.
-      logNeverThrow(
-        logger,
-        `${who}: media ${mediaId} is stored as '${mismatch.stored}'; the first decoder listing '${mismatch.stored}' refused these bytes, and another decoder read them`,
-        undefined,
-        'warn',
-      );
-    } else {
-      const why =
-        mismatch.reason === 'unlisted'
-          ? 'no decoder lists the stored format'
-          : mismatch.reason === 'refused'
-            ? 'its decoder refused the bytes'
-            : 'its decoder read another of its formats';
-      logNeverThrow(
-        logger,
-        `${who}: media ${mediaId} is stored as '${mismatch.stored}' but its bytes are '${info.format}' (${why}); rendering it as '${info.format}'`,
-        undefined,
-        'warn',
-      );
-    }
+  // Imported data may hold no format, or something other than a string.
+  if (typeof stored === 'string' && stored !== '' && stored !== info.format) {
+    logNeverThrow(
+      logger,
+      `${who}: media ${mediaId} is stored as '${stored}' but its bytes are '${info.format}'; rendering it as '${info.format}'`,
+      undefined,
+      'warn',
+    );
   }
   if (info.width * info.height > limits.sourcePixels) {
     throw new ResizeMediaError(
@@ -460,41 +431,26 @@ async function loadSource(
       { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
     );
   }
-  return {
-    bytes,
-    decoder,
-    info,
-    size: original.size,
-    ...(mismatch?.reason === 'unlisted'
-      ? { unlistedFormat: mismatch.stored }
-      : {}),
-  };
+  return { bytes, info, size };
 }
 
-/** The decoder's raster at `box`, checked (shape and pixel budget), in straight alpha. */
+/** The original's pixels at `box`. */
 async function decodeSource(
-  source: LoadedSource,
+  { bytes, size }: LoadedSource,
   box: DecodeBox,
   opts: RenderOptions,
   mediaId: string,
 ): Promise<Raster> {
   try {
-    const raster = await source.decoder.render(source.bytes, box, opts);
-    // A broken raster is the decoder's contract error: decodeFailure passes it on unchanged.
-    checkRaster(raster);
-    // A decoder that ignores its box or decodes more frames than asked must not hand the core more
-    // pixels than the budget the plan was made for.
-    const { width, height, frames = 1 } = raster.info;
-    const budget = Math.min(opts.limits.sourcePixels, opts.limits.inputPixels);
-    if (width * height * frames > budget) {
-      throw new ResizeMediaError(
-        `resize: the decoder returned ${width}×${height}×${frames} pixels, over the pixel budget (${budget}) for media ${mediaId}`,
-        { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
-      );
+    const raster = await decoder.render(bytes, box, opts);
+    // A TIFF can have more channels than a raster holds.
+    const problem = rasterProblem(raster);
+    if (problem !== undefined) {
+      throw new Error(problem);
     }
-    return straightAlpha(raster);
+    return raster;
   } catch (err) {
-    throw decodeFailure(err, mediaId, source.bytes, source);
+    throw decodeFailure(err, mediaId, bytes, size);
   }
 }
 
@@ -589,7 +545,6 @@ export interface ProcessorDeps {
   catalog: Catalog;
   media: MediaStore;
   storage: ResizeStorage;
-  decoders: DecoderSet; // reads the originals: one decode per task
   pipelines: PipelineRegistry;
   hooks: HookBus;
   config: ResizeConfig;
@@ -1020,16 +975,8 @@ export class Processor {
       mode,
       taskId,
     } = args;
-    const {
-      catalog,
-      config,
-      decoders,
-      hooks,
-      logger,
-      name,
-      pipelines,
-      storage,
-    } = this.#deps;
+    const { catalog, config, hooks, logger, name, pipelines, storage } =
+      this.#deps;
     const { limits } = config;
     // An inline failure is the caller's, and no worker is involved: its lines must not claim one.
     const who = mode === 'inline' ? 'resize ensure' : 'resize worker';
@@ -1125,7 +1072,7 @@ export class Processor {
     }
 
     let source: LoadedSource | undefined = await loadSource(
-      { storage, decoders, limits, logger, who },
+      { storage, limits, logger, who },
       original,
       mediaId,
     );
@@ -1203,10 +1150,7 @@ export class Processor {
     ) =>
       decodeBox(from, sharing, {
         atLeastOwnSize,
-        pixelBudget: Math.floor(
-          Math.min(limits.sourcePixels, limits.inputPixels) /
-            framesToDecode(sharing),
-        ),
+        pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
       });
     // Every sampling pass must be stable across request subsets and cache hits. So the box comes
     // from all the profiles of the pipeline, apart from those that are over the memory limit.
@@ -1281,12 +1225,11 @@ export class Processor {
       !info.vector && (hasBeforeSteps || (rules.animate && info.animated))
         ? { width: info.width, height: info.height }
         : undefined;
-    const { decoder } = source;
     const decodeMemory = (plan: VariantPlan, box: DecodeBox) => {
       if (memoryLimit === Number.POSITIVE_INFINITY) {
         return 0;
       }
-      const decoded = decoders.rasterSize(decoder, box, info, limits);
+      const decoded = decoder.rasterSize(box, info, limits);
       // The beforeSteps hold a second copy, and decide the size the previews are made from.
       return hasBeforeSteps
         ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height

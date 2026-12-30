@@ -4,7 +4,6 @@
 // type-checks as that contract, that `NoopMetrics` still takes zero-argument calls, and that a
 // host logger with any `debug` value is a `ResizeLogger`. A contract change that breaks plain
 // objects fails CI here.
-import type { SourceDecoder } from '../contracts/decoder.ts';
 import type { LockStore } from '../contracts/locks.ts';
 import type { MediaStore } from '../contracts/media.ts';
 import type { VariantStep } from '../contracts/pipeline.ts';
@@ -30,22 +29,6 @@ export const unboundedStorage: ResizeStorage = {
   download: async (_ref) => Buffer.alloc(0),
   upload: async () => ({ key: 'k' }),
   publicUrl: () => '',
-};
-
-// A decoder's public-originals flag is optional, on a plain object too.
-export const publicDecoder: SourceDecoder = {
-  formats: ['x'],
-  publicOriginals: true,
-  inspect: async () => ({
-    format: 'x',
-    contentType: 'image/x',
-    width: 1,
-    height: 1,
-  }),
-  render: async () => ({
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  }),
 };
 
 export const tasks: TaskQueue = {
@@ -173,20 +156,6 @@ export const falseGate: TaskQueue = {
   renew: async () => true,
   complete: async () => true,
   fail: async () => true,
-};
-
-export const decoder: SourceDecoder = {
-  formats: ['pdf'],
-  inspect: async () => ({
-    format: 'pdf',
-    contentType: 'application/pdf',
-    width: 1,
-    height: 1,
-  }),
-  render: async () => ({
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  }),
 };
 
 // The sink that records nothing declares its parameters optional, so the zero-argument calls

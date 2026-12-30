@@ -192,6 +192,8 @@ The module writes to the database, not to your object: reload the document after
 
 A refused file throws a `ResizeOriginalError`. With `retryable: false` the file is bad: refuse it. With `true` there is no verdict: try again.
 
+**Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
+
 **SVG** is accepted only when `upload.formats` lists `'svg'`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
@@ -312,7 +314,6 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | `storage`, `media`, `locks` | from the config | Your own [drivers](#drivers). `storage` can be a function that builds it on first use: `storage: () => new S3Storage({ … })` |
 | `tasks` | from the config | Your own task queue. `false`: inline only; for `new Resizer()` leave it out |
 | `drivers` | | Your storage drivers [by name](#drivers-by-name). Not for `new Resizer()` |
-| `decoders` | | More [input formats](./docs/render.md#a-decoder-of-your-own) |
 | `queueName` | `'default'` | The queue of this Resizer's tasks |
 | `coordination` | | See [Coordination](#coordination) |
 | `cleanup` | `false` | See [Deleting files](#deleting-files) |
@@ -320,7 +321,7 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | `config` | | The config in code. For `new Resizer()` only the image settings; for `createResizer()` it is the first argument |
 | `configName` | `'resize'` | `FrameworkResizer` only: the config file to read |
 
-Pass the same `pipelines` and `decoders` in every process, the API and the worker. `new Resizer()` has no config sections: it needs `storage` and `media`. Each of its drivers is an object, or a synchronous function that builds it on first use. A function that returns a promise is refused with `RESIZE_DRIVER_INVALID`: build the driver at once and let it connect on its first call.
+Pass the same `pipelines` in every process, the API and the worker. `new Resizer()` has no config sections: it needs `storage` and `media`. Each of its drivers is an object, or a synchronous function that builds it on first use. A function that returns a promise is refused with `RESIZE_DRIVER_INVALID`: build the driver at once and let it connect on its first call.
 
 ## Config reference
 
@@ -476,8 +477,6 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_CONFIG_UPLOAD_FORMATS_INVALID` | — | See `RESIZE_CONFIG_UPLOAD_INVALID`. |
 | `RESIZE_CONFIG_UPLOAD_INVALID` | — | `upload.maxBytes` is not a positive integer, or `upload.formats` is not a list of format ids → fix that key |
 | `RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID` | — | See `RESIZE_CONFIG_UPLOAD_INVALID`. |
-| `RESIZE_DECODER_INVALID` | `true` | An entry of `decoders` is not a decoder, or it returned a wrong result → fix the decoder |
-| `RESIZE_DECODER_MISSING` | `true` | No decoder in this process reads the stored format → pass the same `decoders` in the API and the worker, or fix `original.format` |
 | `RESIZE_DRIVER_INVALID` | — | A storage driver in `drivers` has no `fromConfig`, or it built something that is not a storage, or `drivers` has another key than `storage`, or a function that builds a driver returned a promise → fix what the message names |
 | `RESIZE_DUPLICATE_RESIZER` | — | `a Resizer named '…' already exists` → construct each name once and use `getResizer(name)` elsewhere. In a test runner see [Tests that evaluate `src/resizer.ts` twice](#tests-that-evaluate-srcresizerts-twice) |
 | `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | Sharp cannot write a format of a profile → use another format |
@@ -520,11 +519,10 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_ORIGINAL_DOWNLOAD_FAILED` | `true` | `adoptOriginal()` could not download the object → read `cause`, then retry |
 | `RESIZE_ORIGINAL_EMPTY` | `false` | The file has no bytes → refuse it |
 | `RESIZE_ORIGINAL_FORMAT_DISABLED` | `false` | The format is not in `upload.formats` or `accept.formats` → allow it, or refuse the file |
-| `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED` | `false` | No decoder reads the file → refuse it, or add a decoder |
+| `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED` | `false` | Sharp does not read this format → refuse the file, or convert it before the upload |
 | `RESIZE_ORIGINAL_INSPECT_FAILED` | `true` | The file could not be read, and it is not clear that it is damaged (a timeout, for example) → retry once, then refuse it |
 | `RESIZE_ORIGINAL_INVALID` | `false` | The file is not a valid image → refuse it |
 | `RESIZE_ORIGINAL_METADATA_MISSING` | `false` | The image has no width or height → refuse it |
-| `RESIZE_ORIGINAL_PUBLIC_REFUSED` | `false` | A public original in a format of your own decoder → make it private, or set `publicOriginals` on the decoder |
 | `RESIZE_ORIGINAL_STORAGE_REF_INVALID` | `true` | The storage driver returned no ref → fix `upload()`. From `adoptOriginal()` it is `false`: `storageRef` is missing or not plain data → pass a plain object |
 | `RESIZE_ORIGINAL_SVG_PUBLIC` | `false` | A public SVG → use `visibility: 'private'` |
 | `RESIZE_ORIGINAL_TOO_LARGE` | `false` | The file is over `maxBytes`, `upload.maxBytes` or `limits.sourceBytes` → refuse it, or raise the limit in the message |
@@ -554,7 +552,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_SIZE_INVALID` | `false` | An unknown profile name, or a task whose profile has other settings in this worker → fix the name, or deploy the same profiles everywhere |
 | `RESIZE_SOURCE_DAMAGED` | `false` | The stored original is cut or corrupt → replace it |
 | `RESIZE_SOURCE_DECODE_FAILED` | `true` | The original could not be decoded, and it is not clear that it is damaged → read `cause`; replace the original if it keeps failing |
-| `RESIZE_SOURCE_FORMAT_UNSUPPORTED` | `false` | No decoder reads the stored original → add a decoder, or replace it |
+| `RESIZE_SOURCE_FORMAT_UNSUPPORTED` | `false` | Sharp does not read the format of the stored original → replace it with a converted file |
 | `RESIZE_SOURCE_METADATA_MISSING` | `false` | The stored original has no width or height → replace it |
 | `RESIZE_SOURCE_TOO_LARGE` | `false` | The original, or a preview of it, is over a limit → raise the limit in the message, or replace the original |
 | `RESIZE_SQS_QUEUE_UNKNOWN` | — | `SqsTaskQueue` has no URL for that queue name → add it to `queues` |
@@ -591,7 +589,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | a preview URL gives 404, but `read()` says `ready` | The file was deleted outside the module → call `invalidate()` for that media, then `ensure()` |
 | a deleted preview is still visible | A CDN or browser cached it → purge the CDN |
 | `the media store did not record the original's dimensions` | A custom store ignores `backfillDims`, or the schema has no numeric `original.width` and `original.height` → fix it |
-| `media … is stored as '…' but its bytes are '…'` | `original.format` is wrong, such as `jpg` → store the decoder's id (`jpeg`) |
+| `media … is stored as '…' but its bytes are '…'` | `original.format` is wrong, such as `jpg` → store the format of the bytes (`jpeg`) |
 | `Input buffer contains unsupported image format` in a step | The step calls `sharp(raster.data)` → use `rasterToSharp(raster)` |
 | `timeout: …% complete` | A resize, an encode or a step is over `limits.processingTimeoutSeconds` → raise it, or make the step cheaper |
 | `the … observers of task … did not settle` | A hook is too slow → make it faster |
@@ -605,7 +603,6 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `media`: your documents | `MongoMediaStore`, `FrameworkMediaStore` | [Media store](./docs/storage.md#a-media-store-of-your-own) |
 | `tasks`: the queue | `MongoTaskQueue`, `SqsTaskQueue` | [Task queue](./docs/queue.md#a-task-queue-of-your-own) |
 | `locks`: only for SQS and similar queues | `MongoLockStore`, `FrameworkLockStore` | [Lock store](./docs/queue.md#a-lock-store-of-your-own) |
-| `decoders`: input formats | Sharp's formats and SVG | [Decoder](./docs/render.md#a-decoder-of-your-own) |
 
 The contracts are abstract classes in `…/drivers.js`. Extend one, or pass any object of the same shape.
 
@@ -871,7 +868,7 @@ Most apps need only the main entry and `…/framework.js`.
 | Import | Purpose and public names |
 |---|---|
 | `@adaptivestone/framework-module-resize` | Application API<br>`ResizeError`, `Resizer`, `createResizer`, `getResizer`, `hasOriginal`, `runWorker`, `CreateResizerOptions`, `ResizerConfig`, `ResizerOptions`, `RunWorkerOptions`, `AdoptOriginalOpts`, `EnsureOptions`, `InvalidateOpts`, `MediaInput`, `Original`, `Preview`, `PreviewReport`, `ProfileCatalog`, `ProfileRead`, `ProfileResult`, `ResizeConfigInput`, `ResizeProfile`, `UploadOriginalOpts` |
-| `…/drivers.js` | Extension contracts and metrics<br>`LockStore`, `LogMetrics`, `MediaStore`, `NoopMetrics`, `ResizeMetrics`, `ResizeStorage`, `SourceDecoder`, `TaskQueue`, `DecodeBox`, `RenderOptions`, `SourceInfo`, `DriverContext`, `DriverRegistry`, `StorageDriver`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `MetricContext`, `MetricLabels`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `LogMetricsOptions`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
+| `…/drivers.js` | Extension contracts and metrics<br>`LockStore`, `LogMetrics`, `MediaStore`, `NoopMetrics`, `ResizeMetrics`, `ResizeStorage`, `TaskQueue`, `DriverContext`, `DriverRegistry`, `StorageDriver`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `MetricContext`, `MetricLabels`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `LogMetricsOptions`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
 | `…/pipeline.js` | Image transforms and hooks<br>`rasterToSharp`, `sharpToRaster`, `Raster`, `RasterInfo`, `HookName`, `HookSignatures`, `HookTaps`, `BeforeStep`, `Pipeline`, `VariantStep`, `ProfileGeometry`, `ProfileVariant` |
 | `…/errors.js` | Error classes<br>`ResizeConfigError`, `ResizeError`, `ResizeGenerateError`, `ResizeMediaError`, `ResizeNoOriginalError`, `ResizeOriginalError`, `ResizeSecurityError`, `ResizeSetupError`, `ResizeStorageError`, `ResizeErrorOptions` |
 | `…/testing.js` | Registry isolation in tests<br>`resetResizerForTests` |

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { type MockFunctionContext, test } from 'node:test';
 import sharp from 'sharp';
-import type { DecodeBox, Raster, RenderOptions } from './contracts/decoder.ts';
+import type { Raster } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { SharpEngine } from './engines/sharp.ts';
@@ -10,11 +10,11 @@ import { rasterToSharp, sharpToRaster } from './pipeline.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { processorOf } from './resizer.ts';
 import { MemoryTaskQueue } from './testHelpers/fakes.ts';
-import { fakePdf, TestPdfDecoder } from './testHelpers/pdfDecoder.ts';
 import { profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { ProfileCatalog } from './types.d.ts';
 
+type Decode = SharpDecoder['render'];
 const FRAMES = 8;
 const png = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: 'red' } })
@@ -32,13 +32,9 @@ const gif = await sharp(
   .gif({ delay: Array(FRAMES).fill(100) })
   .toBuffer();
 
-class CountingDecoder extends SharpDecoder {
-  readonly frames: number[] = [];
-  override render(bytes: Buffer, box: DecodeBox, opts: RenderOptions) {
-    this.frames.push(opts.frames);
-    return super.render(bytes, box, opts);
-  }
-}
+/** The frames each decode was asked for. */
+const framesOf = ({ mock }: { mock: MockFunctionContext<Decode> }) =>
+  mock.calls.map(({ arguments: [, , { frames }] }) => frames);
 
 const profiles = {
   moving: { mode: 'inside', width: 50, formats: ['webp'] },
@@ -63,17 +59,17 @@ const refused = ['failed', 'RESIZE_SOURCE_TOO_LARGE', false];
 // The frames at the source's size and at the preview's, four bytes a pixel.
 const MOVING_BYTES = 4 * FRAMES * (100 * 100 + 50 * 50);
 
-test('limits.previewMemoryBytes refuses an animation before it is decoded and keeps its still sibling', async () => {
+test('limits.previewMemoryBytes refuses an animation before it is decoded and keeps its still sibling', async (t) => {
+  const render = t.mock.method(SharpDecoder.prototype, 'render');
   const run = async (previewMemoryBytes: number, names: string[]) => {
-    const decoder = new CountingDecoder();
     const world = await profileWorld({
       body: gif,
       profiles,
-      decoders: [decoder],
       config: { animated: true, limits: { previewMemoryBytes } },
     });
-    decoder.frames.length = 0;
-    return { rows: await outcomes(world, names), frames: decoder.frames };
+    render.mock.resetCalls();
+    const rows = await outcomes(world, names);
+    return { rows, frames: framesOf(render) };
   };
   const both = ['moving', 'still'];
   assert.deepEqual(await run(MOVING_BYTES, both), {
@@ -274,50 +270,45 @@ test('a profile over limits.previewMemoryBytes does not take the lighter ones of
   }
 });
 
-test('a preview that does not fit beside the shared raster is decoded on its own', async () => {
+test('a preview that does not fit beside the shared raster is decoded on its own', async (t) => {
   // The gallery is the shared 300×225 raster itself, so it needs no pixels of its own.
-  const boxes: number[] = [];
-  class BoxDecoder extends SharpDecoder {
-    override render(bytes: Buffer, box: DecodeBox, opts: RenderOptions) {
-      boxes.push(box.width);
-      return super.render(bytes, box, opts);
-    }
-  }
+  const render = t.mock.method(SharpDecoder.prototype, 'render');
   const world = await profileWorld({
     body: await png(400, 300),
     profiles: {
       card: { mode: 'cover', width: 36, height: 27, formats: ['jpeg'] },
       gallery: { mode: 'inside', width: 300, formats: ['jpeg'] },
     },
-    decoders: [new BoxDecoder()],
     config: { limits: { previewMemoryBytes: 4 * 300 * 225 } },
   });
-  boxes.length = 0;
+  render.mock.resetCalls(); // the check at the upload decodes too
   assert.deepEqual(await outcomes(world, ['card', 'gallery']), [
     ['created'],
     ['created'],
   ]);
-  assert.deepEqual(boxes, [36, 300]);
+  assert.deepEqual(
+    render.mock.calls.map(({ arguments: [, box] }) => box.width),
+    [36, 300],
+  );
 });
 
-test('a large still does not wait in memory beside the frames of an animation', async () => {
+test('a large still does not wait in memory beside the frames of an animation', async (t) => {
+  const render = t.mock.method(SharpDecoder.prototype, 'render');
   const decoded = async (previewMemoryBytes?: number) => {
-    const decoder = new CountingDecoder();
     const world = await profileWorld({
       body: gif,
       profiles: {
         moving: profiles.moving,
         large: { mode: 'inside', width: 300, upscale: true, formats: ['jpeg'] },
       },
-      decoders: [decoder],
       config: { animated: true, limits: { previewMemoryBytes } },
     });
-    decoder.frames.length = 0;
+    render.mock.resetCalls();
     assert.deepEqual(await outcomes(world, ['moving', 'large']), [
       ['created'],
       ['created'],
     ]);
-    return decoder.frames;
+    return framesOf(render);
   };
   assert.deepEqual(await decoded(), [FRAMES]);
   assert.deepEqual(await decoded(MOVING_BYTES), [FRAMES, 1]);
@@ -368,38 +359,30 @@ test('a failed decode takes only its own previews down, in any order of the requ
   }
 });
 
-test('when every decode of a task fails, it is retried if one of them can succeed later', async () => {
+test('when every decode of a task fails, it is retried if one of them can succeed later', async (t) => {
+  const render = t.mock.method(SharpDecoder.prototype, 'render');
   for (const [damaged, stopped] of [
     [1, false],
     [FRAMES, false],
     [1, true], // the worker stops during the last decode, the one of the still
   ] as const) {
     const stop = new AbortController();
-    class Failing extends SharpDecoder {
-      override async render(
-        _bytes: Buffer,
-        _box: DecodeBox,
-        { frames }: RenderOptions,
-      ): Promise<Raster> {
-        if (stopped && frames === 1) {
-          stop.abort();
-        }
-        throw frames === damaged
-          ? new ResizeMediaError('damaged', {
-              code: 'RESIZE_SOURCE_DAMAGED',
-              retryable: false,
-            })
-          : new ResizeMediaError('busy', {
-              code: 'RESIZE_SOURCE_DECODE_FAILED',
-            });
+    render.mock.mockImplementation(async (_bytes, _box, { frames }) => {
+      if (stopped && frames === 1) {
+        stop.abort();
       }
-    }
+      throw frames === damaged
+        ? new ResizeMediaError('damaged', {
+            code: 'RESIZE_SOURCE_DAMAGED',
+            retryable: false,
+          })
+        : new Error('busy');
+    });
     const queue = new MemoryTaskQueue();
     const world = await profileWorld({
       body: gif,
       profiles,
       queue,
-      decoders: [new Failing()],
       config: {
         upload: { verify: 'none' },
         animated: true,
@@ -423,67 +406,6 @@ test('when every decode of a task fails, it is retried if one of them can succee
       await outcomes(world, names),
       damaged === 1 ? failures.reverse() : failures,
     );
-  }
-});
-
-test('a still beside an animation of its size is decoded the same with and without it', async () => {
-  const boxes: [number, number][] = [];
-  /** A vector that has frames, which no built-in decoder reports. */
-  class MovingPdf extends TestPdfDecoder {
-    override async inspect(bytes: Buffer) {
-      return { ...(await super.inspect(bytes)), pages: 2, animated: true };
-    }
-    override async render(bytes: Buffer, box: DecodeBox, opts: RenderOptions) {
-      const { data, info } = await super.render(bytes, box);
-      if (opts.frames === 1) {
-        boxes.push([box.width, box.height]);
-        return { data, info };
-      }
-      return {
-        data: Buffer.concat([data, data]),
-        info: { ...info, frames: 2, delay: [100, 100] },
-      };
-    }
-  }
-  for (const names of [['b'], ['a', 'b']]) {
-    const world = await profileWorld({
-      body: fakePdf(39, 7, [200, 30, 30]),
-      profiles: {
-        a: { mode: 'cover', width: 133, height: 103, formats: ['jpeg'] },
-        b: {
-          mode: 'inside',
-          width: 17,
-          upscale: true,
-          formats: ['webp', 'jpeg'],
-        },
-      },
-      decoders: [new MovingPdf()],
-      config: {
-        animated: true,
-        upload: { formats: ['pdf'] },
-        limits: { previewMemoryBytes: 1344 },
-      },
-    });
-    boxes.length = 0;
-    await world.images.ensure('m', names, { mode: 'inline' });
-    assert.deepEqual(boxes, [[39, 7]], names.join());
-  }
-});
-
-test('a custom decoder may have a rasterSize of its own', async () => {
-  class HostDecoder extends SharpDecoder {
-    async rasterSize(): Promise<string> {
-      return 'not the size of a decode';
-    }
-  }
-  for (const previewMemoryBytes of [undefined, 1_000_000]) {
-    const world = await profileWorld({
-      body: await png(100, 100),
-      profiles: { still: profiles.still },
-      decoders: [new HostDecoder()],
-      config: { limits: { previewMemoryBytes } },
-    });
-    assert.deepEqual(await outcomes(world, ['still']), [['created']]);
   }
 });
 

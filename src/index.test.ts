@@ -54,7 +54,6 @@ describe('public API surface (src/index.ts)', () => {
       drivers.MediaStore,
       drivers.LockStore,
       drivers.TaskQueue,
-      drivers.SourceDecoder,
     ]) {
       const name = v.name;
       assert.equal(typeof v, 'function', `${name} should be a class/function`);

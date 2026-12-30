@@ -9,7 +9,6 @@
 import { Catalog } from './catalog.ts';
 import { deleteRefs, hasDelete, refKey } from './cleanup.ts';
 import { defaultCoordination } from './config/resize.ts';
-import type { SourceDecoder } from './contracts/decoder.ts';
 import type { HookName, HookSignatures, HookTaps } from './contracts/hooks.ts';
 import type { LockStore } from './contracts/locks.ts';
 import type { MediaStore } from './contracts/media.ts';
@@ -22,7 +21,6 @@ import {
   fillCoordination,
   type TaskCoordination,
 } from './coordination.ts';
-import { createDecoderSet, type DecoderSet } from './decoderSet.ts';
 import { Dispatcher } from './dispatcher.ts';
 import { engine } from './engines/sharp.ts';
 import {
@@ -102,7 +100,6 @@ export interface ResizerOptions {
   // from its config file).
   queueName?: string | (() => string);
   pipelines?: Record<string, Pipeline>; // the named pipelines, fixed at construction
-  decoders?: SourceDecoder[]; // asked before the built-in Sharp and SVG decoders; FrameworkResizer passes it through
   // Initial taps — each name infers its typed signature (single fn or array); hook() adds more.
   hooks?: HookTaps;
   // Delete the preview files this Resizer's writes leave unreferenced (default: the config's
@@ -243,8 +240,6 @@ export class Resizer<Name extends string = string> {
   readonly #coordinationSource: ResizerOptions['coordination'];
   readonly #pipelines: PipelineRegistry;
   readonly #hooks: HookBus;
-  // The decoders that read originals, built once: the Processor renders every task through them.
-  readonly #decoders: DecoderSet;
   #builtServices: Services | undefined;
   // A Resizer with a task queue: its Dispatcher, or why it could not be built (each call retries).
   #dispatcher: Dispatcher | undefined;
@@ -297,7 +292,7 @@ export class Resizer<Name extends string = string> {
       });
     }
     // The same for a removed option.
-    for (const option of ['engine']) {
+    for (const option of ['engine', 'decoders']) {
       if (Object.hasOwn(opts, option)) {
         throw new ResizeConfigError(
           `resize: the \`${option}\` option was removed — see UPGRADING.md`,
@@ -358,8 +353,6 @@ export class Resizer<Name extends string = string> {
     this.#coordinationSource = opts.coordination;
     this.#profiles = opts.profiles;
     this.#pipelines = new PipelineRegistry(opts.pipelines);
-    // The host's decoders are checked here (RESIZE_DECODER_INVALID), before the name is registered.
-    this.#decoders = createDecoderSet(opts.decoders);
     this.#hooks = new HookBus({
       logger: this.logger,
       taps: opts.hooks,
@@ -481,7 +474,6 @@ export class Resizer<Name extends string = string> {
       }
       const uploader = new Uploader({
         storage,
-        decoders: this.#decoders,
         config,
         metrics: this.#boundMetrics,
       });
@@ -489,7 +481,6 @@ export class Resizer<Name extends string = string> {
         catalog,
         media,
         storage,
-        decoders: this.#decoders,
         pipelines: this.#pipelines,
         hooks: this.#hooks,
         config,
@@ -658,11 +649,11 @@ export class Resizer<Name extends string = string> {
    * Optional startup check: build the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
    * task queue without gatesByTask); run the optional verify() of the storage and of the media
-   * store, and the lock store's verify(), then each decoder's optional verify(), then a test encode
-   * for each format the profiles use; then check this Resizer's queueName: its timing, the task
-   * queue's own verify(), and that it is served. Framework hosts call it after `Server.init()` to
-   * fail at boot instead of at the first upload or read; it is the one call that rejects for a task
-   * queue that cannot be used (the read path degrades instead).
+   * store, and the lock store's verify(), then a test encode for each format the profiles use; then
+   * check this Resizer's queueName: its timing, the task queue's own verify(), and that it is
+   * served. Framework hosts call it after `Server.init()` to fail at boot instead of at the first
+   * upload or read; it is the one call that rejects for a task queue that cannot be used (the read
+   * path degrades instead).
    * The worker runs the same checks for the queue names it consumes. It also logs a warning when
    * `upload.maxBytes` is above `limits.sourceBytes`: the stricter limit wins, since a task could
    * never read a larger stored file, so the host's larger number silently does nothing. Once per
@@ -695,8 +686,8 @@ export class Resizer<Name extends string = string> {
 
   /**
    * The checks of verify() that need no queue name: the parts, the config, the Resizer-wide queue
-   * set-up, the storage, the media store, the lock store, the decoders and the encoders. Reads no
-   * timing. A storage or lock store already in `verified` is not checked again.
+   * set-up, the storage, the media store, the lock store and the encoders. Reads no timing. A
+   * storage or lock store already in `verified` is not checked again.
    */
   async #verifyServices(verified: Set<object> | undefined): Promise<void> {
     // ready() resolves while the task queue cannot be used; verify() rejects with the reason.
@@ -707,7 +698,6 @@ export class Resizer<Name extends string = string> {
     await verifyPart(this.storage, verified);
     await this.media.verify?.();
     await verifyPart(this.locks, verified);
-    await this.#decoders.verify();
     await engine.verify(catalog.formats, this.config);
   }
 

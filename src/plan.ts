@@ -1,5 +1,5 @@
 // The pure plan: which exact size each missing preview gets, which variants share one render, the
-// box a decoder renders and how many frames it decodes. Today's size rules made explicit, as plain
+// box the decoder renders and how many frames it decodes. Today's size rules made explicit, as plain
 // values: no Sharp, no port, no I/O. The Processor turns the plan into pixels.
 import type { DecodeBox, SourceInfo } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
@@ -171,7 +171,7 @@ export function groupBySize(plans: readonly VariantPlan[]): VariantPlan[] {
 }
 
 /**
- * The box a decoder renders: the source scaled by the largest factor any plan needs. With
+ * The box the decoder renders: the source scaled by the largest factor any plan needs. With
  * `atLeastOwnSize` (beforeSteps see the whole source) it is at least the source's own size; a
  * raster box never exceeds the source, a vector box may, up to `pixelBudget`. The plans of a whole
  * pipeline can need more than the budget, and must not take the smaller outputs down with them.
@@ -203,7 +203,7 @@ export function decodeBox(
   // The source's own size, when that fits, before the scale of a box that just fits the budget.
   const own = { width: Math.ceil(w), height: Math.ceil(h) };
   // The scale at which (w × scale + 1) × (h × scale + 1) is the budget: the box is rounded down,
-  // and a decoder that keeps the proportions may round each side up.
+  // and the decoder keeps the proportions, so it may round each side up.
   const area = w * h;
   const sum = w + h;
   scale =

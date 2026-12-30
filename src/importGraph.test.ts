@@ -3,7 +3,8 @@
 //   reachable from src/index.ts and fail if it reaches the framework, the framework adapter, the
 //   ResizeTask model or the CLI command;
 // - drivers import only contracts, errors, helpers, types and other drivers, never core code;
-// - decoders and the engine likewise import only contracts, errors, helpers, types and their own kind;
+// - the decoder and the engine likewise import only contracts, errors, helpers, types and their own
+//   files, and the decoder also Sharp's raw output from engines/sharpRaster.ts;
 // - plan.ts (the pure size plan) reaches no sharp at runtime and imports no port but the decoder
 //   and pipeline types;
 // - helpers and contracts are leaves: they import only each other, errors and types;
@@ -137,12 +138,13 @@ test('drivers import only contracts, errors, helpers, types and other drivers', 
   assert.deepEqual(offending, []);
 });
 
-test('decoders import only contracts, errors, helpers, types and other decoders', () => {
+test('the decoder imports only contracts, errors, helpers, types, its own files and engines/sharpRaster.ts', () => {
   const allowed = (t: string) =>
     t.startsWith('contracts/') ||
     t === 'errors.ts' ||
     t.startsWith('helpers/') ||
     t === 'types.d.ts' ||
+    t === 'engines/sharpRaster.ts' ||
     t.startsWith('decoders/');
   const decoders = sourceFiles().filter((f) => f.startsWith('decoders/'));
   assert.ok(

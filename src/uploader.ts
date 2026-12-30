@@ -1,13 +1,13 @@
-// Stores an original as uploaded. The decoders measure it (format, size, frames) to check the upload
-// rules, and decode it once unless `upload.verify` is 'none'; the bytes go to storage unchanged.
+// Stores an original as uploaded. The decoder measures it (format, size, frames) to check the upload
+// rules, and decodes it once unless `upload.verify` is 'none'; the bytes go to storage unchanged.
 // It also measures an object already in storage, and always decodes it once, so a host can put what
-// it holds on the module without uploading it again. It needs only the storage, the decoders and the
-// image config; it creates no media, queues no work and logs nothing. Each upload and each adoption
-// is timed on the metrics sink, whatever its outcome.
-import type { SourceDecoder, SourceInfo } from './contracts/decoder.ts';
+// it holds on the module without uploading it again. It needs only the storage and the image config;
+// it creates no media, queues no work and logs nothing. Each upload and each adoption is timed on the
+// metrics sink, whatever its outcome.
+import type { SourceInfo } from './contracts/decoder.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
-import type { DecoderSet, IdentifiedSource } from './decoderSet.ts';
+import { decoder } from './decoders/sharp.ts';
 import {
   type ResizeError,
   ResizeMediaError,
@@ -16,10 +16,9 @@ import {
   ResizeStorageError,
 } from './errors.ts';
 import { asBuffer, isByteArray, isBytes } from './helpers/bytes.ts';
-import { hasErrorClass } from './helpers/errorClass.ts';
 import { isModuleError, messageText, notRetryable } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
-import { engineDetail, isUnsupportedBytes } from './helpers/sharpError.ts';
+import { engineDetail } from './helpers/sharpError.ts';
 import { errorCodeLabel, NoopMetrics } from './metrics.ts';
 import { locatorJson } from './signatures.ts';
 import type {
@@ -34,8 +33,7 @@ import type {
 /** The public method a message speaks for: a host reads which call refused its object. */
 type Verb = 'uploadOriginal' | 'adoptOriginal';
 
-interface IdentifiedOriginal {
-  decoder: SourceDecoder;
+interface MeasuredOriginal {
   info: SourceInfo;
   format: OriginalFormat;
   contentType: string;
@@ -45,15 +43,15 @@ interface IdentifiedOriginal {
 }
 
 /**
- * The upload codes of the decoder codes that say what is wrong with the original. A storage driver's
+ * The upload codes of the decoder's codes that say what is wrong with the original. A storage driver's
  * RESIZE_SOURCE_TOO_LARGE never reaches this map: it counts bytes, not pixels, and adoption passes
  * it on, or names the call's own `maxBytes`.
  */
 const ORIGINAL_CODES = new Map([
   ['RESIZE_SOURCE_FORMAT_UNSUPPORTED', 'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED'],
   ['RESIZE_SOURCE_METADATA_MISSING', 'RESIZE_ORIGINAL_METADATA_MISSING'],
-  // Sharp's pixel limit, and the SVG decoder's own check of limits.sourcePixels, before it
-  // reads the natural size.
+  // Sharp's pixel limit, and the check of an SVG against limits.sourcePixels before its natural
+  // size is read.
   ['RESIZE_SOURCE_TOO_LARGE', 'RESIZE_ORIGINAL_TOO_MANY_PIXELS'],
 ]);
 
@@ -82,12 +80,6 @@ const overMaxBytes = (cap: number): ResizeOriginalError =>
     { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
   );
 
-/** The classes of a wiring bug, not an invalid original (a host's subclass of one counts too). */
-const WIRING_ERRORS: ReadonlySet<string> = new Set([
-  'ResizeSetupError',
-  'ResizeConfigError',
-]);
-
 /** The engine's line for an upload's message: one line, short, since it may reach an end user. */
 function uploadDetail(message: string): string {
   return engineDetail(message).slice(0, 200);
@@ -95,27 +87,21 @@ function uploadDetail(message: string): string {
 
 /**
  * The engine's own line for a damage error. The error's message is the worker's, which can talk
- * about limits.failOn; a decoder's damage without an engine error has only that message.
+ * about limits.failOn.
  */
 function damageDetail(err: ResizeError): string {
-  return uploadDetail(
-    messageText(err.cause instanceof Error ? err.cause : err),
-  );
+  return uploadDetail(messageText(err.cause));
 }
 
 /**
- * What a decoder rejected the original with, as an upload error. Only a failure that names the
- * bytes refuses them for good; any other failure of a decoder gives no verdict on them, so a retry
- * may help. A host decoder's final refusal (`retryable: false`), at `inspect` or in the upload check,
- * keeps its code and `retryable`. A setup or config error is a wiring bug, not an invalid original,
- * and passes through unchanged; the class is told by the brand and the class names, so an error
- * from a duplicate copy of the package counts too.
+ * What the decoder rejected the original with, as an upload error. Only a failure that names the
+ * bytes refuses them for good; any other failure gives no verdict on them, so a retry may help.
  */
 function originalError(cause: unknown, verb: Verb): ResizeError {
   if (!isModuleError(cause)) {
     const message = messageText(cause);
     const detail = uploadDetail(message);
-    return isUnsupportedBytes(cause)
+    return message.includes('unsupported image format')
       ? new ResizeOriginalError(
           `resize ${verb}: bytes are not a supported image: ${detail}`,
           { code: 'RESIZE_ORIGINAL_INVALID', cause },
@@ -124,9 +110,6 @@ function originalError(cause: unknown, verb: Verb): ResizeError {
           `resize ${verb}: the decoder could not read the image: ${detail}`,
           { code: 'RESIZE_ORIGINAL_INSPECT_FAILED', retryable: true, cause },
         );
-  }
-  if (hasErrorClass(cause, WIRING_ERRORS)) {
-    return cause;
   }
   if (cause.code === 'RESIZE_SOURCE_DAMAGED') {
     const detail = damageDetail(cause);
@@ -148,13 +131,19 @@ function originalError(cause: unknown, verb: Verb): ResizeError {
     : new ResizeOriginalError(cause.message, { code, cause });
 }
 
-/** One real decode: a truncated body often passes `inspect`, which reads only the header. */
+/**
+ * One real decode of the first frame: a truncated body often passes `inspect`, which reads only the
+ * header. Not of an SVG: `inspect` has parsed its XML, and a render would start a process per upload.
+ */
 async function verifyDecodes(
-  { decoder, info }: IdentifiedOriginal,
+  info: SourceInfo,
   body: Buffer,
   config: ResizeConfig,
   verb: Verb,
 ): Promise<void> {
+  if (info.vector) {
+    return;
+  }
   try {
     await decoder.render(
       body,
@@ -163,17 +152,13 @@ async function verifyDecodes(
     );
   } catch (cause) {
     if (isModuleError(cause)) {
-      if (hasErrorClass(cause, WIRING_ERRORS)) {
-        throw cause;
-      }
       if (cause.code === 'RESIZE_SOURCE_DAMAGED') {
         throw new ResizeOriginalError(
           `resize ${verb}: the image is damaged: ${damageDetail(cause)}`,
           { code: 'RESIZE_ORIGINAL_DAMAGED', cause },
         );
       }
-      // The decoder's own word that no retry can help (an encrypted PDF) stands, as at `inspect`.
-      if (ORIGINAL_CODES.has(cause.code) || notRetryable(cause)) {
+      if (ORIGINAL_CODES.has(cause.code)) {
         throw originalError(cause, verb);
       }
     }
@@ -186,19 +171,17 @@ async function verifyDecodes(
 }
 
 /** Upload, adoption and rendering check a single frame. The render plan caps the decoded stack. */
-async function identifyOriginal(
-  decoders: DecoderSet,
+async function measureOriginal(
   body: Buffer,
   config: ResizeConfig,
   verb: Verb,
-): Promise<IdentifiedOriginal> {
-  let identified: IdentifiedSource;
+): Promise<MeasuredOriginal> {
+  let info: SourceInfo;
   try {
-    identified = await decoders.identify(body, config.limits);
+    info = await decoder.inspect(body, config.limits);
   } catch (cause) {
     throw originalError(cause, verb);
   }
-  const { info } = identified;
   if (info.width * info.height > config.limits.sourcePixels) {
     throw new ResizeOriginalError(
       `resize ${verb}: image ${info.width}x${info.height}x1f exceeds limits.sourcePixels (${config.limits.sourcePixels})`,
@@ -206,12 +189,11 @@ async function identifyOriginal(
     );
   }
   return {
-    decoder: identified.decoder,
     info,
     format: info.format,
     contentType: info.contentType,
     extension: info.format === 'jpeg' ? 'jpg' : info.format,
-    // A vector source may report a fractional natural size.
+    // An SVG may have a fractional size.
     width: Math.max(1, Math.round(info.width)),
     height: Math.max(1, Math.round(info.height)),
   };
@@ -220,7 +202,7 @@ async function identifyOriginal(
 function originalRecord(
   storageRef: StorageRef,
   size: number,
-  { format, contentType, width, height }: IdentifiedOriginal,
+  { format, contentType, width, height }: MeasuredOriginal,
 ): Required<Original> {
   return {
     storageRef,
@@ -302,7 +284,6 @@ function acceptRules(accept: unknown, config: ResizeConfig): AcceptRules {
 
 export interface UploaderDeps {
   storage: ResizeStorage;
-  decoders: DecoderSet;
   config: ResizeConfig;
   // Where each upload is recorded (a Resizer passes its bound sink); default: nothing is recorded.
   metrics?: ResizeMetrics;
@@ -312,13 +293,11 @@ const noMetrics = new NoopMetrics();
 
 export class Uploader {
   readonly #storage: ResizeStorage;
-  readonly #decoders: DecoderSet;
   readonly #config: ResizeConfig;
   readonly #metrics: ResizeMetrics;
 
   constructor(deps: UploaderDeps) {
     this.#storage = deps.storage;
-    this.#decoders = deps.decoders;
     this.#config = deps.config;
     this.#metrics = deps.metrics ?? noMetrics;
   }
@@ -392,12 +371,7 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
       );
     }
-    const measured = await identifyOriginal(
-      this.#decoders,
-      body,
-      config,
-      'uploadOriginal',
-    );
+    const measured = await measureOriginal(body, config, 'uploadOriginal');
     if (!config.upload.formats.includes(measured.format)) {
       throw new ResizeOriginalError(
         `resize uploadOriginal: format ${measured.format} is disabled by upload.formats`,
@@ -423,11 +397,14 @@ export class Uploader {
         );
       }
     }
-    if (visibility === 'public') {
-      this.#checkPublic(measured, 'uploadOriginal');
+    if (visibility === 'public' && measured.format === 'svg') {
+      throw new ResizeOriginalError(
+        'resize uploadOriginal: SVG originals must be stored privately',
+        { code: 'RESIZE_ORIGINAL_SVG_PUBLIC' },
+      );
     }
     if (config.upload.verify === 'decode') {
-      await this.#decodeCheck(measured, body, 'uploadOriginal');
+      await verifyDecodes(measured.info, body, config, 'uploadOriginal');
     }
     const key = `originals/${randomHex()}.${measured.extension}`;
     let ref: StorageRef;
@@ -534,16 +511,14 @@ export class Uploader {
       });
     }
     const body = asBuffer(downloaded);
-    const measured = await identifyOriginal(
-      this.#decoders,
-      body,
-      this.#config,
-      'adoptOriginal',
-    );
-    if (this.#isPublic(ref)) {
-      this.#checkPublic(measured, 'adoptOriginal');
+    const measured = await measureOriginal(body, this.#config, 'adoptOriginal');
+    if (measured.format === 'svg' && this.#isPublic(ref)) {
+      throw new ResizeOriginalError(
+        'resize adoptOriginal: this SVG object is public — move it to private storage first; SVG originals stay private',
+        { code: 'RESIZE_ORIGINAL_SVG_PUBLIC' },
+      );
     }
-    await this.#decodeCheck(measured, body, 'adoptOriginal');
+    await verifyDecodes(measured.info, body, this.#config, 'adoptOriginal');
     return originalRecord(ref, body.byteLength, measured);
   }
 
@@ -590,44 +565,6 @@ export class Uploader {
       return true;
     } catch {
       return false;
-    }
-  }
-
-  /**
-   * The rule for a public original: never an SVG, and otherwise only what its decoder says is safe,
-   * since a host decoder's source kind may hold anything.
-   */
-  #checkPublic({ decoder, format }: IdentifiedOriginal, verb: Verb): void {
-    if (format === 'svg') {
-      throw new ResizeOriginalError(
-        verb === 'uploadOriginal'
-          ? 'resize uploadOriginal: SVG originals must be stored privately'
-          : 'resize adoptOriginal: this SVG object is public — move it to private storage first; SVG originals stay private',
-        { code: 'RESIZE_ORIGINAL_SVG_PUBLIC' },
-      );
-    }
-    if (decoder.publicOriginals !== true) {
-      throw new ResizeOriginalError(
-        verb === 'uploadOriginal'
-          ? `resize uploadOriginal: format '${format}' is stored privately unless its decoder sets publicOriginals: true — pass visibility: 'private', or set publicOriginals on the decoder`
-          : `resize adoptOriginal: this '${format}' object is public, and its decoder does not set publicOriginals: true — move it to private storage, or set publicOriginals on the decoder`,
-        { code: 'RESIZE_ORIGINAL_PUBLIC_REFUSED' },
-      );
-    }
-  }
-
-  /**
-   * One decode of the first frame. No vector source renders on the request path: inspect has parsed
-   * an SVG's XML, and its render starts a process per upload. A host's vector decoder says so with
-   * `vector`.
-   */
-  async #decodeCheck(
-    measured: IdentifiedOriginal,
-    body: Buffer,
-    verb: Verb,
-  ): Promise<void> {
-    if (measured.format !== 'svg' && !measured.info.vector) {
-      await verifyDecodes(measured, body, this.#config, verb);
     }
   }
 }

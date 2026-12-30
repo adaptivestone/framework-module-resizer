@@ -1,7 +1,7 @@
 // Reads the engine's error text, the only place it says what went wrong. A Sharp upgrade that
 // changes a message makes src/decoders/sharp.test.ts fail, and until then costs five attempts
-// instead of one. Never add `unsupported image format` to the damage list: on a worker it means a
-// format this process has no decoder for, and a rolling deploy must not dead-letter good media.
+// instead of one. Never add `unsupported image format` to the damage list: the Sharp of a newer
+// worker may read the format, and a rolling deploy must not dead-letter good media.
 // libvips keeps one error buffer per process, so a decode can find it emptied by another one at the
 // same moment, also by one that succeeds. The corrupt-header prefix or a seek line with nothing after
 // it is therefore no evidence of damage: it stays retryable, and a file holding only PNG magic bytes
@@ -38,20 +38,10 @@ export function isEngineDamage(message: string): boolean {
   return !NOT_DAMAGE.test(message) && DAMAGE.test(engineDetail(message));
 }
 
-// The errors of bytes no loader of this build recognises, as a built-in decoder rejected with them.
-// Kept by identity, not read from the message: a host decoder's error may hold the same words and
-// say nothing about the bytes. The error itself stays as it is, so a worker retries it.
-const UNSUPPORTED_BYTES = new WeakSet<object>();
-
-/** A built-in decoder's word that no loader recognises the bytes. Never read on a worker. */
-export function isUnsupportedBytes(err: unknown): boolean {
-  return UNSUPPORTED_BYTES.has(err as object);
-}
-
 /**
  * The error to throw for what Sharp rejected with: a ResizeMediaError for damage or the pixel
- * limit, else `err` itself, which the caller reports as a retryable failure. A decoder does not
- * know its media: the caller adds the id. `failOn` is what the failed call ran at: leave it out for
+ * limit, else `err` itself, which the caller reports as a retryable failure. The decoder does not
+ * know the media: the caller adds the id. `failOn` is what the failed call ran at: leave it out for
  * a call that did not use limits.failOn, and the message does not name it.
  */
 export function sharpDecodeError(
@@ -78,9 +68,6 @@ export function sharpDecodeError(
   if (detail === '' && err.message.startsWith(CORRUPT_HEADER)) {
     // Sharp made this error for this one failure, so the text can change here.
     err.message = `${CORRUPT_HEADER} the engine gave no detail`;
-  }
-  if (err.message.includes('unsupported image format')) {
-    UNSUPPORTED_BYTES.add(err);
   }
   return err;
 }

@@ -331,25 +331,9 @@ describe('flushAtShutdown', () => {
   });
 });
 
-for (const option of ['decoders']) {
-  test(`a \`${option}\` key in a config file is refused by verify(), naming the option`, async () => {
-    installApp({
-      resize: { ...makeResizeConfig({ storage: localStorage }), [option]: [] },
-    });
-    await assert.rejects(
-      new FrameworkResizer().verify(),
-      configError(
-        'RESIZE_CONFIG_INVALID',
-        `\`${option}\` is not a config key`,
-        `new FrameworkResizer({ ${option} })`,
-      ),
-    );
-  });
-}
-
 test('FrameworkResizer refuses a removed option', () => {
   installApp();
-  for (const option of ['engine']) {
+  for (const option of ['engine', 'decoders']) {
     assert.throws(
       () => new FrameworkResizer({ storage, [option]: {} }),
       configError(

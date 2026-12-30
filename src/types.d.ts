@@ -241,9 +241,9 @@ export interface InvalidateOpts {
 // How strict decoding is: Sharp's `failOn`, from least to most strict.
 export type ResizeFailOn = 'none' | 'truncated' | 'error' | 'warning';
 
-// Decode/decompression-bomb guards (`ResizeConfig.limits`). Every decoder receives them.
+// Decode/decompression-bomb guards (`ResizeConfig.limits`).
 export interface ResizeLimits {
-  inputPixels: number; // default 268402689 — sharp limitInputPixels (decoder bomb guard)
+  inputPixels: number; // default 268402689 — sharp limitInputPixels
   sourcePixels: number; // default 50_000_000 per source frame, also bounds the decoded stack
   sourceBytes: number; // default 268_435_456 — largest original a worker or adoptOriginal() reads into memory
   resultDimension: number; // default 5000 — cap on each output dimension

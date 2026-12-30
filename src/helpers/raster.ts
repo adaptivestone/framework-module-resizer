@@ -1,6 +1,5 @@
-// The shape check for the rasters that decoders and steps return.
+// The shape check for the rasters that the decoder and the steps return.
 import type { Raster, RasterInfo } from '../contracts/decoder.ts';
-import { ResizeSetupError } from '../errors.ts';
 
 const isPositiveInteger = (n: unknown): n is number =>
   typeof n === 'number' && Number.isInteger(n) && n > 0;
@@ -48,15 +47,4 @@ export function rasterProblem(value: unknown): string | undefined {
     return `\`data\` holds ${data.length} bytes, not width × height × channels × frames (${expected})`;
   }
   return undefined;
-}
-
-/** Rejects a decoder's raster that is not a Raster. */
-export function checkRaster(raster: Raster): void {
-  const problem = rasterProblem(raster);
-  if (problem !== undefined) {
-    throw new ResizeSetupError(
-      `resize: a decoder returned an invalid raster: ${problem}`,
-      { code: 'RESIZE_DECODER_INVALID' },
-    );
-  }
 }

@@ -145,14 +145,14 @@ test('every error code a shipped file uses is in RESIZE_ERROR_CODES, and every e
   assert.ok(RESIZE_ERROR_CODES.has('RESIZE_METRICS_INVALID'));
 });
 
-// The Processor renders through the decoder port and the plan: no source kind gets a branch.
+// The Processor renders through the decoder and the plan: no source kind gets a branch.
 test('the Processor has no SVG branch', () => {
   assert.equal(read('processor.ts').includes("'svg'"), false);
 });
 
-// SVG markup is untrusted: only the SVG decoder measures and renders it, so no other file reaches
+// SVG markup is untrusted: only decoders/svg.ts measures and renders it, so no other file reaches
 // the SVG helpers.
-test('only the SVG decoder imports the SVG helpers', () => {
+test('only decoders/svg.ts imports the SVG helpers', () => {
   const helpers = ['helpers/svgDimensions.ts', 'helpers/svgRaster.ts'];
   const svgImports = localImports('decoders/svg.ts', { types: true });
   assert.ok(
@@ -167,15 +167,6 @@ test('only the SVG decoder imports the SVG helpers', () => {
           .filter((t) => helpers.includes(t))
           .map((t) => `${f} → ${t}`),
       ),
-    [],
-  );
-});
-
-// A new source kind is a decoder the host passes in `decoders`: no shipped file names a format the
-// package does not read. The test-only PDF decoder (testHelpers/pdfDecoder.ts) proves it.
-test('no shipped file names the pdf format', () => {
-  assert.deepEqual(
-    sourceFiles().filter((f) => /['"`]pdf['"`]/.test(read(f))),
     [],
   );
 });

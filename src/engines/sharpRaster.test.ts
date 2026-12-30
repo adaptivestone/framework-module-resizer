@@ -6,7 +6,6 @@ import sharp from 'sharp';
 import type { Raster } from '../contracts/decoder.ts';
 import { ResizeError } from '../errors.ts';
 import {
-  checkRaster,
   limitStepRaster,
   rasterProblem,
   stepRasterTimeout,
@@ -47,10 +46,8 @@ async function threeFrameGif(): Promise<Buffer> {
     .toBuffer();
 }
 
-test('checkRaster rejects a raster that is not a Raster with RESIZE_DECODER_INVALID', () => {
-  const valid = solid(10, 10, [1, 2, 3]);
-  assert.equal(rasterProblem(valid), undefined);
-  assert.doesNotThrow(() => checkRaster(valid));
+test('rasterProblem says why a value is not a Raster', () => {
+  assert.equal(rasterProblem(solid(10, 10, [1, 2, 3])), undefined);
   const invalid: unknown[] = [
     { data: Buffer.alloc(299), info: { width: 10, height: 10, channels: 3 } },
     { data: Buffer.alloc(500), info: { width: 10, height: 10, channels: 5 } },
@@ -66,15 +63,6 @@ test('checkRaster rejects a raster that is not a Raster with RESIZE_DECODER_INVA
   ];
   for (const raster of invalid) {
     assert.equal(typeof rasterProblem(raster), 'string');
-    assert.throws(
-      () => checkRaster(raster as Raster),
-      (err) => {
-        assert.ok(ResizeError.isResizeError(err));
-        assert.equal(err.name, 'ResizeSetupError');
-        assert.equal(err.code, 'RESIZE_DECODER_INVALID');
-        return true;
-      },
-    );
   }
 });
 

@@ -165,30 +165,8 @@ test('a config object and one call: a storage driver registered by name and the 
   assert.equal(fake.built.length, 1);
 });
 
-for (const option of ['decoders']) {
-  test(`a \`${option}\` key in the config is refused, naming the option`, () => {
-    assert.throws(
-      () =>
-        buildLazyResizer(
-          {
-            [option]: [],
-            storage: { driver: 'memory' },
-            database: DATABASE,
-          } as never,
-          { drivers: { storage: { memory: memoryStorageDriver() } } },
-        ),
-      (err: ResizeError) => {
-        assert.ok(err instanceof ResizeConfigError);
-        assert.equal(err.code, 'RESIZE_CONFIG_INVALID');
-        assert.ok(err.message.includes(`\`${option}\` is not a config key`));
-        return true;
-      },
-    );
-  });
-}
-
 test('a removed option is refused, not ignored', () => {
-  for (const option of ['engine']) {
+  for (const option of ['engine', 'decoders']) {
     assert.throws(
       () =>
         buildLazyResizer(

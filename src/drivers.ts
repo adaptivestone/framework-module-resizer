@@ -1,10 +1,4 @@
 // Extension contracts. Concrete drivers have isolated subpaths for optional peers.
-export {
-  type DecodeBox,
-  type RenderOptions,
-  SourceDecoder,
-  type SourceInfo,
-} from './contracts/decoder.ts';
 // The driver factories: how a config section becomes a part (`fromConfig` on a registered driver).
 export type {
   DriverContext,

@@ -17,9 +17,8 @@ import {
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import sharp from 'sharp';
-import type { Raster, SourceDecoder, SourceInfo } from './contracts/decoder.ts';
 import type { ResizeStorage, StorageUploadArgs } from './contracts/storage.ts';
-import { createDecoderSet, DecoderSet } from './decoderSet.ts';
+import { SharpDecoder } from './decoders/sharp.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import {
   type ResizeError,
@@ -68,7 +67,6 @@ const svg = (attributes: string, inner = '') =>
     `<svg xmlns="http://www.w3.org/2000/svg" ${attributes}>${inner}</svg>`,
   );
 const smallSvg = svg('width="40" height="20"');
-const somePdf = Buffer.from('%PDF-1.7 not really');
 const text = Buffer.from('<html><body>not an image</body></html>');
 /** Only the magic bytes: Sharp takes it for a PNG and fails with an empty message. */
 const pngMagic = png.subarray(0, 8);
@@ -88,27 +86,6 @@ const cutJpeg = cut(await noisy.clone().jpeg().toBuffer());
 const cutPng = cut(await noisy.clone().png().toBuffer());
 const cutGif = cut(await noisy.clone().gif().toBuffer());
 
-const pdfInfo: SourceInfo = {
-  format: 'pdf',
-  contentType: 'application/pdf',
-  width: 120.4,
-  height: 80.6,
-};
-const anyRaster: Raster = {
-  data: Buffer.alloc(3),
-  info: { width: 1, height: 1, channels: 3 },
-};
-
-/** A host's decoder of 'pdf' that reads any bytes, with `parts` replaced. */
-const pdfs = (parts: Partial<SourceDecoder> = {}) =>
-  new DecoderSet([
-    {
-      formats: ['pdf'],
-      inspect: async () => pdfInfo,
-      render: async () => anyRaster,
-      ...parts,
-    },
-  ]);
 const throwing = (error: unknown) => async (): Promise<never> => {
   throw error;
 };
@@ -136,12 +113,11 @@ function unreadableValues(): unknown[] {
 
 interface World {
   config?: DeepPartial<ResizeConfig>;
-  decoders?: DecoderSet;
   storage?: Partial<ResizeStorage>;
 }
 
 /** An Uploader over storage that keeps what it is given, and publishes all but a private ref. */
-function world({ config = {}, decoders, storage: over }: World = {}) {
+function world({ config = {}, storage: over }: World = {}) {
   const uploads: StorageUploadArgs[] = [];
   const files = new Map<string, Buffer>();
   const metrics = recordingMetrics();
@@ -161,7 +137,6 @@ function world({ config = {}, decoders, storage: over }: World = {}) {
       },
       ...over,
     },
-    decoders: decoders ?? createDecoderSet(),
     metrics,
     config: makeImageConfig(config),
   });
@@ -218,11 +193,7 @@ async function localFs(t: TestContext) {
   });
   const storage = new LocalFsStorage({ rootDir, publicBaseUrl: '/media' });
   const uploader = (config: DeepPartial<ResizeConfig> = {}) =>
-    new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig(config),
-    });
+    new Uploader({ storage, config: makeImageConfig(config) });
   return { rootDir, privateDir, uploader };
 }
 
@@ -259,7 +230,7 @@ describe('an original as stored', () => {
     '<?xml version="1.0" encoding="ISO-8859-1"?><svg xmlns="http://www.w3.org/2000/svg" width="9" height="7"><text>é</text></svg>',
     'latin1',
   );
-  const formats = ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg', 'tiff', 'pdf'];
+  const formats = ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg', 'tiff'];
 
   for (const verify of ['none', 'decode'] as const) {
     test(`the bytes are stored unchanged and measured upright, and adopting them gives the same record: upload.verify '${verify}'`, async () => {
@@ -289,11 +260,9 @@ describe('an original as stored', () => {
           100,
         ],
         ['ISO-8859-1 SVG', latin1, 'svg', 'image/svg+xml', 9, 7],
-        ['a host format', somePdf, 'pdf', 'application/pdf', 120, 81],
       ] as const) {
         const { uploader, uploads, files } = world({
           config: { upload: { verify, formats } },
-          decoders: format === 'pdf' ? pdfs() : undefined,
         });
         const stored = await uploader.upload({
           body: new Uint8Array(body),
@@ -391,15 +360,14 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
   function call(
     verb: (typeof calls)[number],
     body: Buffer,
-    { config = {}, ...rest }: World,
+    config: DeepPartial<ResizeConfig> = {},
   ) {
     const upload: DeepPartial<ResizeConfig['upload']> = {
+      ...config.upload,
       verify: verb === 'uploadOriginal' ? 'decode' : 'none',
-      formats: ['jpeg', 'png', 'webp', 'gif', 'svg', 'pdf'],
     };
     const { uploader, uploads, files } = world({
       config: { ...config, upload },
-      ...rest,
     });
     const visibility = 'private';
     files.set('k', body);
@@ -411,14 +379,19 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
   }
 
   /** `line` is the message after the name of the call; `message` a whole message, of the decoder's. */
-  type Verdict = Refusal & World & { body?: Buffer; line?: string | RegExp };
+  type Verdict = Refusal & {
+    body?: Buffer;
+    config?: DeepPartial<ResizeConfig>;
+    line?: string | RegExp;
+  };
 
   async function refusedByBoth(verdicts: Record<string, Verdict>) {
-    for (const [what, { body = somePdf, line, ...verdict }] of Object.entries(
-      verdicts,
-    )) {
+    for (const [
+      what,
+      { body = png, config, line, ...verdict },
+    ] of Object.entries(verdicts)) {
       for (const verb of calls) {
-        const { result, uploads } = call(verb, body, verdict);
+        const { result, uploads } = call(verb, body, config);
         const label = `${verb}: ${what}`;
         await assert.rejects(
           result,
@@ -443,18 +416,31 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
     }
   }
 
-  const causeCode = async (body: Buffer, world: World = {}) => {
-    const err = await call('uploadOriginal', body, world).result.catch(
-      (e) => e,
-    );
+  const causeCode = async (body: Buffer) => {
+    const err = await call('uploadOriginal', body).result.catch((e) => e);
     return err.cause?.code;
   };
 
-  test('bytes that are not a readable image are RESIZE_ORIGINAL_INVALID, with the line of the engine', async () => {
-    const notMine = new ResizeMediaError('not mine', {
-      code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-      retryable: false,
+  /** Both calls with a decoder that rejects at `step` with `error`. */
+  async function refusedByDecoder(
+    t: TestContext,
+    step: 'inspect' | 'render',
+    error: unknown,
+    verdict: Verdict,
+  ) {
+    const failing = t.mock.method(
+      SharpDecoder.prototype,
+      step,
+      throwing(error),
+    );
+    await refusedByBoth({
+      [`${step}: ${error}`.slice(0, 80)]: { ...verdict, cause: error },
     });
+    assert.equal(failing.mock.callCount(), calls.length);
+    failing.mock.restore();
+  }
+
+  test('bytes that are not a readable image are RESIZE_ORIGINAL_INVALID, with the line of the engine', async () => {
     const code = 'RESIZE_ORIGINAL_INVALID';
     const unsupported =
       'bytes are not a supported image: Input buffer contains unsupported image format';
@@ -465,18 +451,6 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
     const malformed = svg('width="10" height="10"', '<g>');
     await refusedByBoth({
       text: { body: text, code, line: unsupported },
-      'text behind a host decoder': {
-        body: text,
-        code,
-        line: unsupported,
-        decoders: createDecoderSet([
-          {
-            formats: ['pdf'],
-            inspect: throwing(notMine),
-            render: throwing(notMine),
-          },
-        ]),
-      },
       'XML that is no SVG': {
         body: Buffer.from('<?xml version="1.0"?><html/>'),
         code,
@@ -512,42 +486,29 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
     assert.equal(await causeCode(cutGif), 'RESIZE_SOURCE_DAMAGED');
   });
 
-  test('any other failure of a decoder is RESIZE_ORIGINAL_INSPECT_FAILED, retryable, with one short line', async () => {
-    const codec =
-      'heif: Error while loading plugin: Support for this compression format has not been built in';
-    const verdicts: Record<string, Verdict> = {
+  test('any other failure of the decoder is RESIZE_ORIGINAL_INSPECT_FAILED, retryable, with one short line', async (t) => {
+    const failed = { code: 'RESIZE_ORIGINAL_INSPECT_FAILED', retryable: true };
+    await refusedByBoth({
       'an engine failure with no detail': {
+        ...failed,
         body: pngMagic,
-        code: 'RESIZE_ORIGINAL_INSPECT_FAILED',
-        retryable: true,
         line: 'the decoder could not read the image: the engine gave no detail',
       },
-    };
-    for (const [cause, detail] of [
-      [new Error('timeout: 5% complete'), 'timeout: 5% complete'],
-      [new Error('first line\nsecond line'), 'first line'],
-      ['a plain string', 'a plain string'],
-      [new Error('x'.repeat(5000)), 'x'.repeat(200)],
+    });
+    const codec =
+      'heif: Error while loading plugin: Support for this compression format has not been built in';
+    for (const [message, detail] of [
+      ['timeout: 5% complete', 'timeout: 5% complete'],
+      ['first line\nsecond line', 'first line'],
+      ['x'.repeat(5000), 'x'.repeat(200)],
       // A healthy file this build cannot decode must stay retryable.
-      [new Error(`Input buffer has corrupt header: ${codec}`), codec],
-      // Sharp's words, from a decoder that has nothing to do with Sharp.
-      [
-        new Error('Input buffer contains unsupported image format'),
-        'Input buffer contains unsupported image format',
-      ],
-      ...unreadableValues().map(
-        (value) => [value, 'a thrown value that cannot be printed'] as const,
-      ),
+      [`Input buffer has corrupt header: ${codec}`, codec],
     ] as const) {
-      verdicts[`${Object.keys(verdicts).length}: ${detail.slice(0, 40)}`] = {
-        decoders: pdfs({ inspect: throwing(cause) }),
-        code: 'RESIZE_ORIGINAL_INSPECT_FAILED',
-        retryable: true,
+      await refusedByDecoder(t, 'inspect', new Error(message), {
+        ...failed,
         line: `the decoder could not read the image: ${detail}`,
-        cause,
-      };
+      });
     }
-    await refusedByBoth(verdicts);
   });
 
   test('an image over a pixel limit is RESIZE_ORIGINAL_TOO_MANY_PIXELS; frames that only add up over it pass', async () => {
@@ -580,9 +541,7 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
       // Two frames of 10×10: a frame at sourcePixels, and one that fits inputPixels.
       for (const limits of [{ sourcePixels: 100 }, { inputPixels: 150 }]) {
         for (const verb of calls) {
-          const { width, height } = await call(verb, body, {
-            config: { limits },
-          }).result;
+          const { width, height } = await call(verb, body, { limits }).result;
           assert.deepEqual([width, height], [10, 10]);
         }
       }
@@ -602,160 +561,63 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
         code,
         line: 'the image is damaged: vipspng: libpng read error',
       },
-      'damage a host decoder reports without an engine error': {
-        decoders: pdfs({
-          render: throwing(
-            new ResizeMediaError('page 3 is cut', {
-              code: 'RESIZE_SOURCE_DAMAGED',
-              retryable: false,
-            }),
-          ),
-        }),
-        code,
-        line: 'the image is damaged: page 3 is cut',
-      },
     });
     assert.equal(await causeCode(cutJpeg), 'RESIZE_SOURCE_DAMAGED');
     const config = { limits: { failOn: 'none' } } as const;
     for (const verb of calls) {
-      assert.equal(
-        (await call(verb, cutJpeg, { config }).result).format,
-        'jpeg',
-      );
+      assert.equal((await call(verb, cutJpeg, config).result).format, 'jpeg');
     }
   });
 
-  test('a decode that fails without damage is RESIZE_ORIGINAL_VERIFY_FAILED, retryable', async () => {
-    const unsure = Object.defineProperty(
-      new ResizeMediaError('gave up', { code: 'TEST_CODE' }),
-      'retryable',
-      {
-        get() {
-          throw new Error('no');
-        },
-      },
-    );
-    const busy = new ResizeMediaError('busy', {
-      code: 'TEST_CODE',
+  test('a decode that fails without damage is RESIZE_ORIGINAL_VERIFY_FAILED, retryable', async (t) => {
+    const timeout = new Error('timeout: 5% complete\nmore');
+    await refusedByDecoder(t, 'render', timeout, {
+      code: 'RESIZE_ORIGINAL_VERIFY_FAILED',
       retryable: true,
+      line: 'the decode check failed: timeout: 5% complete',
     });
-    const verdicts: Record<string, Verdict> = {};
-    for (const [cause, detail] of [
-      [new Error('timeout: 5% complete\nmore'), 'timeout: 5% complete'],
-      [busy, 'busy'],
-      [unsure, 'gave up'],
-      ...unreadableValues().map(
-        (value) => [value, 'a thrown value that cannot be printed'] as const,
-      ),
-    ] as const) {
-      verdicts[`${Object.keys(verdicts).length}: ${detail}`] = {
-        decoders: pdfs({ render: throwing(cause) }),
-        code: 'RESIZE_ORIGINAL_VERIFY_FAILED',
-        retryable: true,
-        line: `the decode check failed: ${detail}`,
-        cause,
-      };
-    }
-    await refusedByBoth(verdicts);
   });
 
-  test("a decoder's own final refusal keeps its code and message, at inspect and in the decode", async () => {
+  test("the decoder's own refusal is final and keeps its message, with the code of an upload", async (t) => {
     for (const [given, code] of [
-      ['TEST_ENCRYPTED', 'TEST_ENCRYPTED'],
-      ['RESIZE_SOURCE_TOO_LARGE', 'RESIZE_ORIGINAL_TOO_MANY_PIXELS'],
+      [
+        'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
+        'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED',
+      ],
       ['RESIZE_SOURCE_METADATA_MISSING', 'RESIZE_ORIGINAL_METADATA_MISSING'],
-    ]) {
-      const cause = new ResizeMediaError('no key for this PDF', {
+      ['RESIZE_SOURCE_TOO_LARGE', 'RESIZE_ORIGINAL_TOO_MANY_PIXELS'],
+    ] as const) {
+      const error = new ResizeMediaError('no', {
         code: given,
         retryable: false,
       });
-      const verdict = { code, message: cause.message, cause };
-      await refusedByBoth({
-        [`${given} at inspect`]: {
-          ...verdict,
-          decoders: pdfs({ inspect: throwing(cause) }),
-        },
-        [`${given} in the decode`]: {
-          ...verdict,
-          decoders: pdfs({ render: throwing(cause) }),
-        },
-      });
+      for (const step of ['inspect', 'render'] as const) {
+        await refusedByDecoder(t, step, error, { code, message: 'no' });
+      }
     }
-    const busy = new ResizeMediaError('the licence server is busy', {
-      code: 'TEST_BUSY',
-      retryable: true,
-    });
-    const notAPdf = new ResizeMediaError('not a pdf', {
-      code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-      retryable: false,
-    });
-    const decoders = pdfs({ inspect: throwing(notAPdf) });
     await refusedByBoth({
-      'a retryable one stays retryable': {
-        decoders: pdfs({ inspect: throwing(busy) }),
-        code: 'TEST_BUSY',
-        retryable: true,
-        message: busy.message,
-      },
-      'every decoder refuses the format': {
-        decoders,
-        code: 'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED',
-      },
       'an SVG no renderer can draw': {
         body: svg('width="1" height="2400000"'),
         code: 'RESIZE_SVG_DIMENSIONS_UNSUPPORTED',
       },
     });
-    assert.equal(
-      await causeCode(somePdf, { decoders }),
-      'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-    );
   });
 
-  test('a wiring error from a decoder reaches the caller unchanged, a subclass of a host too', async () => {
-    class HostWiringError extends ResizeSetupError {}
-    for (const setup of [
-      new ResizeSetupError('not wired', { code: 'TEST_SETUP' }),
-      new HostWiringError('no licence key', { code: 'HOST_WIRING' }),
-    ]) {
-      for (const verb of calls) {
-        for (const step of ['inspect', 'render']) {
-          const decoders = pdfs({ [step]: throwing(setup) });
-          await assert.rejects(
-            call(verb, somePdf, { decoders }).result,
-            same(setup),
-          );
-        }
-      }
-    }
-    await refusedByBoth({
-      'a decoder that names a format it does not list': {
-        decoders: pdfs({
-          inspect: async () => ({ ...pdfInfo, format: 'not-listed' }),
-        }),
-        type: ResizeSetupError,
-        code: 'RESIZE_DECODER_INVALID',
-        retryable: true,
-      },
-    });
-  });
-
-  test('the decode reads the first frame, once, at 16 px', async () => {
+  test('the decode reads the first frame, once, at 16 px', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
     for (const verb of calls) {
-      const renders: unknown[] = [];
-      const { result } = call(verb, somePdf, {
-        config: { limits: { sourcePixels: 12_345 } },
-        decoders: pdfs({
-          render: async (bytes, box, { frames, limits, source }) => {
-            renders.push([bytes, box, frames, limits.sourcePixels, source]);
-            return anyRaster;
-          },
-        }),
-      });
-      await result;
-      assert.deepEqual(renders, [
-        [somePdf, { width: 16, height: 16 }, 1, 12_345, pdfInfo],
-      ]);
+      render.mock.resetCalls();
+      await call(verb, png, { limits: { sourcePixels: 12_345 } }).result;
+      assert.deepEqual(
+        render.mock.calls.map(({ arguments: [bytes, box, opts] }) => [
+          bytes,
+          box,
+          opts.frames,
+          opts.limits.sourcePixels,
+          opts.source.format,
+        ]),
+        [[png, { width: 16, height: 16 }, 1, 12_345, 'png']],
+      );
     }
     // Random pixels, so each of six frames takes about a sixth of the file.
     const [frames, side] = [6, 60];
@@ -770,41 +632,23 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
       .gif({ delay: Array(frames).fill(100) })
       .toBuffer();
     for (const verb of calls) {
-      assert.equal((await call(verb, cut(gif), {}).result).format, 'gif');
+      assert.equal((await call(verb, cut(gif)).result).format, 'gif');
     }
   });
 
-  test('a vector source is never decoded: an SVG by its name, a host format by `vector`', async () => {
-    const render = throwing(new Error('must not render on the request path'));
-    for (const info of [
-      { ...pdfInfo, format: 'svg' },
-      { ...pdfInfo, vector: true },
-    ]) {
-      const { format } = info;
-      for (const verb of calls) {
-        const decoders = pdfs({
-          formats: [format],
-          inspect: async () => info,
-          render,
-        });
-        assert.equal(
-          (await call(verb, somePdf, { decoders }).result).format,
-          format,
-        );
-      }
+  test('an SVG is never decoded', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
+    for (const verb of calls) {
+      const { result } = call(verb, smallSvg, { upload: { formats: ['svg'] } });
+      assert.equal((await result).format, 'svg');
     }
+    assert.equal(render.mock.callCount(), 0);
   });
 });
 
 describe('uploadOriginal', () => {
-  test('a refusal of the upload policy is final, comes before the decode and stores nothing', async () => {
-    let renders = 0;
-    const decoders = pdfs({
-      render: async () => {
-        renders += 1;
-        return anyRaster;
-      },
-    });
+  test('a refusal of the upload policy is final, comes before the decode and stores nothing', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
     const cases: [
       what: string,
       opts: unknown,
@@ -870,27 +714,16 @@ describe('uploadOriginal', () => {
       ],
     ];
     for (const [what, opts, upload, code, message] of cases) {
-      const { uploader, uploads } = world({ config: { upload } });
+      const { uploader, uploads } = world({
+        config: { upload: { verify: 'decode', ...upload } },
+      });
       await assert.rejects(
         uploader.upload(opts as UploadOriginalOpts),
         refusal({ code, message }, what),
       );
       assert.equal(uploads.length, 0, what);
     }
-    const host = (formats: string[]) =>
-      world({ decoders, config: { upload: { verify: 'decode', formats } } });
-    await assert.rejects(
-      host(['png']).uploader.upload({ body: somePdf }),
-      refusal({ code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' }),
-    );
-    await assert.rejects(
-      host(['pdf']).uploader.upload({ body: somePdf, visibility: 'public' }),
-      refusal({
-        code: 'RESIZE_ORIGINAL_PUBLIC_REFUSED',
-        message: /pass visibility: 'private'/,
-      }),
-    );
-    assert.equal(renders, 0);
+    assert.equal(render.mock.callCount(), 0);
   });
 
   test('a body of exactly the limits is stored; over limits.sourceBytes no worker could read it', async () => {
@@ -1254,7 +1087,7 @@ describe('adoptOriginal', () => {
       storage: {
         download: async (ref) => {
           seen.push(ref);
-          return png;
+          return smallSvg; // only an SVG must be private, so the driver is asked for its URL
         },
         publicUrl: (ref) => {
           seen.push(ref);
@@ -1291,25 +1124,7 @@ describe('adoptOriginal', () => {
     );
   });
 
-  test('a public object that must be private is refused before the decode', async () => {
-    let renders = 0;
-    const { uploader } = world({
-      decoders: pdfs({
-        render: async () => {
-          renders += 1;
-          return anyRaster;
-        },
-      }),
-      storage: { download: async () => somePdf },
-    });
-    await assert.rejects(
-      uploader.adopt({ storageRef }),
-      refusal({
-        code: 'RESIZE_ORIGINAL_PUBLIC_REFUSED',
-        message: /^resize adoptOriginal: this 'pdf' object is public/,
-      }),
-    );
-    assert.equal(renders, 0);
+  test('a public SVG object is refused', async () => {
     await assert.rejects(
       world({
         storage: { download: async () => smallSvg },
@@ -1343,12 +1158,8 @@ describe('adoptOriginal', () => {
     /** An object of `length` bytes in a driver that refuses it by its length, or that ignores maxBytes. */
     function holding(length: number, refuses: boolean, sourceBytes: number) {
       const asked: unknown[] = [];
-      const inspect = async () => {
-        throw new Error('no decoder may see the bytes');
-      };
       const { uploader } = world({
         config: { limits: { sourceBytes } },
-        decoders: pdfs({ inspect }),
         storage: {
           download: async (_ref, opts) => {
             asked.push(opts);
@@ -1358,7 +1169,7 @@ describe('adoptOriginal', () => {
                 retryable: false,
               });
             }
-            return new Uint8Array(length);
+            return new Uint8Array(length); // no image: the size is checked before the decoder reads it
           },
         },
       });

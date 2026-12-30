@@ -1,4 +1,4 @@
-// SvgDecoder tests: real Sharp and the real render child on tiny in-memory SVGs.
+// SVG originals through the decoder: real Sharp and the real render child on tiny in-memory SVGs.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { afterEach, mock, test } from 'node:test';
@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import { ResizeError } from '../errors.ts';
 import { svgRasterSize } from '../helpers/svgDimensions.ts';
 import { makeImageConfig } from '../testHelpers/resizeConfig.ts';
-import { SvgDecoder } from './svg.ts';
+import { SharpDecoder } from './sharp.ts';
 
 const limits = makeImageConfig().limits;
 
@@ -45,7 +45,7 @@ test('inspect reports the natural size, the SVG content type and that the source
   const svg = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="80px" viewBox="0 0 12 8"><rect width="12" height="8"/></svg>',
   );
-  assert.deepEqual(await new SvgDecoder().inspect(svg, limits), {
+  assert.deepEqual(await new SharpDecoder().inspect(svg, limits), {
     format: 'svg',
     contentType: 'image/svg+xml',
     width: 120,
@@ -55,7 +55,7 @@ test('inspect reports the natural size, the SVG content type and that the source
 });
 
 test('inspect keeps a fractional side', async () => {
-  const info = await new SvgDecoder().inspect(sizedSvg(1000, 0.6), limits);
+  const info = await new SharpDecoder().inspect(sizedSvg(1000, 0.6), limits);
   assert.equal(info.width, 1000);
   assert.ok(Math.abs(info.height - 0.6) < 0.01, String(info.height));
 });
@@ -86,27 +86,15 @@ test('inspect measures an SVG sized in physical units at 72 dpi', async () => {
       308,
     ],
   ] as const) {
-    const info = await new SvgDecoder().inspect(svg, limits);
+    const info = await new SharpDecoder().inspect(svg, limits);
     const message = `${svg}: ${info.width}×${info.height}`;
     assert.ok(Math.abs(info.width - width) < 0.01, message);
     assert.ok(Math.abs(info.height - height) < 0.01, message);
   }
 });
 
-test('inspect refuses raster bytes with RESIZE_SOURCE_FORMAT_UNSUPPORTED, retryable false', async () => {
-  const png = await sharp({
-    create: { width: 4, height: 4, channels: 3, background: '#808080' },
-  })
-    .png()
-    .toBuffer();
-  await assert.rejects(
-    new SvgDecoder().inspect(png, limits),
-    nonRetryable('RESIZE_SOURCE_FORMAT_UNSUPPORTED'),
-  );
-});
-
 test('an SVG without a raster pixel on a side is RESIZE_SVG_DIMENSIONS_UNSUPPORTED, retryable false', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   for (const [width, height] of [
     [1, 100000],
     [100000, 1],
@@ -131,7 +119,7 @@ test('an SVG without a raster pixel on a side is RESIZE_SVG_DIMENSIONS_UNSUPPORT
 });
 
 test('inspect reports unreadable markup as RESIZE_SOURCE_DAMAGED and the pixel limit as RESIZE_SOURCE_TOO_LARGE', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   // An SVG with no size, and markup that does not parse: neither can ever render.
   for (const body of [
     '<svg xmlns="http://www.w3.org/2000/svg"/>',
@@ -160,7 +148,7 @@ test('inspect reports unreadable markup as RESIZE_SOURCE_DAMAGED and the pixel l
 test('inspect checks limits.sourcePixels before the dimension probe', async () => {
   // 1×100000 is over both limits: the pixel count is what it reports.
   await assert.rejects(
-    new SvgDecoder().inspect(sizedSvg(1, 100000), {
+    new SharpDecoder().inspect(sizedSvg(1, 100000), {
       ...limits,
       sourcePixels: 1000,
     }),
@@ -176,7 +164,7 @@ test('inspect checks limits.sourcePixels before the dimension probe', async () =
 });
 
 test('render runs one child process and returns RGBA at the box', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const source = await decoder.inspect(smallSvg, limits);
   const spawn = mock.method(childProcess, 'spawn');
   const raster = await decoder.render(
@@ -190,7 +178,7 @@ test('render runs one child process and returns RGBA at the box', async () => {
 });
 
 test('render never goes below the natural size', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const source = await decoder.inspect(smallSvg, limits);
   const raster = await decoder.render(
     smallSvg,
@@ -203,7 +191,7 @@ test('render never goes below the natural size', async () => {
 test('a render over limits.processingTimeoutSeconds is RESIZE_SVG_RENDER_TIMEOUT, retryable false, without a media id', {
   timeout: 8000,
 }, async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const source = await decoder.inspect(heavySvg, limits);
   await assert.rejects(
     decoder.render(
@@ -224,7 +212,7 @@ test('a render over limits.processingTimeoutSeconds is RESIZE_SVG_RENDER_TIMEOUT
 });
 
 test('render takes the larger scale of a box that is not proportional to the source', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const source = await decoder.inspect(smallSvg, limits);
   // 20×10 into 200×400: the height needs ×40, so the raster is 800×400.
   const raster = await decoder.render(
@@ -236,7 +224,7 @@ test('render takes the larger scale of a box that is not proportional to the sou
 });
 
 test('render scales down an SVG with a side over the 32767 pixels of the renderer', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   for (const [width, height, expected] of [
     [1, 40000, [1, 32222]],
     [40000, 100, [32222, 81]],
@@ -253,7 +241,7 @@ test('render scales down an SVG with a side over the 32767 pixels of the rendere
 });
 
 test('an SVG with a fractional side leaves no empty strip in its enlarged raster', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     (
       [
@@ -288,7 +276,7 @@ test('an SVG with a fractional side leaves no empty strip in its enlarged raster
 });
 
 test('a thin SVG is enlarged up to the side limit of the renderer', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     [
       [1000, 2],
@@ -324,7 +312,7 @@ test('a thin SVG is enlarged up to the side limit of the renderer', async () => 
 });
 
 test('an enlarged SVG with fractional sides in pixels is as sharp as at a higher density', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     [
       [10.5, 10.5, 48],
@@ -354,7 +342,7 @@ test('an enlarged SVG with fractional sides in pixels is as sharp as at a higher
 });
 
 test('a small SVG with fractional sides is sharp when enlarged by a part of a pixel', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     [
       [15.2, 16],
@@ -384,7 +372,7 @@ test('a small SVG with fractional sides is sharp when enlarged by a part of a pi
 });
 
 test('an SVG as long as the side limit of the renderer is drawn at its own size', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const svg = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg" width="32766.5" height="0.5"/>',
   );
@@ -398,7 +386,7 @@ test('an SVG as long as the side limit of the renderer is drawn at its own size'
 });
 
 test('an enlarged SVG sized in millimetres keeps the lengths inside it', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const at = 'xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"';
   await Promise.all(
     [
@@ -422,7 +410,7 @@ test('an enlarged SVG sized in millimetres keeps the lengths inside it', async (
 });
 
 test('an SVG with fractional sides at its own size is what Sharp draws', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     [
       'viewBox="0 0 300.4 100.4"',
@@ -458,7 +446,7 @@ test('an SVG with fractional sides at its own size is what Sharp draws', async (
 });
 
 test('an enlarged SVG with one side in millimetres and one in pixels keeps its proportions', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   await Promise.all(
     ['width="10mm" height="300"', 'width="300" height="10mm"'].map(
       async (size) => {
@@ -483,7 +471,7 @@ test('an enlarged SVG with one side in millimetres and one in pixels keeps its p
 });
 
 test('an enlarged SVG with fractional sides fits a low input limit', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const low = { ...limits, inputPixels: 740_712 };
   const svg = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41.36 56.13"><rect width="41" height="56"/></svg>',
@@ -499,7 +487,7 @@ test('an enlarged SVG with fractional sides fits a low input limit', async () =>
 });
 
 test('an enlarged SVG is what Sharp draws at a higher density, whatever its markup', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const at = 'xmlns="http://www.w3.org/2000/svg"';
   const box = 'width="50" height="40" viewBox="0 0 50 40"';
   const art =
@@ -534,7 +522,7 @@ test('an enlarged SVG is what Sharp draws at a higher density, whatever its mark
 });
 
 test('an SVG over the side limit of the renderer keeps its lengths in inches', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const svg = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg" width="500in" height="1in"><rect width="500in" height="1in"/></svg>',
   );
@@ -552,7 +540,7 @@ test('an SVG over the side limit of the renderer keeps its lengths in inches', a
 test('render refuses a source without a raster pixel on a side with RESIZE_SVG_DIMENSIONS_UNSUPPORTED', async () => {
   const svg = sizedSvg(1, 100000);
   await assert.rejects(
-    new SvgDecoder().render(
+    new SharpDecoder().render(
       svg,
       { width: 1, height: 100000 },
       {
@@ -572,7 +560,7 @@ test('render refuses a source without a raster pixel on a side with RESIZE_SVG_D
 });
 
 test('render with an aborted signal starts no process and fails as an aborted render', async () => {
-  const decoder = new SvgDecoder();
+  const decoder = new SharpDecoder();
   const source = await decoder.inspect(smallSvg, limits);
   const spawn = mock.method(childProcess, 'spawn');
   const aborted = new AbortController();

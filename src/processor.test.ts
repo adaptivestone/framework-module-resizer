@@ -77,6 +77,44 @@ test('a throwing warning logger cannot turn a decodable format mismatch into a r
   );
 });
 
+test('a stored format that is not the format of the bytes is logged once, and the bytes decide', async () => {
+  const said = (stored: string, actual: string) => [
+    `resize ensure: media m is stored as '${stored}' but its bytes are '${actual}'; rendering it as '${actual}'`,
+  ];
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>',
+  );
+  for (const [bytes, stored, lines] of [
+    [body, 'jpeg', said('jpeg', 'png')],
+    [body, 'svg', said('svg', 'png')],
+    [svg, 'png', said('png', 'svg')],
+    // Formats that Sharp has under another name, or not at all.
+    [body, 'jpg', said('jpg', 'png')],
+    [body, 'pdf', said('pdf', 'png')],
+    [body, 'png', []],
+    // Imported data without a usable format.
+    [body, undefined, []],
+    [body, '', []],
+    [body, 42, []],
+  ] as const) {
+    const warnings: string[] = [];
+    const { images, doc } = await profileWorld({
+      body: bytes,
+      logger: {
+        info() {},
+        error() {},
+        warn: (line: string) => {
+          warnings.push(line);
+        },
+      },
+    });
+    assert.ok(doc.original);
+    doc.original.format = stored as string;
+    assert.ok((await images.ensure('m', 'preview')).ready, String(stored));
+    assert.deepEqual(warnings, lines, String(stored));
+  }
+});
+
 test('inline ensure commits every named recipe and a repeat does no byte work', async () => {
   const world = await profileWorld({ body, profiles });
   let downloads = 0;
@@ -351,39 +389,55 @@ test('a cut source has a final media failure before any variant or preview uploa
   // Without a known byte count mismatch, the decoder can give its final verdict on damage.
   assert.ok(world.doc.original);
   delete world.doc.original.size;
-  const [result] = (
-    await world.images.ensure('m', ['preview'], {
-      mode: 'inline',
-    })
-  ).results;
-  assert.equal(result.status, 'failed');
-  assert.equal(
-    result.status === 'failed' && result.reason,
-    'RESIZE_SOURCE_DAMAGED',
-  );
-  assert.equal(result.status === 'failed' && result.retryable, false);
+  // Whatever format is stored: the bytes are a JPEG.
+  for (const format of ['jpeg', 'jpg', 'pdf', undefined]) {
+    world.doc.original.format = format;
+    const [result] = (
+      await world.images.ensure('m', ['preview'], {
+        mode: 'inline',
+      })
+    ).results;
+    assert.equal(result.status, 'failed');
+    assert.equal(
+      result.status === 'failed' && result.reason,
+      'RESIZE_SOURCE_DAMAGED',
+    );
+    assert.equal(result.status === 'failed' && result.retryable, false);
+  }
   assert.equal(world.doc.previews?.length, 0);
 });
 
-test('a source over its byte budget is rejected before a decoder sees it', async () => {
-  let inspected = 0;
-  const decoder = new SharpDecoder();
+test('a TIFF with more channels than a raster holds is RESIZE_SOURCE_DECODE_FAILED, retryable', async () => {
+  const [width, height] = [12, 8];
+  const extra = () => Buffer.alloc(width * height, 90);
+  const tiff = await sharp(Buffer.alloc(width * height * 3, 40), {
+    raw: { width, height, channels: 3 },
+  })
+    .joinChannel([extra(), extra()], { raw: { width, height, channels: 1 } })
+    .tiff({ compression: 'none' })
+    .toBuffer();
+  assert.equal((await sharp(tiff).metadata()).channels, 5);
+  const world = await profileWorld({
+    body: tiff,
+    config: { upload: { formats: ['tiff'] } },
+  });
+  const [result] = (
+    await world.images.ensure('m', ['preview'], { mode: 'inline' })
+  ).results;
+  assert.ok(result.status === 'failed');
+  assert.deepEqual(
+    [result.reason, result.retryable],
+    ['RESIZE_SOURCE_DECODE_FAILED', true],
+  );
+  assert.equal(world.files.size, 1);
+});
+
+test('a source over its byte budget is rejected before the decoder sees it', async (t) => {
   const world = await profileWorld({
     body,
     config: { limits: { sourceBytes: body.length + 1 } },
-    decoders: [
-      {
-        formats: decoder.formats,
-        publicOriginals: true,
-        inspect: (...args) => {
-          inspected++;
-          return decoder.inspect(...args);
-        },
-        render: (...args) => decoder.render(...args),
-      },
-    ],
   });
-  inspected = 0;
+  const inspect = t.mock.method(SharpDecoder.prototype, 'inspect');
   world.storage.download = async () => Buffer.alloc(body.length + 2);
   const [result] = (
     await world.images.ensure('m', ['preview'], {
@@ -394,7 +448,7 @@ test('a source over its byte budget is rejected before a decoder sees it', async
     result.status === 'failed' && result.reason,
     'RESIZE_SOURCE_TOO_LARGE',
   );
-  assert.equal(inspected, 0);
+  assert.equal(inspect.mock.callCount(), 0);
 });
 
 test('queued delivery resolves catalog recipes and stored fresh coverage is idempotent', async () => {

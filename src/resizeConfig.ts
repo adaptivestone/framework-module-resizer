@@ -69,13 +69,6 @@ function validateRequiredResizeConfigFields(
     return invalid('resize config must be an object', 'RESIZE_CONFIG_INVALID');
   }
   const root = config;
-  // An option in code, not a config key.
-  if (root.decoders !== undefined) {
-    invalid(
-      'resize config: `decoders` is not a config key — pass it in code, as the `decoders` option: new Resizer({ decoders }), createResizer(config, { decoders }) or new FrameworkResizer({ decoders })',
-      'RESIZE_CONFIG_INVALID',
-    );
-  }
   refuseUnknownKeys(root, SETTINGS);
   const upload = root.upload;
   if (!isRecord(upload)) {

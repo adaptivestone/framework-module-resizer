@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { type TestContext, test } from 'node:test';
 import sharp from 'sharp';
+import { SharpDecoder } from './decoders/sharp.ts';
 import { SharpEngine } from './engines/sharp.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
+import { ResizeMediaError } from './errors.ts';
 import { refKey } from './testHelpers/fakes.ts';
 import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
 import type { ProfileGeometry } from './types.d.ts';
@@ -106,6 +108,70 @@ for (const [name, geometry, expected] of [
     );
   });
 }
+
+test('an enlarged sibling over the pixel budget leaves the other profiles of an SVG ready', async (t) => {
+  const render = t.mock.method(SharpDecoder.prototype, 'render');
+  const { images } = await profileWorld({
+    body: Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="2000"/>',
+    ),
+    profiles: {
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      hero: {
+        mode: 'cover',
+        width: 600,
+        height: 600,
+        upscale: true,
+        formats: ['webp'],
+      },
+    },
+    // The hero needs 600×6000 pixels of the drawing.
+    config: { limits: { sourcePixels: 1_000_000 } },
+  });
+  assert.ok((await images.ensure('m', 'thumb')).ready);
+  assert.ok((await images.ensure('m', 'hero')).ready);
+  const [small, large] = render.mock.calls.map(({ arguments: [, box] }) => box);
+  assert.deepEqual(small, { width: 10, height: 100 });
+  // As sharp as the budget allows, in the proportions of the drawing.
+  assert.ok(large && large.width >= 310);
+  assert.ok(large.width * large.height <= 1_000_000);
+  assert.ok(Math.abs(large.height / large.width - 10) < 0.05);
+});
+
+test('an enlarged drawing that fails leaves the smaller profiles of its batch ready', async (t) => {
+  const { render } = SharpDecoder.prototype;
+  t.mock.method(
+    SharpDecoder.prototype,
+    'render',
+    async function (this: SharpDecoder, ...args: Parameters<typeof render>) {
+      if (args[1].width > 100) {
+        throw new ResizeMediaError('too heavy', {
+          code: 'RESIZE_SVG_RENDER_TIMEOUT',
+          retryable: false,
+        });
+      }
+      return render.apply(this, args);
+    },
+  );
+  const { images, doc } = await profileWorld({
+    body: svg,
+    profiles: {
+      hero: { mode: 'inside', width: 400, upscale: true, formats: ['webp'] },
+      thumb: { mode: 'inside', width: 10, formats: ['webp'] },
+      own: { mode: 'inside', width: 100, formats: ['webp'] },
+    },
+  });
+  const report = await images.ensure('m', ['hero', 'thumb', 'own']);
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    report.issues.map(({ profile, reason }) => [profile, reason]),
+    [['hero', 'RESIZE_SVG_RENDER_TIMEOUT']],
+  );
+  assert.deepEqual(doc.previews?.map((p) => p.sizeKey).sort(), [
+    '@own',
+    '@thumb',
+  ]);
+});
 
 test('SVG beforeSteps produce the same pixels for a profile alone and in a batch', async () => {
   const scales: number[] = [];
