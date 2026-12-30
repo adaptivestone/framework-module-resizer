@@ -85,11 +85,11 @@ function sourceOf(media: MediaLike):
     : { issue: 'projection' };
 }
 
-/** What a write is fenced by: the original's revision and the generation of each scope. */
-function versionOf(media: MediaLike, cells: readonly Cell[]): string {
+/** What the write of a preview is fenced by: the original's revision and its scope's generation. */
+function versionOf(media: MediaLike, { scope }: Cell): string {
   return JSON.stringify([
     media.original?.sourceRevision,
-    ...cells.map(({ scope }) => generationOf(media, scope)),
+    generationOf(media, scope),
   ]);
 }
 
@@ -213,7 +213,7 @@ export class ProfileOperations {
     options: EnsureOptions,
     expectedRevision?: string,
   ): Promise<ProfileResult[]> {
-    const { catalog, media: store } = this.#deps;
+    const { catalog, logger, media: store } = this.#deps;
     const selected = catalog.select(names);
     const all = selected.flatMap((p) =>
       p.variants.map((v) => ({ profile: v.profile, format: v.format })),
@@ -231,7 +231,7 @@ export class ProfileOperations {
     try {
       media = await store.loadMedia(mediaId);
     } catch (error) {
-      logNeverThrow(this.#deps.logger, 'resize: media.loadMedia failed', error);
+      logNeverThrow(logger, 'resize: media.loadMedia failed', error);
       return all.map((key) => ({ ...key, ...failure(error) }));
     }
     if (
@@ -253,29 +253,39 @@ export class ProfileOperations {
     }
     const cells = this.#plan(media, selected);
     // Taken now: a store's cached document can change in place during the render.
-    const version = versionOf(media, cells);
+    const versions = cells.map((cell) => versionOf(media, cell));
     const results = await this.#execute(media, mediaId, cells, options);
     const refused = results.map((entry) => entry.status === 'superseded');
     if (!refused.includes(true)) {
       return results;
     }
     // The store refuses a whole batch when another writer stored one of its previews first. The
-    // others are still wanted, unless the original or a generation changed.
+    // others are still wanted, unless the original or their generation changed. Any other refusal
+    // is final: a second render would meet it again.
     const now = await Promise.try(() => store.loadMedia(mediaId)).catch(
-      () => null,
+      (error) => {
+        logNeverThrow(logger, 'resize: media.loadMedia failed', error);
+        return null;
+      },
     );
-    const cellsNow = now ? this.#plan(now, selected) : [];
-    if (!now || versionOf(now, cellsNow) !== version) {
+    if (!now) {
+      return results;
+    }
+    const cellsNow = this.#plan(now, selected);
+    const wanted = cellsNow.map(
+      (cell, i) => refused[i] && versionOf(now, cell) === versions[i],
+    );
+    if (!cellsNow.some((cell, i) => wanted[i] && cell.fresh)) {
       return results;
     }
     const again = await this.#execute(
       now,
       mediaId,
-      cellsNow.filter((_, i) => refused[i]),
+      cellsNow.filter((_, i) => wanted[i]),
       options,
     );
     return results.map((entry, i) =>
-      refused[i] ? (again.shift() ?? entry) : entry,
+      wanted[i] ? (again.shift() ?? entry) : entry,
     );
   }
 

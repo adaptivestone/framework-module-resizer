@@ -585,6 +585,90 @@ test('an inline call makes the rest again when another writer stored one of its 
   );
 });
 
+test('an inline call makes the rest again also when another pipeline was invalidated meanwhile', async () => {
+  let before: (() => Promise<void>) | undefined;
+  const { images, build } = await profileWorld({
+    body,
+    profiles: {
+      ...profiles,
+      other: { mode: 'inside', width: 20, pipeline: 'other' },
+    },
+    pipelines: { default: {}, other: {} },
+    wrapMedia: (store) => ({
+      ...copies(store),
+      async commit(request) {
+        const run = before;
+        before = undefined;
+        await run?.();
+        return store.commit(request);
+      },
+    }),
+  });
+  const writer = await build();
+  before = async () => {
+    await writer.ensure('m', 'article', { mode: 'inline' });
+    await writer.invalidate({ mediaId: 'm', pipeline: 'other' });
+  };
+  const { results } = await images.ensure('m', ['article', 'thumb', 'other'], {
+    mode: 'inline',
+  });
+  assert.deepEqual(
+    results.map((r) => [r.profile, r.format, r.status]),
+    [
+      ['article', 'webp', 'alreadyReady'],
+      ['thumb', 'jpeg', 'created'],
+      ['thumb', 'webp', 'created'],
+      ['other', 'webp', 'superseded'],
+    ],
+  );
+});
+
+test('an inline call does not render again when no other writer explains the refusal', async () => {
+  const { images, files } = await profileWorld({
+    body,
+    profiles,
+    wrapMedia: (store) => ({
+      ...copies(store),
+      commit: async () => ({ status: 'superseded', stored: [], removed: [] }),
+    }),
+  });
+  const stored = files.size;
+  const { results } = await images.ensure('m', ['article', 'thumb'], {
+    mode: 'inline',
+  });
+  assert.deepEqual(statuses(results), Array(3).fill('superseded'));
+  assert.equal(files.size - stored, 3);
+});
+
+test('an inline call logs why it could not load the media again after a refusal', async () => {
+  const down = new Error('the primary is down');
+  const logged: unknown[] = [];
+  let loads = 0;
+  const { images } = await profileWorld({
+    body,
+    profiles,
+    logger: {
+      info() {},
+      warn() {},
+      error: (...args: unknown[]) => logged.push(args),
+    },
+    wrapMedia: (store) => ({
+      ...store,
+      commit: async () => ({ status: 'superseded', stored: [], removed: [] }),
+      loadMedia: async (id) => {
+        loads++;
+        if (loads > 1) {
+          throw down;
+        }
+        return store.loadMedia(id);
+      },
+    }),
+  });
+  const { results } = await images.ensure('m', 'article', { mode: 'inline' });
+  assert.deepEqual(statuses(results), ['superseded']);
+  assert.deepEqual(logged, [['resize: media.loadMedia failed', down]]);
+});
+
 test('a merged task keeps local recipes in either order and reports unmatched demand after writing', async () => {
   for (const order of ['first', 'last', 'unmatched']) {
     const queue = new MemoryTaskQueue();
