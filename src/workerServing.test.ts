@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import sharp from 'sharp';
-import type { ImageEngine } from './contracts/engine.ts';
 import type { LeasedTask } from './contracts/taskQueue.ts';
 import { ResizeSetupError } from './errors.ts';
 import { NoopMetrics } from './metrics.ts';
@@ -192,27 +191,18 @@ test('flushMetrics never waits past its own 5 s bound, whatever it is given', as
   assert.equal(settled, true);
 });
 
-test('worker startup refuses an engine that cannot write a configured format', async () => {
-  const engine: ImageEngine = {
-    id: 'none',
-    formats: ['png'],
-    animatedFormats: [],
-    resize: async (frame) => frame,
-    encode: async () => {
-      throw new Error('not used');
-    },
-  };
+test('worker startup refuses a profile format that Sharp cannot write', async () => {
   await assert.rejects(
     prepareServing({
       resizers: [
         make({
           tasks: new PlainTaskQueue(),
-          engine,
+          config: makeImageConfig({ encode: { formats: { raw: {} } } }),
           profiles: {
             card: {
               mode: 'inside',
               width: 160,
-              formats: ['webp'],
+              formats: ['raw'],
             },
           },
         }),

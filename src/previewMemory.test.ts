@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { DecodeBox, Raster, RenderOptions } from './contracts/decoder.ts';
-import type { EngineCallOptions, ResizeRequest } from './contracts/engine.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { SharpEngine } from './engines/sharp.ts';
@@ -488,25 +487,24 @@ test('a custom decoder may have a rasterSize of its own', async () => {
   }
 });
 
-test('previews that need more than limits.previewMemoryBytes together render in turn', async () => {
-  class PeakEngine extends SharpEngine {
-    active = 0;
-    peak = 0;
-    override async resize(
-      raster: Raster,
-      request: ResizeRequest,
-      opts: EngineCallOptions,
-    ) {
-      this.active += 1;
-      this.peak = Math.max(this.peak, this.active);
+test('previews that need more than limits.previewMemoryBytes together render in turn', async (t) => {
+  const { resize } = SharpEngine.prototype;
+  let active = 0;
+  let highest = 0;
+  t.mock.method(
+    SharpEngine.prototype,
+    'resize',
+    async (...args: Parameters<typeof resize>) => {
+      active += 1;
+      highest = Math.max(highest, active);
       await new Promise((resolve) => setTimeout(resolve, 20));
-      const sized = await super.resize(raster, request, opts);
-      this.active -= 1;
+      const sized = await resize(...args);
+      active -= 1;
       return sized;
-    }
-  }
+    },
+  );
   const peak = async (previewMemoryBytes?: number) => {
-    const engine = new PeakEngine();
+    highest = 0;
     const world = await profileWorld({
       body: await png(100, 100),
       profiles: {
@@ -514,7 +512,6 @@ test('previews that need more than limits.previewMemoryBytes together render in 
         b: { mode: 'inside', width: 80, formats: ['jpeg'] },
         c: { mode: 'inside', width: 70, formats: ['jpeg'] },
       },
-      engine,
       config: { limits: { previewMemoryBytes } },
     });
     assert.deepEqual(await outcomes(world, ['a', 'b', 'c']), [
@@ -522,7 +519,7 @@ test('previews that need more than limits.previewMemoryBytes together render in 
       ['created'],
       ['created'],
     ]);
-    return engine.peak;
+    return highest;
   };
   assert.equal(await peak(), 2);
   // The shared 90×90 raster and any one preview fit, no two previews do.

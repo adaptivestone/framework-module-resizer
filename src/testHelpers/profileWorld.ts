@@ -1,7 +1,6 @@
 // Real profile-only integration harness: named recipes, revisioned originals and atomic media writes.
 import defaultResizeConfig from '../config/resize.ts';
 import type { SourceDecoder } from '../contracts/decoder.ts';
-import type { ImageEngine } from '../contracts/engine.ts';
 import type { MediaStore } from '../contracts/media.ts';
 import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { Pipeline } from '../contracts/pipeline.ts';
@@ -44,7 +43,6 @@ export async function profileWorld(
     profiles?: ProfileCatalog;
     config?: DeepPartial<ResizeConfig>;
     pipelines?: Record<string, Pipeline>;
-    engine?: ImageEngine;
     decoders?: SourceDecoder[];
     queue?: TaskQueue;
     logger?: ResizeLogger;
@@ -69,7 +67,6 @@ export async function profileWorld(
       media,
       logger: opts.logger ?? silentLogger,
       pipelines: changes.pipelines ?? opts.pipelines,
-      engine: opts.engine,
       decoders: opts.decoders,
       tasks: opts.queue,
       metrics: opts.metrics,

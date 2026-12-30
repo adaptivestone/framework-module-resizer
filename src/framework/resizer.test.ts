@@ -331,7 +331,7 @@ describe('flushAtShutdown', () => {
   });
 });
 
-for (const option of ['engine', 'decoders']) {
+for (const option of ['decoders']) {
   test(`a \`${option}\` key in a config file is refused by verify(), naming the option`, async () => {
     installApp({
       resize: { ...makeResizeConfig({ storage: localStorage }), [option]: [] },
@@ -347,11 +347,17 @@ for (const option of ['engine', 'decoders']) {
   });
 }
 
-test('FrameworkResizer passes the engine option to the Resizer', () => {
+test('FrameworkResizer refuses a removed option', () => {
   installApp();
-  assert.throws(() => new FrameworkResizer({ storage, engine: {} as never }), {
-    code: 'RESIZE_ENGINE_INVALID',
-  });
+  for (const option of ['engine']) {
+    assert.throws(
+      () => new FrameworkResizer({ storage, [option]: {} }),
+      configError(
+        'RESIZE_CONFIG_INVALID',
+        `the \`${option}\` option was removed`,
+      ),
+    );
+  }
 });
 
 test('a FrameworkResizer rejects metrics: null as new Resizer does; only undefined means the default', () => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { type TestContext, test } from 'node:test';
 import sharp from 'sharp';
 import { SharpEngine } from './engines/sharp.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
@@ -11,23 +11,15 @@ const svg = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="red"/></svg>',
 );
 
-async function render(geometry: ProfileGeometry, names: string[]) {
+async function render(
+  t: TestContext,
+  geometry: ProfileGeometry,
+  names: string[],
+) {
   const decoded: number[][] = [];
-  const resized: number[][] = [];
-  const engine = new SharpEngine();
-  const resize = engine.resize.bind(engine);
-  engine.resize = (raster, request, opts) => {
-    resized.push([
-      raster.info.width,
-      raster.info.height,
-      request.width,
-      request.height,
-    ]);
-    return resize(raster, request, opts);
-  };
+  const resize = t.mock.method(SharpEngine.prototype, 'resize');
   const world = await profileWorld({
     body: svg,
-    engine,
     profiles: {
       A: { ...geometry, formats: ['webp'] },
       B: {
@@ -70,6 +62,13 @@ async function render(geometry: ProfileGeometry, names: string[]) {
   }
   const row = rows.find((candidate) => candidate.sizeKey === '@A');
   assert.ok(row);
+  const resized = resize.mock.calls.map(({ arguments: [{ info }, to] }) => [
+    info.width,
+    info.height,
+    to.width,
+    to.height,
+  ]);
+  resize.mock.restore();
   return { row, decoded, resized };
 }
 
@@ -86,9 +85,9 @@ for (const [name, geometry, expected] of [
     [50, 50],
   ],
 ] as const) {
-  test(`SVG beforeSteps plan ${name} from natural dimensions regardless of sibling profiles`, async () => {
-    const alone = await render(geometry, ['A']);
-    const together = await render(geometry, ['A', 'B']);
+  test(`SVG beforeSteps plan ${name} from natural dimensions regardless of sibling profiles`, async (t) => {
+    const alone = await render(t, geometry, ['A']);
+    const together = await render(t, geometry, ['A', 'B']);
     for (const { row } of [alone, together]) {
       assert.deepEqual([row.actualWidth, row.actualHeight], expected);
     }

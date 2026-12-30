@@ -1,13 +1,26 @@
-// SharpEngine against Sharp itself: the ids it lists, and what its two operations hand back.
+// The engine against Sharp itself: the ids it lists, and what its two operations hand back.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp, { type FormatEnum } from 'sharp';
 import type { Raster } from '../contracts/decoder.ts';
 import { makeImageConfig } from '../testHelpers/resizeConfig.ts';
-import { SharpEngine } from './sharp.ts';
+import { engine } from './sharp.ts';
 
-const engine = new SharpEngine();
-const opts = { limits: makeImageConfig().limits };
+const config = makeImageConfig();
+const { limits } = config;
+/** The config with these options for one format, and with or without its flatten. */
+const settings = (
+  format: string,
+  options: Record<string, unknown> = {},
+  flatten = false,
+) => ({
+  limits,
+  encode: {
+    ...config.encode,
+    formats: { [format]: options },
+    flatten: { formats: flatten ? [format] : [], background: '#ffffff' },
+  },
+});
 const solid = (width: number, height: number, ...colour: number[]): Raster => ({
   data: Buffer.alloc(width * height * colour.length).map(
     (_, i) => colour[i % colour.length],
@@ -82,17 +95,11 @@ test('formats names the aliases a host may have configured', () => {
 
 test('Sharp refuses raw data and archives during startup and direct encoding', async () => {
   for (const format of ['webp', 'raw', 'dz', 'tile']) {
-    const options = format === 'webp' ? { force: false } : {};
-    const { encode, limits } = makeImageConfig({
-      encode: { formats: { [format]: options } },
-    });
+    const given = settings(format, format === 'webp' ? { force: false } : {});
     const invalid = { code: 'RESIZE_CONFIG_INVALID' };
+    await assert.rejects(engine.verify([format], given), invalid);
     await assert.rejects(
-      engine.verify({ formats: [format], encode, limits }),
-      invalid,
-    );
-    await assert.rejects(
-      engine.encode(solid(4, 4, 1, 2, 3), { format, options }, opts),
+      engine.encode(solid(4, 4, 1, 2, 3), format, given),
       invalid,
     );
   }
@@ -101,8 +108,8 @@ test('Sharp refuses raw data and archives during startup and direct encoding', a
 test('encode under an alias reports the format the bytes are', async () => {
   const out = await engine.encode(
     solid(8, 6, 10, 20, 30),
-    { format: 'jpg', options: {} },
-    opts,
+    'jpg',
+    settings('jpg'),
   );
   assert.deepEqual(
     [out.format, out.contentType, out.width, out.height],
@@ -113,21 +120,17 @@ test('encode under an alias reports the format the bytes are', async () => {
 test('encode tells AVIF from HEIF', async () => {
   const out = await engine.encode(
     solid(16, 16, 10, 20, 30),
-    { format: 'avif', options: { effort: 0 } },
-    opts,
+    'avif',
+    settings('avif', { effort: 0 }),
   );
   assert.deepEqual([out.format, out.contentType], ['avif', 'image/avif']);
 });
 
-test('encode flattens only when it is given a background', async () => {
+test('encode flattens only a format listed in encode.flatten', async () => {
   const clear = solid(8, 8, 0, 0, 0, 0);
-  const flat = await engine.encode(
-    clear,
-    { format: 'png', options: {}, background: '#ffffff' },
-    opts,
-  );
+  const flat = await engine.encode(clear, 'png', settings('png', {}, true));
   assert.equal((await sharp(flat.data).metadata()).channels, 3);
-  const kept = await engine.encode(clear, { format: 'png', options: {} }, opts);
+  const kept = await engine.encode(clear, 'png', settings('png'));
   assert.equal((await sharp(kept.data).metadata()).channels, 4);
 });
 
@@ -142,11 +145,7 @@ test("encode writes the frames and timing of an animation, and reports one frame
     data: Buffer.concat(frames.map((f) => f.data)),
     info: { ...frames[0].info, frames: 3, delay: [100, 200], loop: 2 },
   };
-  const out = await engine.encode(
-    raster,
-    { format: 'webp', options: {} },
-    opts,
-  );
+  const out = await engine.encode(raster, 'webp', settings('webp'));
   assert.deepEqual([out.width, out.height], [8, 6]);
   const meta = await sharp(out.data, { pages: -1 }).metadata();
   assert.deepEqual(
@@ -159,7 +158,7 @@ test('resize returns exactly the size asked for, in colour', async () => {
   const out = await engine.resize(
     solid(40, 30, 128),
     { width: 7, height: 9, mode: 'fill', sharpen: false },
-    opts,
+    limits,
   );
   assert.deepEqual(
     [out.info.width, out.info.height, out.info.channels],
@@ -167,7 +166,7 @@ test('resize returns exactly the size asked for, in colour', async () => {
   );
 });
 
-test('resize with a coverBox scales by one factor, as the outside fit does', async () => {
+test('resize outside covers the box and scales both sides by one factor', async () => {
   const image = solid(1024, 683, 90, 120, 150);
   image.data.fill(30, 0, 1024 * 3 * 100);
   const box = { width: 620, height: 414 };
@@ -178,8 +177,8 @@ test('resize with a coverBox scales by one factor, as the outside fit does', asy
     .toBuffer();
   const out = await engine.resize(
     image,
-    { width: 621, height: 414, mode: 'fill', sharpen: false, coverBox: box },
-    opts,
+    { ...box, mode: 'outside', sharpen: false },
+    limits,
   );
   assert.deepEqual([out.info.width, out.info.height], [621, 414]);
   assert.ok(out.data.equals(expected));
@@ -191,12 +190,8 @@ test('resize and encode leave their inputs as they were', async () => {
   await engine.resize(
     image,
     { width: 5, height: 5, mode: 'cover', sharpen: true },
-    opts,
+    limits,
   );
-  await engine.encode(
-    image,
-    { format: 'jpeg', options: {}, background: '#ffffff' },
-    opts,
-  );
+  await engine.encode(image, 'jpeg', settings('jpeg', {}, true));
   assert.ok(image.data.equals(before));
 });

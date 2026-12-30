@@ -11,15 +11,6 @@ export type {
   DriverRegistry,
   StorageDriver,
 } from './contracts/drivers.ts';
-// The image engine: what resizes and encodes. A host passes its own as `engine`.
-export {
-  type EncodedImage,
-  type EncodeRequest,
-  type EngineCallOptions,
-  type EngineVerification,
-  ImageEngine,
-  type ResizeRequest,
-} from './contracts/engine.ts';
 export { type LockOperationOptions, LockStore } from './contracts/locks.ts';
 export {
   type LoadedMedia,
@@ -52,8 +43,6 @@ export {
   type TaskEventHandler,
   TaskQueue,
 } from './contracts/taskQueue.ts';
-// The default engine.
-export { SharpEngine } from './engines/sharp.ts';
 export {
   LogMetrics,
   type LogMetricsOptions,

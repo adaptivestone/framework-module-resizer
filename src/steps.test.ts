@@ -285,7 +285,9 @@ test('queued steps receive the worker stop signal', async () => {
   await world.images.ensure('m', ['preview'], { mode: 'queue' });
   const task = await queue.claim('default', 60000);
   assert.ok(task);
+  // Not the task's own signal, which aborts at a timeout.
   const working = processorOf(world.images).processTask(task, {
+    signal: new AbortController().signal,
     stop: stop.signal,
   });
   await entered.promise;

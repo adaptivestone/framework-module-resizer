@@ -1,8 +1,9 @@
 // Compile once at startup. Only this catalog can turn a profile name into a
 // render request. In particular a queue payload cannot supply its own geometry.
-import type { ImageEngine } from './contracts/engine.ts';
+import { engine } from './engines/sharp.ts';
 import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { expectedOrigin, isFreshRow } from './freshness.ts';
+import { ANIMATED_FORMATS } from './helpers/imageFormat.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { getPreviewIdentity, storedPreviewRows } from './images.ts';
 import type { PipelineRegistry } from './pipelines.ts';
@@ -103,7 +104,6 @@ export class Catalog {
     input: ProfileCatalog,
     config: ResizeConfig,
     pipelines: PipelineRegistry,
-    engine: ImageEngine,
   ) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       invalid('catalog', 'expected a profile map');
@@ -152,26 +152,24 @@ export class Catalog {
         }
         if (!engine.formats.includes(format)) {
           throw new ResizeSetupError(
-            `resize profile '${name}': engine '${engine.id}' does not write '${format}'`,
+            `resize profile '${name}': Sharp does not write '${format}'`,
             { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
           );
         }
         this.#formats.add(format);
-        const animated =
-          engine.animatedFormats.includes(format) && config.animated;
         const stamp = shortHash(
           canonicalJson({
             geometry,
             pipeline,
             version: steps.version,
-            engine: engine.id,
-            animated,
+            // Constant, but signed: without it every stored preview is made again.
+            engine: 'sharp',
+            animated: config.animated && ANIMATED_FORMATS.includes(format),
             before: steps.beforeSteps?.length ?? 0,
             after: steps.steps?.length ?? 0,
             settings: qualityIndependentSignature(config, {
               format,
               mode: geometry.mode,
-              animated,
             }),
           }),
         );
@@ -186,7 +184,6 @@ export class Catalog {
               format,
               mode: geometry.mode,
               version: stamp,
-              animated,
             }),
           }),
         );

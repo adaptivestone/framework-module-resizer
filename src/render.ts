@@ -1,104 +1,24 @@
 // The pixel work on decoded rasters: straight alpha once on the decoded raster, the beforeSteps
 // chain, the box reduction after it, one render per exact size, and the encode of each format from
-// it. No image library here: every pixel operation is a call on the engine. What an engine returns
-// is checked here, because the core relies on it. Every function but `straightAlpha` takes a
-// straight-alpha raster: the Processor converts a premultiplied one first, both step chains do for
-// a step's result, and `resized` for an engine's, so nothing here forwards a premultiplied flag.
+// it. Every function but `straightAlpha` takes a straight-alpha raster: the Processor converts a
+// premultiplied one first, and both step chains do for a step's result.
 import type {
   DecodeBox,
   Raster,
   RasterInfo,
   SourceInfo,
 } from './contracts/decoder.ts';
-import type {
-  EncodedImage,
-  EngineCallOptions,
-  ImageEngine,
-  ResizeRequest,
-} from './contracts/engine.ts';
 import type { BeforeStep, VariantStep } from './contracts/pipeline.ts';
-import { ResizeMediaError, ResizeSetupError } from './errors.ts';
+import {
+  type EncodedImage,
+  type EncodeSettings,
+  engine,
+} from './engines/sharp.ts';
+import { ResizeSetupError } from './errors.ts';
+import { ANIMATED_FORMATS } from './helpers/imageFormat.ts';
 import { limitStepRaster, rasterProblem } from './helpers/raster.ts';
 import type { SizePlan, VariantPlan } from './plan.ts';
-import type { MediaLike, ResizeConfig, ResizeLimits } from './types.d.ts';
-
-/**
- * Whether a resize result has the requested size. A `coverBox` request only has to cover its box,
- * within a pixel of the computed size: Sharp's `fit: 'outside'` rounds exact halves its own way.
- */
-function sizeFits(info: RasterInfo, req: ResizeRequest): boolean {
-  if (req.coverBox === undefined) {
-    return info.width === req.width && info.height === req.height;
-  }
-  return (
-    Math.abs(info.width - req.width) <= 1 &&
-    Math.abs(info.height - req.height) <= 1 &&
-    info.width >= req.coverBox.width &&
-    info.height >= req.coverBox.height
-  );
-}
-
-/** A resize result the plan can rely on, or an engine contract error. */
-async function resized(
-  engine: ImageEngine,
-  frame: Raster,
-  req: ResizeRequest,
-  opts: EngineCallOptions,
-): Promise<Raster> {
-  const out = await engine.resize(frame, req, opts);
-  const problem =
-    rasterProblem(out) ??
-    (!sizeFits(out.info, req)
-      ? `it is ${out.info.width}×${out.info.height}, not ${req.width}×${req.height}`
-      : (out.info.frames ?? 1) !== 1
-        ? `it has ${out.info.frames} frames`
-        : undefined);
-  if (problem !== undefined) {
-    throw new ResizeSetupError(
-      `resize: engine '${engine.id}' broke its contract: the result of resize(): ${problem}`,
-      { code: 'RESIZE_ENGINE_INVALID' },
-    );
-  }
-  // `encode` and a step are promised straight alpha, and `resize` may mark its bytes.
-  return straightAlpha(withoutSharpFlag(out));
-}
-
-/**
- * An encode result a row can record, or an engine contract error: hosts read this size, and
- * `format` becomes the file extension. The content type is a guard against
- * a mislabelled file, not a boundary: an engine is host code.
- */
-function checkEncoded(
-  engine: ImageEngine,
-  out: EncodedImage,
-  raster: Raster,
-): void {
-  const positive = (n: unknown) => Number.isInteger(n) && (n as number) > 0;
-  const { width, height } = raster.info;
-  const problem = !Buffer.isBuffer(out?.data)
-    ? '`data` is not a Buffer'
-    : out.data.length === 0
-      ? '`data` is empty'
-      : typeof out.format !== 'string' || out.format === ''
-        ? 'no `format`'
-        : !/^[a-z0-9]+$/i.test(out.format)
-          ? `the \`format\` '${out.format}' is not a file extension`
-          : typeof out.contentType !== 'string' || out.contentType === ''
-            ? 'no `contentType`'
-            : !/^image\/[a-z0-9.+-]+$/i.test(out.contentType)
-              ? `the \`contentType\` '${out.contentType}' is not an image type`
-              : !positive(out.width) || !positive(out.height)
-                ? `the size ${String(out.width)}×${String(out.height)}`
-                : out.width !== width || out.height !== height
-                  ? `it is ${out.width}×${out.height}, not ${width}×${height}`
-                  : undefined;
-  if (problem !== undefined) {
-    throw new ResizeSetupError(
-      `resize: engine '${engine.id}' broke its contract: the result of encode(): ${problem}`,
-      { code: 'RESIZE_ENGINE_INVALID' },
-    );
-  }
-}
+import type { MediaLike, ResizeLimits } from './types.d.ts';
 
 /** The raster as straight alpha: itself unless its bytes are marked premultiplied. Plain JS (D8). */
 export function straightAlpha(raster: Raster): Raster {
@@ -177,7 +97,7 @@ function stepResult(
           : undefined));
   if (problem !== undefined) {
     throw new ResizeSetupError(
-      `resize: a ${kind} resolved with something that is not a one-frame Raster: ${problem} — a ${kind} receives and returns a Raster ({ data, info }), whatever the engine; rasterToSharp / sharpToRaster wrap a Sharp step`,
+      `resize: a ${kind} resolved with something that is not a one-frame Raster: ${problem} — a ${kind} receives and returns a Raster ({ data, info }); rasterToSharp / sharpToRaster wrap a Sharp step`,
       { code: 'RESIZE_PIPELINE_STEP_INVALID' },
     );
   }
@@ -222,48 +142,17 @@ async function stepChain(
 export async function reduceToBox(
   raster: Raster,
   box: DecodeBox,
-  engine: ImageEngine,
-  opts: EngineCallOptions,
+  limits: ResizeLimits,
 ): Promise<Raster> {
   const frame = firstFrame(raster);
   const { width, height } = frame.info;
   if (width <= box.width || height <= box.height) {
     return frame;
   }
-  // One factor, the smaller, then each side rounded: Sharp's `fit: 'outside'` up to exact halves,
-  // which it can round the other way (see sizeFits). The engine's own size is kept.
-  const factor = Math.min(width / box.width, height / box.height);
-  return resized(
-    engine,
+  return engine.resize(
     frame,
-    {
-      width: Math.round(width / factor),
-      height: Math.round(height / factor),
-      mode: 'fill',
-      sharpen: false,
-      coverBox: box,
-    },
-    opts,
-  );
-}
-
-/** One frame resized to the size's exact width and height, as sRGB. */
-function resizeFrame(
-  frame: Raster,
-  size: SizePlan,
-  engine: ImageEngine,
-  opts: EngineCallOptions,
-): Promise<Raster> {
-  return resized(
-    engine,
-    frame,
-    {
-      width: size.width,
-      height: size.height,
-      mode: size.mode,
-      sharpen: size.sharpen,
-    },
-    opts,
+    { ...box, mode: 'outside', sharpen: false },
+    limits,
   );
 }
 
@@ -274,8 +163,7 @@ function resizeFrame(
 export async function renderSize(
   raster: Raster,
   size: SizePlan,
-  engine: ImageEngine,
-  opts: EngineCallOptions,
+  limits: ResizeLimits,
 ): Promise<Raster> {
   let source = size.animated ? raster : firstFrame(raster);
   const available = source.info.frames ?? 1;
@@ -311,7 +199,7 @@ export async function renderSize(
     return source;
   }
   if (frames === 1) {
-    return resizeFrame(source, size, engine, opts);
+    return engine.resize(source, size, limits);
   }
   // Sharp does not resize a raw multi-page image per frame (the page height goes stale), so each
   // frame is resized on its own, one at a time, and copied into one stack allocated once: the
@@ -322,18 +210,12 @@ export async function renderSize(
     data: source.data.subarray(i * frameBytes, (i + 1) * frameBytes),
     info: { width, height, channels },
   });
-  const first = await resizeFrame(frameAt(0), size, engine, opts);
+  const first = await engine.resize(frameAt(0), size, limits);
   const outBytes = first.data.length;
   const stack = Buffer.allocUnsafe(frames * outBytes);
   first.data.copy(stack, 0);
   for (let i = 1; i < frames; i++) {
-    const { data } = await resizeFrame(frameAt(i), size, engine, opts);
-    if (data.length !== outBytes) {
-      throw new ResizeSetupError(
-        `resize: engine '${engine.id}' broke its contract: the result of resize(): frame ${i} holds ${data.length} bytes, not ${outBytes} like the first frame`,
-        { code: 'RESIZE_ENGINE_INVALID' },
-      );
-    }
+    const { data } = await engine.resize(frameAt(i), size, limits);
     data.copy(stack, i * outBytes);
   }
   const info: RasterInfo = { ...first.info, frames };
@@ -413,8 +295,7 @@ export class SizedRasters {
   /** The pixels of the raster the sizes are rendered from, over all its frames. */
   readonly sourcePixels: number;
   #raster: Raster | undefined;
-  readonly #engine: ImageEngine;
-  readonly #opts: EngineCallOptions;
+  readonly #limits: ResizeLimits;
   /** Variants not yet released, per size key. */
   readonly #pending = new Map<string, number>();
   readonly #rendered = new Map<string, Promise<Raster>>();
@@ -422,14 +303,12 @@ export class SizedRasters {
   constructor(
     raster: Raster,
     plans: readonly VariantPlan[],
-    engine: ImageEngine,
-    opts: EngineCallOptions,
+    limits: ResizeLimits,
   ) {
     const { width, height, frames = 1 } = raster.info;
     this.sourcePixels = width * height * frames;
     this.#raster = raster;
-    this.#engine = engine;
-    this.#opts = opts;
+    this.#limits = limits;
     for (const plan of plans) {
       const key = plan.size.key;
       this.#pending.set(key, (this.#pending.get(key) ?? 0) + 1);
@@ -447,7 +326,7 @@ export class SizedRasters {
           ),
         );
       }
-      rendered = renderSize(this.#raster, size, this.#engine, this.#opts);
+      rendered = renderSize(this.#raster, size, this.#limits);
       this.#rendered.set(size.key, rendered);
     }
     return rendered;
@@ -475,18 +354,12 @@ export class SizedRasters {
   }
 }
 
-export interface EncodeOptions {
+export interface EncodeOptions extends EncodeSettings {
   steps: readonly VariantStep[];
-  encode: ResizeConfig['encode'];
-  limits: ResizeLimits;
-  engine: ImageEngine;
   media: MediaLike;
   source: SourceInfo;
-  signal?: AbortSignal;
   stop?: AbortSignal; // the worker's stop: each variantStep's `meta.signal`
 }
-
-export type EncodedVariant = EncodedImage;
 
 /** A copy a step may change. Made here, so that no variable of runSteps keeps it alive. */
 function ownCopy({ data, info }: Raster): Raster {
@@ -528,43 +401,15 @@ async function runSteps(
   return raster;
 }
 
-/** One preview file: steps on the sized pixels, then the engine's flatten and encoder. */
+/** One preview file: the steps on the sized pixels, then the encode. */
 export async function encodeVariant(
   sized: Raster,
   plan: VariantPlan,
   opts: EncodeOptions,
-): Promise<EncodedVariant> {
+): Promise<EncodedImage> {
   const { format } = plan.variant;
-  const { engine } = opts;
-  const source = engine.animatedFormats.includes(format)
-    ? sized
-    : firstFrame(sized);
+  const source = ANIMATED_FORMATS.includes(format) ? sized : firstFrame(sized);
   const raster =
     opts.steps.length > 0 ? await runSteps(source, plan, opts) : source;
-  // From the step's result: transparency a step adds is flattened, and one it removes needs no
-  // background.
-  const { channels } = raster.info;
-  const flatten =
-    (channels === 2 || channels === 4) &&
-    opts.encode.flatten.formats.includes(format);
-  const encoded = await engine.encode(
-    raster,
-    {
-      format,
-      options: opts.encode.formats[format] ?? {},
-      ...(flatten ? { background: opts.encode.flatten.background } : {}),
-    },
-    { limits: opts.limits, signal: opts.signal },
-  );
-  checkEncoded(engine, encoded, raster);
-  if (
-    /^(svgz?|x?html?|xml)$/i.test(encoded.format) ||
-    /^image\/svg/i.test(encoded.contentType)
-  ) {
-    throw new ResizeMediaError(
-      `resize: engine '${engine.id}' returned '${encoded.format}' (${encoded.contentType}): SVG, HTML and XML cannot be published as a preview`,
-      { code: 'RESIZE_SVG_PUBLIC_PREVIEW' },
-    );
-  }
-  return encoded;
+  return engine.encode(raster, format, opts);
 }

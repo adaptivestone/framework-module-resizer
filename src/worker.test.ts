@@ -292,19 +292,22 @@ test('an upload failure is retried and a successful retry stores one profile row
   assert.equal(s.resizer.read(s.media, ['thumb'])[0].status, 'ready');
 });
 
-test('a final variant failure preserves a successful sibling profile', async () => {
+test('a final variant failure preserves a successful sibling profile', async (t) => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const engine = new SharpEngine();
-  const encode = engine.encode.bind(engine);
-  engine.encode = async (raster, request, options) => {
-    if (request.format === 'webp' && raster.info.width === 10) {
-      throw new ResizeMediaError('refused webp', { retryable: false });
-    }
-    return encode(raster, request, options);
-  };
+  const { encode } = SharpEngine.prototype;
+  t.mock.method(
+    SharpEngine.prototype,
+    'encode',
+    async (...args: Parameters<typeof encode>) => {
+      const [raster, format] = args;
+      if (format === 'webp' && raster.info.width === 10) {
+        throw new ResizeMediaError('refused webp', { retryable: false });
+      }
+      return encode(...args);
+    },
+  );
   const s = await world({
     tasks,
-    engine,
     profiles: {
       web: { mode: 'inside', width: 10, formats: ['webp'] },
       jpeg: { mode: 'inside', width: 10, formats: ['jpeg'] },

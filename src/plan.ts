@@ -3,6 +3,7 @@
 // values: no Sharp, no port, no I/O. The Processor turns the plan into pixels.
 import type { DecodeBox, SourceInfo } from './contracts/decoder.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
+import { ANIMATED_FORMATS } from './helpers/imageFormat.ts';
 import { getPreviewIdentity } from './images.ts';
 import type {
   PreviewScope,
@@ -18,8 +19,6 @@ export interface PlanRules {
   sharpen: ResizeConfig['encode']['sharpen'];
   /** config.animated, and the pipeline has neither beforeSteps nor steps. */
   animate: boolean;
-  /** What the engine writes with every frame; any other format is rendered from the first frame. */
-  animatedFormats: readonly string[];
   limits: ResizeLimits;
 }
 
@@ -56,7 +55,6 @@ export function planRules(
   config: ResizeConfig,
   scope: PreviewScope,
   pipeline: Pipeline,
-  animatedFormats: readonly string[],
 ): PlanRules {
   const hasSteps = (pipeline.steps ?? []).length > 0;
   const hasBeforeSteps = (pipeline.beforeSteps ?? []).length > 0;
@@ -65,7 +63,6 @@ export function planRules(
     scope: { resizer: scope.resizer, pipeline: scope.pipeline },
     sharpen: sharpen && { ...sharpen },
     animate: config.animated && !hasBeforeSteps && !hasSteps,
-    animatedFormats,
     limits: config.limits,
   };
 }
@@ -130,7 +127,7 @@ export function planVariants(
     const animated =
       rules.animate &&
       info.animated &&
-      rules.animatedFormats.includes(variant.format);
+      ANIMATED_FORMATS.includes(variant.format);
     const apart = animated && rules.limits.previewMemoryBytes !== undefined;
     const key = `${geometryKey(geometry)}${apart ? ':frames' : ''}`;
     let size = sizes.get(key);

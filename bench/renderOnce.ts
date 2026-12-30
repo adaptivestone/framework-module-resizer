@@ -20,7 +20,6 @@ import sharp, {
 import { Catalog } from '../src/catalog.ts';
 import defaultResizeConfig from '../src/config/resize.ts';
 import type { ResizeStorage } from '../src/drivers.ts';
-import { SharpEngine } from '../src/engines/sharp.ts';
 import { Resizer } from '../src/index.ts';
 import { PipelineRegistry } from '../src/pipelines.ts';
 import { planRules, planVariants, type SizePlan } from '../src/plan.ts';
@@ -55,12 +54,7 @@ function definitions(
 
 function compiled(formats: PreviewFormat[]) {
   const spec = definitions(formats);
-  return new Catalog(
-    spec,
-    config,
-    new PipelineRegistry({ default: {} }),
-    new SharpEngine(),
-  )
+  return new Catalog(spec, config, new PipelineRegistry({ default: {} }))
     .select(Object.keys(spec))
     .flatMap((p) => p.variants);
 }
@@ -191,7 +185,7 @@ async function oldOncePerSize(
   const plans = planVariants(
     info,
     compiled(formats),
-    planRules(config, SCOPE, {}, new SharpEngine().animatedFormats),
+    planRules(config, SCOPE, {}),
   );
   const rendered = new Map<
     string,

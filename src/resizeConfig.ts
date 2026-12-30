@@ -69,15 +69,12 @@ function validateRequiredResizeConfigFields(
     return invalid('resize config must be an object', 'RESIZE_CONFIG_INVALID');
   }
   const root = config;
-  // Options in code, not config keys. Framework merging keeps unknown keys, so one here would never
-  // run, and nothing would say so.
-  for (const option of ['engine', 'decoders']) {
-    if (root[option] !== undefined) {
-      invalid(
-        `resize config: \`${option}\` is not a config key — pass it in code, as the \`${option}\` option: new Resizer({ ${option} }), createResizer(config, { ${option} }) or new FrameworkResizer({ ${option} })`,
-        'RESIZE_CONFIG_INVALID',
-      );
-    }
+  // An option in code, not a config key.
+  if (root.decoders !== undefined) {
+    invalid(
+      'resize config: `decoders` is not a config key — pass it in code, as the `decoders` option: new Resizer({ decoders }), createResizer(config, { decoders }) or new FrameworkResizer({ decoders })',
+      'RESIZE_CONFIG_INVALID',
+    );
   }
   refuseUnknownKeys(root, SETTINGS);
   const upload = root.upload;

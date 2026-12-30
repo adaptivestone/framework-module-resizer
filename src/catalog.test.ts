@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Catalog } from './catalog.ts';
-import { SharpEngine } from './engines/sharp.ts';
 import { expectedOrigin } from './freshness.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
@@ -19,7 +18,6 @@ const catalog = new Catalog(
   },
   makeImageConfig(),
   new PipelineRegistry(),
-  new SharpEngine(),
 );
 const [variant] = catalog.select(['card'])[0].variants;
 const original = {
@@ -195,7 +193,6 @@ test('unchanged 0.6.1 cover and inside profiles reuse rows and accept queued rec
       },
       makeImageConfig(),
       new PipelineRegistry(),
-      new SharpEngine(),
     );
     const saved = { ...row, profileStamp, encodeSig: recipe };
     const media = { original, previews: [saved] };
@@ -216,11 +213,37 @@ test('one-sided inside profiles reject jobs made with the old sharpening rules',
       { card: { mode: 'inside', ...bounds, formats: ['webp'] } },
       makeImageConfig(),
       new PipelineRegistry(),
-      new SharpEngine(),
     );
     assert.throws(
       () => next.taskVariants({ original }, scope, [{ ...request, recipe }]),
       { code: 'RESIZE_SIZE_INVALID' },
     );
   }
+});
+
+test('config.animated changes the recipe of the animated formats alone', () => {
+  const recipes = (animated: boolean) =>
+    new Catalog(
+      {
+        thumb: {
+          mode: 'inside',
+          width: 200,
+          formats: ['jpeg', 'webp', 'avif'],
+        },
+      },
+      makeImageConfig({ animated }),
+      new PipelineRegistry(),
+    )
+      .select(['thumb'])[0]
+      .variants.map((v) => v.recipe);
+  assert.deepEqual(recipes(false), [
+    '085f7c07e963c548',
+    '32922519b5e4d49d',
+    '4945737f5a4db6ee',
+  ]);
+  assert.deepEqual(recipes(true), [
+    '085f7c07e963c548',
+    'e0b1cbfa32951802',
+    '4945737f5a4db6ee',
+  ]);
 });

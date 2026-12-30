@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Catalog } from './catalog.ts';
-import { SharpEngine } from './engines/sharp.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 
@@ -10,7 +9,6 @@ const compile = (profile: object) =>
     { card: profile } as never,
     makeImageConfig(),
     new PipelineRegistry(),
-    new SharpEngine(),
   );
 
 test('unknown profile fields fail during catalog setup', () => {

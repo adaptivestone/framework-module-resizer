@@ -165,7 +165,7 @@ test('a config object and one call: a storage driver registered by name and the 
   assert.equal(fake.built.length, 1);
 });
 
-for (const option of ['engine', 'decoders']) {
+for (const option of ['decoders']) {
   test(`a \`${option}\` key in the config is refused, naming the option`, () => {
     assert.throws(
       () =>
@@ -187,21 +187,23 @@ for (const option of ['engine', 'decoders']) {
   });
 }
 
-test('createResizer passes the engine option to the Resizer', () => {
-  assert.throws(
-    () =>
-      buildLazyResizer(
-        {
-          storage: { driver: 'memory' },
-          database: DATABASE,
-        },
-        {
-          drivers: { storage: { memory: memoryStorageDriver() } },
-          engine: {} as never,
-        },
-      ),
-    { code: 'RESIZE_ENGINE_INVALID' },
-  );
+test('a removed option is refused, not ignored', () => {
+  for (const option of ['engine']) {
+    assert.throws(
+      () =>
+        buildLazyResizer(
+          { storage: { driver: 'memory' }, database: DATABASE },
+          {
+            drivers: { storage: { memory: memoryStorageDriver() } },
+            [option]: {},
+          },
+        ),
+      {
+        code: 'RESIZE_CONFIG_INVALID',
+        message: `resize: the \`${option}\` option was removed — see UPGRADING.md`,
+      },
+    );
+  }
 });
 
 test("a queue named '__proto__' is served like any other name", async (t) => {

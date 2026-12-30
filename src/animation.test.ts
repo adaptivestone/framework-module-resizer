@@ -1,34 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
-import { Catalog } from './catalog.ts';
-import type { Raster } from './contracts/decoder.ts';
-import type { EncodeRequest, EngineCallOptions } from './contracts/engine.ts';
-import { SharpEngine } from './engines/sharp.ts';
-import { PipelineRegistry } from './pipelines.ts';
-import { FakeEngine } from './testHelpers/fakeEngine.ts';
+import { refKey } from './testHelpers/fakes.ts';
 import { createdRows, profileWorld } from './testHelpers/profileWorld.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
-import type { DeepPartial, ProfileCatalog, ResizeConfig } from './types.d.ts';
-
-class AnimatedAvifEngine extends FakeEngine {
-  readonly frameCounts: number[] = [];
-
-  constructor() {
-    super({ formats: ['avif', 'jpeg'], animatedFormats: ['avif'] });
-  }
-
-  override encode(
-    raster: Raster,
-    request: EncodeRequest,
-    opts: EngineCallOptions,
-  ) {
-    if (request.format === 'avif') {
-      this.frameCounts.push(raster.info.frames ?? 1);
-    }
-    return super.encode(raster, request, opts);
-  }
-}
+import type {
+  DeepPartial,
+  Preview,
+  ProfileCatalog,
+  ResizeConfig,
+} from './types.d.ts';
 
 async function animation() {
   const frames = 80;
@@ -50,13 +31,12 @@ async function animation() {
     .toBuffer();
 }
 
-test('custom animated formats invalidate stored output for frame and pixel limits', async () => {
-  const engine = new AnimatedAvifEngine();
+test('a change of the frame and pixel limits makes animated previews again, and no still one', async () => {
   const profiles = {
     animation: {
       mode: 'inside',
       width: 2,
-      formats: ['avif'],
+      formats: ['webp'],
     },
     still: {
       mode: 'inside',
@@ -71,15 +51,16 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   const world = await profileWorld({
     body: await animation(),
     profiles,
-    engine,
     config,
   });
+  const frames = async (row: Preview) =>
+    (await sharp(world.files.get(refKey(row.storageRef))).metadata()).pages;
   const names = ['animation', 'still'] as const;
   const [first] = createdRows(
     (await world.images.ensure('m', names, { mode: 'inline' })).results,
   );
   assert.ok(first);
-  assert.deepEqual(engine.frameCounts, [10]);
+  assert.equal(await frames(first), 10);
   let previous = first;
   let current = config;
   for (const [limits, expectedFrames] of [
@@ -101,7 +82,7 @@ test('custom animated formats invalidate stored output for frame and pixel limit
     );
     const [row] = createdRows(results);
     assert.ok(row);
-    assert.equal(engine.frameCounts.at(-1), expectedFrames);
+    assert.equal(await frames(row), expectedFrames);
     assert.notEqual(row.encodeSig, previous.encodeSig);
     assert.notEqual(row.profileStamp, previous.profileStamp);
     previous = row;
@@ -111,7 +92,7 @@ test('custom animated formats invalidate stored output for frame and pixel limit
     config: {
       ...current,
       encode: {
-        formats: { ...codecs, avif: { ...codecs.avif, quality: 65 } },
+        formats: { ...codecs, webp: { ...codecs.webp, quality: 65 } },
       },
     },
   });
@@ -119,29 +100,4 @@ test('custom animated formats invalidate stored output for frame and pixel limit
     quality.read(world.doc, names).map((row) => row.status),
     ['missing', 'ready'],
   );
-});
-
-test('the built-in engine signs inside profiles consistently across animation settings', () => {
-  const expected = [
-    ['085f7c07e963c548', '32922519b5e4d49d', '4945737f5a4db6ee'],
-    ['085f7c07e963c548', 'e0b1cbfa32951802', '4945737f5a4db6ee'],
-  ];
-  for (const [index, animated] of [false, true].entries()) {
-    const catalog = new Catalog(
-      {
-        thumb: {
-          mode: 'inside',
-          width: 200,
-          formats: ['jpeg', 'webp', 'avif'],
-        },
-      },
-      makeImageConfig({ animated }),
-      new PipelineRegistry(),
-      new SharpEngine(),
-    );
-    assert.deepEqual(
-      catalog.select(['thumb'])[0].variants.map((variant) => variant.recipe),
-      expected[index],
-    );
-  }
 });

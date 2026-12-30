@@ -1,5 +1,5 @@
 // Named pipeline types: the per-media-type pixel work. Both kinds of step work on raw pixels (a
-// `Raster`), so host code never depends on the image engine: a step may use any library, or none.
+// `Raster`), so a step may use any library, or none.
 import type { MediaLike, ProfileVariant } from '../types.d.ts';
 import type { Raster, SourceInfo } from './decoder.ts';
 
@@ -7,7 +7,7 @@ import type { Raster, SourceInfo } from './decoder.ts';
  * Runs once per task on the decoded first frame (upright, 8-bit sRGB) and resolves with one
  * frame. `scale` is the width of the raster the step receives divided by `source.width`: multiply
  * coordinates stored in the source's units by it. `rasterToSharp` / `sharpToRaster` wrap a step
- * written with Sharp, whatever the engine: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`.
+ * written with Sharp: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`.
  */
 export type BeforeStep = (
   raster: Raster,
@@ -28,7 +28,7 @@ export type BeforeStep = (
  * (upright, 8-bit sRGB), and resolves with one frame. The raster is the step's own copy, so it may
  * write to it. `variant` carries the compiled profile's name, geometry and format.
  * `rasterToSharp` / `sharpToRaster` wrap a step
- * written with Sharp, whatever the engine: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`,
+ * written with Sharp: `async (r) => sharpToRaster(rasterToSharp(r).blur(5))`,
  * and `rasterToSharp` puts `limits.processingTimeoutSeconds` on a chain from this raster or one made
  * from it through `sharpToRaster` (the chain's own `.timeout()` replaces it, and a raster read back
  * from a `.clone()` has none). Other host code in a step is unbounded, and can hold up other tasks.

@@ -34,8 +34,8 @@ export interface ResizeLogger {
 // Data shapes
 // ---------------------------------------------------------------------------
 
-// Format ids are deliberately open strings. A host using a custom libvips build or its own engine
-// can enable additional input/output formats in config without changing this package.
+// Format ids are deliberately open strings. A host with a custom libvips build can enable more
+// input and output formats in config without changing this package.
 export type PreviewFormat = string;
 export type OriginalFormat = string;
 
@@ -261,8 +261,8 @@ export interface ResizeConfig {
   };
   animated: boolean; // default false — true keeps GIF/WebP frames
 
-  // Options are passed to the engine's encode (SharpEngine: toFormat). Keys are format ids, so hosts
-  // with additional codecs can configure them without a module code change.
+  // Options are passed to Sharp's toFormat(). Keys are format ids, so hosts with additional codecs
+  // can configure them without a module code change.
   encode: {
     formats: Record<string, Record<string, unknown>>;
     sharpen: Record<ProfileGeometry['mode'], boolean> | false;

@@ -16,13 +16,13 @@ import type {
   SourceDecoder,
   SourceInfo,
 } from './contracts/decoder.ts';
-import type { ImageEngine } from './contracts/engine.ts';
 import type { HookName } from './contracts/hooks.ts';
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { LeasedTask, TaskEvent } from './contracts/taskQueue.ts';
 import type { DecoderSet, IdentifiedSource } from './decoderSet.ts';
+import type { EncodedImage } from './engines/sharp.ts';
 import {
   ResizeError,
   ResizeGenerateError,
@@ -56,7 +56,6 @@ import {
 } from './plan.ts';
 import { describeRef, PreviewRecorder } from './previewRecorder.ts';
 import {
-  type EncodedVariant,
   encodeVariant,
   reduceToBox,
   runBeforeSteps,
@@ -502,7 +501,7 @@ async function decodeSource(
 /** The stored row of one encoded and uploaded variant. */
 function previewRow(
   plan: VariantPlan,
-  encoded: EncodedVariant,
+  encoded: EncodedImage,
   storageRef: StorageRef,
   stamp: { scope: PreviewScope; origin: string },
 ): Preview {
@@ -591,7 +590,6 @@ export interface ProcessorDeps {
   media: MediaStore;
   storage: ResizeStorage;
   decoders: DecoderSet; // reads the originals: one decode per task
-  engine: ImageEngine; // every pixel operation after the decode
   pipelines: PipelineRegistry;
   hooks: HookBus;
   config: ResizeConfig;
@@ -1026,7 +1024,6 @@ export class Processor {
       catalog,
       config,
       decoders,
-      engine,
       hooks,
       logger,
       name,
@@ -1181,10 +1178,9 @@ export class Processor {
       }
     }
     // The Resizer freezes image settings, pipelines and compiled profile variants at setup.
-    const engineOptions = { limits, signal };
     const pipeline = pipelines.get(pipelineName);
     const { beforeSteps = [], steps = [] } = pipeline;
-    const rules = planRules(config, scope, pipeline, engine.animatedFormats);
+    const rules = planRules(config, scope, pipeline);
     let plans = planVariants(info, pending, rules);
 
     // An enlarged drawing is not the small one with more pixels: a stroke may not scale, and a heavy
@@ -1236,7 +1232,7 @@ export class Processor {
       started: number,
     ) => {
       // One bad variant must not fail the whole task; the caller decides what the failures mean.
-      // A media error from the pixel work (an SVG output) does not know its media: add it.
+      // A media error that a step threw does not know its media: add it.
       const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
       // A warning: the task may still succeed, and a task's `error` line is its dead line. An
       // inline caller receives per-variant failures.
@@ -1432,7 +1428,7 @@ export class Processor {
         return await measuredOnly();
       }
       if (!info.vector) {
-        raster = await reduceToBox(raster, box, engine, engineOptions);
+        raster = await reduceToBox(raster, box, limits);
       }
       // The beforeSteps run once, so there is one raster for all.
       passes = [{ box, plans }];
@@ -1442,10 +1438,8 @@ export class Processor {
       steps,
       encode: config.encode,
       limits,
-      engine,
       media,
       source: info,
-      signal,
       stop,
     };
     // Each variant's stored row, by plan; read back in request order after the pool.
@@ -1460,7 +1454,7 @@ export class Processor {
     ): Promise<void> => {
       const started = performance.now();
       try {
-        let encoded: EncodedVariant;
+        let encoded: EncodedImage;
         try {
           encoded = await encodeVariant(
             await sized.get(plan.size),
@@ -1523,7 +1517,7 @@ export class Processor {
     // Only the SizedRasters holds the raster. It is cleared once its variants are done, so the next
     // pass, the persist and the observers below do not keep the pixels alive.
     const sizedOf = (pass: readonly VariantPlan[], pixels: Raster) =>
-      new SizedRasters(pixels, pass, engine, engineOptions);
+      new SizedRasters(pixels, pass, limits);
     const [first, ...others] = passes;
     const sized = sizedOf(first.plans, raster);
     raster = undefined;

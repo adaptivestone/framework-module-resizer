@@ -19,7 +19,6 @@ import { SharpDecoder } from './decoders/sharp.ts';
 import { SvgDecoder } from './decoders/svg.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import { S3Storage } from './drivers/s3.ts';
-import { SharpEngine } from './engines/sharp.ts';
 import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import {
   ResizeConfigError,
@@ -168,7 +167,6 @@ const renderInline = async (
     previewProfiles,
     resizer.config,
     new PipelineRegistry(),
-    parts.engine ?? new SharpEngine(),
   ).select(['preview'])[0].variants;
   return processorOf(resizer).generate(
     media,
@@ -653,8 +651,6 @@ const elsewhere: [code: string, retryable: boolean, file: string][] = [
   ['RESIZE_SVG_RENDER_UNAVAILABLE', true, 'helpers/svgRaster.test.ts'],
   ['RESIZE_PIPELINE_STEP_INVALID', true, 'processor.test.ts'],
   ['RESIZE_STORAGE_DOWNLOAD_INVALID', true, 'processor.test.ts'],
-  ['RESIZE_SVG_PUBLIC_PREVIEW', true, 'render.test.ts'], // a custom engine's output: a deploy can fix it
-  ['RESIZE_ENGINE_INVALID', true, 'render.test.ts'],
   ['RESIZE_PREVIEW_STORAGE_REF_INVALID', true, 'processor.test.ts'],
   ['RESIZE_MEDIA_CLEANUP_INVALID', false, 'deleteMedia.test.ts'],
   ['RESIZE_MEDIA_COMMIT_RESULT_INVALID', false, 'processor.test.ts'],

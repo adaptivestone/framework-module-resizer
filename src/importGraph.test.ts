@@ -3,7 +3,7 @@
 //   reachable from src/index.ts and fail if it reaches the framework, the framework adapter, the
 //   ResizeTask model or the CLI command;
 // - drivers import only contracts, errors, helpers, types and other drivers, never core code;
-// - decoders and engines likewise import only contracts, errors, helpers, types and their own kind;
+// - decoders and the engine likewise import only contracts, errors, helpers, types and their own kind;
 // - plan.ts (the pure size plan) reaches no sharp at runtime and imports no port but the decoder
 //   and pipeline types;
 // - helpers and contracts are leaves: they import only each other, errors and types;
@@ -157,7 +157,7 @@ test('decoders import only contracts, errors, helpers, types and other decoders'
   assert.deepEqual(offending, []);
 });
 
-test('engines import only contracts, errors, helpers, types and other engines', () => {
+test('the engine imports only contracts, errors, helpers, types and its own files', () => {
   const allowed = (t: string) =>
     t.startsWith('contracts/') ||
     t === 'errors.ts' ||
@@ -242,17 +242,6 @@ test('only the allowed shipped files import sharp', () => {
     }).includes('sharp'),
   );
   assert.deepEqual(importers.sort(), allowed);
-});
-
-test('the Processor, render.ts and the plan reach no sharp at runtime', () => {
-  for (const entry of [
-    'processor.ts',
-    'render.ts',
-    'helpers/raster.ts',
-    'plan.ts',
-  ]) {
-    assert.equal(walk(entry).bare.has('sharp'), false, entry);
-  }
 });
 
 test('helpers and contracts import only helpers, contracts, errors and types', () => {
