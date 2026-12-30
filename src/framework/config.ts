@@ -11,8 +11,7 @@
 
 import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
-import { checkedQueue } from '../factory/lane.ts';
-import { resolveQueueEntries } from '../factory/queues.ts';
+import { checkedQueue, resolveQueueEntries } from '../factory/queues.ts';
 import {
   invalidConfig,
   isPositiveSafeInteger,
@@ -48,8 +47,8 @@ export interface ResolvedFrameworkConfig {
 
 /** The process-wide sections of src/config/resize.ts, validated. */
 export interface ResolvedProcessConfig {
-  // Every `queues` entry by name, in the file's order (empty: no queues), each with its timing.
-  queues: ReadonlyMap<string, QueueEntry>;
+  // Every `queues` entry, in the file's order (empty: no queues), each with its timing.
+  queues: readonly QueueEntry[];
   worker: FrameworkWorkerConfig; // the file's `worker` over defaultWorkerOptions
   // Unvalidated: the core validates it when a Resizer sets up its task queue.
   coordination: CoordinationOptions | undefined;
@@ -205,9 +204,8 @@ export function resolveProcessConfig(raw: unknown): ResolvedProcessConfig {
     throw invalidConfig('src/config/resize.ts must export an object');
   }
   const where = configFile('resize');
-  const entries = resolveQueueEntries(raw.queues, where);
   const result: ResolvedProcessConfig = {
-    queues: new Map(entries.map((entry) => [entry.name, entry])),
+    queues: resolveQueueEntries(raw.queues, where),
     worker: resolveWorker(raw.worker, where),
     coordination: raw.coordination as CoordinationOptions | undefined,
   };

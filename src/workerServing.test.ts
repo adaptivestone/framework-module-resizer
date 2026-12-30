@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import sharp from 'sharp';
-import type { LeasedTask } from './contracts/taskQueue.ts';
 import { ResizeSetupError } from './errors.ts';
 import {
   Resizer,
@@ -32,16 +31,6 @@ const make = (options: Partial<ResizerOptions>): Resizer =>
     logger: silentLogger,
     ...options,
   });
-
-const other: LeasedTask = {
-  taskId: 't',
-  resizer: 'other',
-  queue: 'default',
-  mediaId: 'm',
-  pipeline: 'default',
-  previews: [],
-  attempts: 1,
-};
 
 afterEach(resetResizerForTests);
 
@@ -80,7 +69,7 @@ test('a task of another Resizer waits for its backoff, also on a queue that can 
   );
 });
 
-test('prepareServing names the lanes and the served Resizers, and finds the owner of a task', async () => {
+test('prepareServing names each queue once, the served Resizers and the task queues', async () => {
   const tasks = new PlainTaskQueue();
   const resizer = make({ tasks });
   const serving = await prepareServing({
@@ -90,8 +79,6 @@ test('prepareServing names the lanes and the served Resizers, and finds the owne
   assert.deepEqual(serving?.queues, ['default']);
   assert.deepEqual(serving?.resizers, [resizer]);
   assert.deepEqual([...(serving?.lanes[0].carriers.keys() ?? [])], [tasks]);
-  assert.equal(serving?.ownerOf({ ...other, resizer: resizer.name }), resizer);
-  assert.equal(serving?.ownerOf(other), undefined);
 });
 
 test('prepareServing writes no start line: that one is the worker process', async () => {

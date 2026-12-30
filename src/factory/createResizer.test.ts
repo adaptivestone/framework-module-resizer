@@ -376,7 +376,7 @@ test('coordination: undefined takes the defaults; null is RESIZE_CONFIG_COORDINA
   await given.verify();
 });
 
-test('lanes: no queue is default when queues exist; an unknown name is RESIZE_CONFIG_QUEUE_UNKNOWN; false is eager; a queue object is RESIZE_CONFIG_INVALID', async (t) => {
+test('no queue is default when queues exist; an unknown name is RESIZE_CONFIG_QUEUE_UNKNOWN; false is eager; a queue object is RESIZE_CONFIG_INVALID', async (t) => {
   fakeDatabase(t);
   const drivers = () => ({ storage: { memory: memoryStorageDriver() } });
   const base = {

@@ -230,7 +230,7 @@ const nothing = () => {};
 // long before the task ended must not take their time away, and a deploy must not wait out
 // taskTimeoutMs for them. So a stop adds at most this per loop after the running handler ends. A
 // tap past the bound keeps running beside the next task, since nothing can cancel host code.
-export const OBSERVER_STOP_GRACE_MS = 5_000;
+const OBSERVER_STOP_GRACE_MS = 5_000;
 
 /**
  * The wait after `failures` failed claims in a row. A valid idlePollMs fits a timer, but its

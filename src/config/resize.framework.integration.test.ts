@@ -60,12 +60,14 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
     'gif',
   ]);
   assert.equal(resolved.mediaModelName, 'File');
-  assert.equal(resolved.queue, undefined); // The default lane is chosen by the factory.
+  assert.equal(resolved.queue, undefined); // The default queue is chosen by the factory.
   const processConfig = getProcessConfig();
   assert.deepEqual(processConfig.worker, {
     sharpConcurrency: 2,
     sharpCache: false,
   });
-  assert.deepEqual([...processConfig.queues.keys()], ['default']);
-  assert.equal(processConfig.queues.get('default')?.section.driver, 'database');
+  assert.deepEqual(
+    processConfig.queues.map(({ name, section }) => [name, section.driver]),
+    [['default', 'database']],
+  );
 });

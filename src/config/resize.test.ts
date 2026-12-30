@@ -92,7 +92,7 @@ describe('getResizeConfig', () => {
     assert.deepEqual(resolved.image.upload.formats, ['webp']);
     const processConfig = getProcessConfig();
     assert.strictEqual(getProcessConfig(), processConfig);
-    const entry = processConfig.queues.get('default');
+    const [entry] = processConfig.queues;
     assert.strictEqual(entry?.section, config.queues?.default);
     assert.equal(entry?.name, 'default');
     assert.deepEqual(Object.keys(entry ?? {}).sort(), [
@@ -362,7 +362,7 @@ describe('config split: core validation vs framework loading', () => {
     assert.equal(getResizeConfig().storage, undefined);
     assert.equal(getResizeConfig().queue, undefined);
     const processConfig = getProcessConfig();
-    assert.equal(processConfig.queues.size, 0); // no queues: inline only
+    assert.equal(processConfig.queues.length, 0); // no queues: inline only
     assert.deepEqual(processConfig.worker, defaultWorkerOptions);
     assert.equal(processConfig.coordination, undefined);
   });
@@ -404,7 +404,10 @@ describe('config split: core validation vs framework loading', () => {
         gone: undefined,
       },
     });
-    assert.deepEqual([...resolved.queues.keys()], ['default', 'bulk']);
+    assert.deepEqual(
+      resolved.queues.map(({ name }) => name),
+      ['default', 'bulk'],
+    );
   });
 
   test('resize.ts with only process-wide sections resolves without mediaModelName', () => {
@@ -414,7 +417,10 @@ describe('config split: core validation vs framework loading', () => {
       coordination: { cooldownMs: 1000 },
     });
     const resolved = getProcessConfig();
-    assert.deepEqual([...resolved.queues.keys()], ['bulk']);
+    assert.deepEqual(
+      resolved.queues.map(({ name }) => name),
+      ['bulk'],
+    );
     assert.equal(resolved.worker.stopGraceMs, 5000);
     assert.deepEqual(resolved.coordination, { cooldownMs: 1000 });
   });
@@ -438,7 +444,7 @@ describe('config split: core validation vs framework loading', () => {
     assert.strictEqual(getProcessConfig(), first);
     getProcessConfig();
     assert.deepEqual(asked, ['resize']);
-    assert.equal(first.queues.size, 0);
+    assert.equal(first.queues.length, 0);
     assert.deepEqual(first.worker, defaultWorkerOptions);
     assert.equal(first.coordination, undefined);
     // Remembered per app: another app instance is asked again.
@@ -610,7 +616,10 @@ describe('config split: core validation vs framework loading', () => {
     });
     assert.equal(getResizeConfig().mediaModelName, 'Media');
     assert.equal(getProcessConfig().worker.sharpCache, true);
-    assert.deepEqual([...getProcessConfig().queues.keys()], ['default']);
+    assert.deepEqual(
+      getProcessConfig().queues.map(({ name }) => name),
+      ['default'],
+    );
   });
 
   test('core validation does not read the framework app', async () => {

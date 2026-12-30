@@ -857,7 +857,7 @@ test('ensure rejects invalid configuration', async () => {
 
 // --- named queues in src/config/resize.ts: one task queue per backend, routed by name -------
 
-test('two Resizers on two database queue names share one task queue; each name keeps its timing and lane', async () => {
+test('two Resizers on two database queue names share one task queue; each name keeps its own timing', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1023,7 +1023,7 @@ test('without queues a Resizer is inline only; queue: false is inline only besid
   assert.ok(listings.tasks instanceof MongoTaskQueue);
 });
 
-test('tasks from code never choose a lane from queues: an undefined queue name in the file is no error', async () => {
+test('tasks from code never look a name up in queues: an undefined queue name in the file is no error', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1043,7 +1043,7 @@ test('tasks from code never choose a lane from queues: an undefined queue name i
   resetResizerForTests();
   resetAppInstance();
 
-  // No resize.ts is needed: the lane comes from code, and a missing file has no coordination.
+  // No resize.ts is needed: the queue comes from code, and a missing file has no coordination.
   installApp({
     resize: {},
     resizeListings: makeResizeConfig({ storage: localStorage }),

@@ -139,10 +139,7 @@ function frameworkSource(
     config === undefined ? undefined : resolveFrameworkConfig(config, source);
   return {
     own: () => explicit ?? getResizeConfig(configName),
-    process: () => {
-      const { queues, coordination } = getProcessConfig();
-      return { queues: [...queues.values()], coordination };
-    },
+    process: getProcessConfig,
     database: () =>
       frameworkDatabase(
         configName,

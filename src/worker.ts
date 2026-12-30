@@ -25,7 +25,6 @@ import type { TaskCoordination } from './coordination.ts';
 import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
-import type { ProcessTaskResult } from './processor.ts';
 import {
   listResizers,
   metricsOf,
@@ -37,17 +36,6 @@ import {
 } from './resizer.ts';
 import { timingOf } from './timing.ts';
 import type { ResizeLogger } from './types.d.ts';
-
-/** Run one task with `resizer`. */
-async function runTask(
-  resizer: Resizer,
-  task: LeasedTask,
-  taskOpts:
-    | { signal: AbortSignal; stop?: AbortSignal; detached?: AbortSignal }
-    | undefined,
-): Promise<ProcessTaskResult> {
-  return processorOf(resizer).processTask(task, taskOpts);
-}
 
 /**
  * Refuse to start when a Resizer of this process that the worker does not serve has one of
@@ -141,13 +129,10 @@ function carriersOf(
 
 /**
  * The queue names a worker consumes, each once, in the order given: one name or a list of them;
- * default 'default'. An empty list, or a name that is not a
- * non-empty string, is RESIZE_QUEUE_INVALID, so a typo in the list is never consumed as a name of
- * its own. The message shows the value (see shownValue).
+ * default 'default'. An empty list, or a name that is not a non-empty string, is
+ * RESIZE_QUEUE_INVALID, so a typo in the list is never consumed as a name of its own.
  */
-export function queueNamesOf(
-  queue: string | readonly string[] | undefined,
-): string[] {
+function queueNamesOf(queue: string | readonly string[] | undefined): string[] {
   const names = typeof queue === 'string' ? [queue] : (queue ?? ['default']);
   if (!Array.isArray(names) || names.length === 0) {
     throw new ResizeSetupError(
@@ -170,7 +155,7 @@ export function queueNamesOf(
  * A host value as an error message shows it, never throwing: inspect() without the value's own
  * inspector (JSON.stringify throws on a bigint, a host inspector may throw), else its type.
  */
-export function shownValue(value: unknown): string {
+function shownValue(value: unknown): string {
   try {
     return inspect(value, { customInspect: false });
   } catch {
@@ -202,8 +187,6 @@ export interface Serving {
   resizers: readonly Resizer[];
   lanes: readonly ServedLane[];
   logger: ResizeLogger;
-  // The served Resizer a task names; undefined when it names any other.
-  ownerOf(task: LeasedTask): Resizer | undefined;
   // What the Consumer of one task queue for one consumed name is built from.
   depsOf(queue: string, tasks: TaskQueue): ConsumerDeps;
 }
@@ -350,7 +333,7 @@ export async function prepareServing(
             { code: 'RESIZE_NO_RESIZER' },
           );
         }
-        return runTask(owner, task, taskOpts);
+        return processorOf(owner).processTask(task, taskOpts);
       },
       events,
       logger,
@@ -362,7 +345,7 @@ export async function prepareServing(
     sharp.cache(opts.sharp.cache);
   }
 
-  return { queues, resizers, lanes, logger, ownerOf, depsOf };
+  return { queues, resizers, lanes, logger, depsOf };
 }
 
 export interface RunWorkerOptions {

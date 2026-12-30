@@ -26,8 +26,7 @@ import type {
   ResizeLogger,
 } from '../types.d.ts';
 import { builtinStorage, mongoPartsOf, taskQueueOf } from './builtins.ts';
-import { chooseLane, type Lane } from './lane.ts';
-import { driverChoice, resolveQueueEntries } from './queues.ts';
+import { chooseQueue, driverChoice, resolveQueueEntries } from './queues.ts';
 import type { ResizerConfig } from './types.ts';
 
 /** The options of createResizer: every Resizer option, storage drivers, and parts in code. */
@@ -75,7 +74,7 @@ export interface ProcessSections {
 /** Where configuredOptions reads a config from. */
 export interface ConfigSource {
   own(): OwnSections;
-  process(): ProcessSections; // read only when needed: the lane, or `coordination`
+  process(): ProcessSections; // read only when needed: the queue, or `coordination`
   // The database parts, if any; called on first need, and kept.
   database(): DatabaseParts | undefined;
   // own() can be read at construction: the image settings are merged and validated then.
@@ -232,19 +231,18 @@ export function configuredOptions(
     return own;
   };
   // The queue of this Resizer's tasks, chosen once; a choice that fails is made again next time.
-  let lane: Lane<QueueEntry> | undefined;
-  const readLane = (): Lane<QueueEntry> => {
-    lane ??= chooseLane({
+  let chosen: string | false | undefined;
+  const chosenQueue = (): string | false => {
+    chosen ??= chooseQueue({
       resizer: rest.name ?? 'default',
       where: where.own,
       queuesIn: where.queuesIn ?? where.process,
       option: queueName,
       file: readOwn().queue,
       fromCode: tasks !== undefined,
-      queues: () =>
-        new Map(source.process().queues.map((entry) => [entry.name, entry])),
+      names: () => source.process().queues.map(({ name }) => name),
     });
-    return lane;
+    return chosen;
   };
 
   let parts: DatabaseParts | undefined;
@@ -269,7 +267,7 @@ export function configuredOptions(
     });
   let ownQueue: TaskQueue | undefined;
   const tasksPart = (): TaskQueue | undefined => {
-    if (!readLane().entry) {
+    if (chosenQueue() === false) {
       return undefined;
     }
     if (shareQueues) {
@@ -307,7 +305,7 @@ export function configuredOptions(
         return (value === undefined ? {} : value) as CoordinationOptions;
       }),
     // A name given in code is readable at once; one from the config once the Resizer is used.
-    queueName: queueName ?? (() => readLane().queueName),
+    queueName: queueName ?? (() => chosenQueue() || 'default'),
   };
 }
 

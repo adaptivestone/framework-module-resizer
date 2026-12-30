@@ -1,4 +1,6 @@
-// The `queues` map of a config: every queue, by name, all on one driver ('database' or 'sqs').
+// The `queues` map of a config: every queue, by name, all on one driver ('database' or 'sqs'); and
+// the queue a Resizer's tasks go to. createResizer and the framework adapter read both the same way;
+// only how the messages name the config differs.
 
 import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError, ResizeError } from '../errors.ts';
@@ -125,4 +127,73 @@ function entryTiming(
     }
     throw err;
   }
+}
+
+/**
+ * The queue name a Resizer's tasks go to, or false for inline only: the `queueName` option, else
+ * its config's `queue`. With a task queue in code (`fromCode`), the name is not looked up in
+ * `queues`, and is 'default' when nothing sets it. Otherwise no name is 'default' when `queues` has
+ * entries, and inline only when it has none; a name it does not define is
+ * RESIZE_CONFIG_QUEUE_UNKNOWN.
+ */
+export function chooseQueue(opts: {
+  resizer: string; // the Resizer's name, for the message
+  where: string; // the Resizer's config as messages name it
+  queuesIn: string; // the config that defines `queues`, as the messages name it
+  option: string | undefined; // the `queueName` option
+  file: unknown; // the config's `queue`, unchecked
+  fromCode: boolean; // the task queue is given in code (or `tasks: false`)
+  names: () => readonly string[]; // the names `queues` defines, read only when needed
+}): string | false {
+  const { resizer, where, queuesIn, option, fromCode } = opts;
+  const file = checkedQueue(opts.file, where, queuesIn);
+  if (fromCode) {
+    return option ?? (file || 'default');
+  }
+  const name = option ?? file;
+  if (name === false) {
+    return false;
+  }
+  const names = opts.names();
+  if (name === undefined && names.length === 0) {
+    return false;
+  }
+  const queue = name ?? 'default';
+  if (!names.includes(queue)) {
+    const implied =
+      name === undefined
+        ? ` (the default when ${where} sets no \`queue\`)`
+        : '';
+    // The option wins over the config, so a name from it is fixed in the code.
+    const fix =
+      option === undefined
+        ? 'set `queue` to a defined name, or queue: false for inline only'
+        : 'set `queueName` to a defined name, or pass tasks: false for inline only';
+    throw new ResizeConfigError(
+      `resize config: Resizer '${resizer}' queues to '${queue}'${implied}, which \`queues\` in ${queuesIn} does not define — add queues.${queue}, ${fix}`,
+      { code: 'RESIZE_CONFIG_QUEUE_UNKNOWN' },
+    );
+  }
+  return queue;
+}
+
+/**
+ * The config's `queue` (in `where`): a queue name, false or undefined. Any other value is
+ * RESIZE_CONFIG_INVALID.
+ */
+export function checkedQueue(
+  value: unknown,
+  where: string,
+  queuesIn: string,
+): string | false | undefined {
+  if (
+    value === undefined ||
+    value === false ||
+    (typeof value === 'string' && value.trim().length > 0)
+  ) {
+    return value;
+  }
+  throw invalidConfig(
+    `\`queue\` in ${where} must be a queue name (a key of \`queues\` in ${queuesIn}) or false for inline only`,
+  );
 }
