@@ -481,9 +481,9 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_DUPLICATE_RESIZER` | — | `a Resizer named '…' already exists` → construct each name once and use `getResizer(name)` elsewhere. In a test runner see [Tests that evaluate `src/resizer.ts` twice](#tests-that-evaluate-srcresizerts-twice) |
 | `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | Sharp cannot write a format of a profile → use another format |
 | `RESIZE_ENQUEUE_LOCK_CONTENDED` | — | SQS: the same request is queued, running or cooling down → nothing to do, read again later |
-| `RESIZE_ENQUEUE_LOCK_FAILED` | — | The lock store failed → check the database |
+| `RESIZE_ENQUEUE_LOCK_FAILED` | — | The lock store failed with an error that has no code → check the database |
 | `RESIZE_ENQUEUE_NO_QUEUE` | — | The Resizer has no queue → set `queues`, or use `{ mode: 'inline' }` |
-| `RESIZE_ENQUEUE_QUEUE_FAILED` | — | The queue failed → read the logged cause. The task may still exist |
+| `RESIZE_ENQUEUE_QUEUE_FAILED` | — | The queue failed with an error that has no code → read the logged cause. The task may still exist |
 | `RESIZE_ENQUEUE_UNCONFIRMED` | — | The queue did not confirm the task → read the logged cause, then call again |
 | `RESIZE_ERROR` | `true` | A `ResizeError` without its own code, from your code or a custom driver → read the message |
 | `RESIZE_FS_HINT_CONFLICT` | `false` | `LocalFsStorage.upload()` got `namespace` and `parentRef` → pass one |

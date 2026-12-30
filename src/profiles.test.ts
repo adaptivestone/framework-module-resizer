@@ -149,6 +149,11 @@ test('a failed queue request names the code of the queue as its reason, else a g
       true,
     ],
     [
+      async () => ({ status: 'unconfirmed', causeCode: '' }),
+      'RESIZE_ENQUEUE_UNCONFIRMED',
+      true,
+    ],
+    [
       async () => ({
         status: 'unconfirmed',
         retryable: false,

@@ -42,7 +42,7 @@ The module does the worker loop, the retries, the timeouts and the logs. A task 
 | `{ status: 'added', taskId }` | The queue holds the complete request |
 | `{ status: 'in-flight', taskId, previews }` | Only with `gatesByTask`: nothing new was stored. `previews` is the complete content of the active task `taskId`; only the previews in it count as accepted |
 | `{ status: 'in-flight' }` | Only with `gatesByTask`: a dead task is cooling down. Nothing is accepted |
-| `{ status: 'unconfirmed', retryable?, causeCode? }` | You do not know. `retryable: false`: calling again does not help |
+| `{ status: 'unconfirmed', retryable?, causeCode? }` | You do not know. `causeCode` becomes the `reason` in the report. `retryable: false`: calling again does not help |
 
 Optional members:
 

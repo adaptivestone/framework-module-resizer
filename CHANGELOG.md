@@ -27,9 +27,10 @@ never published: its changes are part of this release.
 - SQS: `leaseMs` and `retryBackoffMs.max` above 12 hours are refused.
 - A missing AWS package is `RESIZE_PEER_MISSING` from `verify()` and from the first call that needs
   it. Before, the import of `…/drivers/s3.js` or `…/drivers/sqs.js` failed.
-- When a queue call fails, the `reason` of `unconfirmed` is the error's own code, such as
-  `RESIZE_QUEUE_TIMEOUT` or `RESIZE_MONGO_MODEL_MISSING`. Before, it was always
-  `RESIZE_ENQUEUE_QUEUE_FAILED` or `RESIZE_ENQUEUE_UNCONFIRMED`, which stay for errors without one.
+- When a queue or lock call fails, the `reason` of `unconfirmed` is the error's own code, such as
+  `RESIZE_QUEUE_TIMEOUT` or `RESIZE_MONGO_MODEL_MISSING`, and `retryable` is the error's own too.
+  Before, the reason was always `RESIZE_ENQUEUE_QUEUE_FAILED`, `RESIZE_ENQUEUE_LOCK_FAILED` or
+  `RESIZE_ENQUEUE_UNCONFIRMED`, which stay for errors without a code.
 - `ResizeGenerateError` is removed. A task that could not make every preview fails with a
   `ResizeError`, whose `code` is `RESIZE_WORKER_INCOMPLETE` as before.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
@@ -58,6 +59,8 @@ never published: its changes are part of this release.
 - Media stores: `invalidatePreviews()` resolves only `status` and `removed`, without `generations`.
   The worker no longer reads rows back to check that the store kept them. Only `MongoMediaStore`
   throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
+- The type `QueueTimingOptions` requires `operationTimeoutMs` and `enqueueTimeoutMs`. The options
+  take a `Partial` of it, as before.
 - `verify()` refuses a custom preview schema whose `actualWidth` or `actualHeight` is not a number.
 - An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
 

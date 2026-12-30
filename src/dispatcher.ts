@@ -274,7 +274,7 @@ export class Dispatcher {
         return result;
       case 'unconfirmed':
         return unconfirmed(
-          result.causeCode ?? 'RESIZE_ENQUEUE_UNCONFIRMED',
+          result.causeCode || 'RESIZE_ENQUEUE_UNCONFIRMED',
           result.retryable !== false,
         );
     }
