@@ -7,14 +7,8 @@ export {
 } from './contracts/decoder.ts';
 // The driver factories: how a config section becomes a part (`fromConfig` on a registered driver).
 export type {
-  DatabaseDriver,
-  DatabaseParts,
   DriverContext,
   DriverRegistry,
-  QueueDriver,
-  QueueDriverContext,
-  QueueEntry,
-  QueueSection,
   StorageDriver,
 } from './contracts/drivers.ts';
 // The image engine: what resizes and encodes. A host passes its own as `engine`.
@@ -65,12 +59,6 @@ export {
   type LogMetricsOptions,
   NoopMetrics,
 } from './metrics.ts';
-export {
-  carrierOf,
-  type Route,
-  RoutingTaskQueue,
-  type RoutingTaskQueueOptions,
-} from './routing.ts';
 export type {
   CoordinationOptions,
   DatabaseQueueConfig,

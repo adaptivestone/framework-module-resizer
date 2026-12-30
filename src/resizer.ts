@@ -41,7 +41,6 @@ import { Processor } from './processor.ts';
 import { ProfileOperations, previewReport } from './profileOperations.ts';
 import { Registry } from './registry.ts';
 import { resolveImageConfig } from './resizeConfig.ts';
-import { carrierOf, isRouter, unavailableReason } from './routing.ts';
 import { timingOf } from './timing.ts';
 import type {
   AdoptOriginalOpts,
@@ -88,8 +87,8 @@ export interface ResizerOptions {
   storage: ResizeStorage | LazyPart<ResizeStorage>; // REQUIRED: files (originals, previews)
   media: MediaStore | LazyPart<MediaStore>; // REQUIRED: media documents and their previews
   // Locks for queued work, e.g. mongoParts(…).locks. Required beside a task queue without
-  // gatesByTask, which takes one gate lock per media, pipeline and queue it queues; with a router,
-  // only for the queue names whose backend lacks gatesByTask. Inline-only hosts may omit it.
+  // gatesByTask, which takes one gate lock per media, pipeline and queue it queues. Inline-only
+  // hosts may omit it.
   locks?: LockStore | LazyPart<LockStore | undefined>;
   // Queued work (ensure, lazy reads, the worker): where tasks wait, e.g. mongoParts(…).tasks or
   // an SqsTaskQueue. Omit (or resolve to undefined) for inline-only hosts.
@@ -139,21 +138,16 @@ export let tasksPartOf: (resizer: Resizer) => Promise<TaskQueue | undefined>;
 export let taskCoordinationOf: (resizer: Resizer) => TaskCoordination;
 
 /**
- * The checks of verify() that need no queue name. It builds no route and reads no timing. A lock
- * store already in `verified` is skipped, and one that passes is added, so a shared one is checked
- * once.
+ * The checks of verify() that need no queue name. It reads no timing. A lock store already in
+ * `verified` is skipped, and one that passes is added, so a shared one is checked once.
  */
 export let verifyServicesOf: (
   resizer: Resizer,
   verified?: Set<object>,
 ) => Promise<void>;
 
-/**
- * The checks of verify() for the queue name `queue`: its unavailable reason, its carrier, its
- * timing, the carrier's verify(), and the lock store a router's carrier needs. It builds only that
- * name's route, and uses `verified` as verifyServicesOf() does.
- */
-export let verifyRouteOf: (
+/** The checks of verify() for the queue name `queue`; `verified` as in verifyServicesOf(). */
+export let verifyQueueOf: (
   resizer: Resizer,
   queue: string,
   verified?: Set<object>,
@@ -161,7 +155,7 @@ export let verifyRouteOf: (
 
 /**
  * Run `part.verify()` unless `verified` already holds `part`, and record it once it passes. The
- * worker passes one set for its whole start, so a backend or a lock store that several Resizers
+ * worker passes one set for its whole start, so a task queue or a lock store that several Resizers
  * share is checked once; verify() passes none and checks every part of its own.
  */
 async function verifyPart(
@@ -295,8 +289,8 @@ export class Resizer<Name extends string = string> {
       };
     };
     verifyServicesOf = (resizer, verified) => resizer.#verifyServices(verified);
-    verifyRouteOf = (resizer, queue, verified) =>
-      resizer.#verifyRoute(queue, verified);
+    verifyQueueOf = (resizer, queue, verified) =>
+      resizer.#verifyQueue(queue, verified);
   }
 
   constructor(
@@ -467,11 +461,10 @@ export class Resizer<Name extends string = string> {
    * `media`, `locks`, `tasks` or a `queueName` given as a function directly. In this order: the
    * parts load; the image config is read and validated; the queue name is read and validated; a
    * Resizer with a task queue builds its Dispatcher; the services are built. A part, config or
-   * queue name failure rejects. A Dispatcher failure (a task queue without gatesByTask that is not
-   * a router and no lock store, RESIZE_LOCKS_REQUIRED, or an invalid coordination) does not: it is
-   * logged once, reads serve stored previews and queue nothing, uploads and inline renders work,
-   * verify() rejects with it. A queue name's own problems (invalid
-   * timing, a backend that cannot be built) are met per call instead. The next call retries what
+   * queue name failure rejects. A Dispatcher failure (a task queue without gatesByTask and no lock
+   * store, RESIZE_LOCKS_REQUIRED, or an invalid coordination) does not: it is logged once, reads
+   * serve stored previews and queue nothing, uploads and inline renders work, verify() rejects
+   * with it. A queue name's invalid timing is met per call instead. The next call retries what
    * failed: a part that did not load, a config or queue name that did not validate, a Dispatcher
    * that could not be built. The parts that loaded are kept.
    */
@@ -687,16 +680,14 @@ export class Resizer<Name extends string = string> {
   }
 
   /**
-   * The Dispatcher with the validated coordination. A task queue without gatesByTask that is not
-   * a router needs the lock store for its gate locks, so without one it is RESIZE_LOCKS_REQUIRED;
-   * a queue that gates by task needs none, and a router's need is per call: a call whose carrier
-   * lacks gatesByTask queues nothing without a lock store. No timing is read here: a queue name's
-   * timing is checked by verify(), at worker start and on each call. The coordination is read (a
-   * function is called) and validated; it is kept only when the Dispatcher is built, so a failed
-   * set-up reads it again on the next call.
+   * The Dispatcher with the validated coordination. A task queue without gatesByTask needs the
+   * lock store for its gate locks, so without one it is RESIZE_LOCKS_REQUIRED. No timing is read
+   * here: a queue name's timing is checked by verify(), at worker start and on each call. The
+   * coordination is read (a function is called) and validated; it is kept only when the Dispatcher
+   * is built, so a failed set-up reads it again on the next call.
    */
   #buildDispatcher(tasks: TaskQueue): Dispatcher {
-    if (!this.#locks && !tasks.gatesByTask && !isRouter(tasks)) {
+    if (!this.#locks && !tasks.gatesByTask) {
       throw locksRequired(this.name);
     }
     const source = this.#coordinationSource;
@@ -753,17 +744,13 @@ export class Resizer<Name extends string = string> {
   /**
    * Optional startup check: load the drivers and resolve and validate the config (see ready());
    * check that the Resizer can set up its queued work (the coordination, and a lock store beside a
-   * task queue without gatesByTask that is not a router); run the media store's verify() and check
-   * the revisioned write protocol; run the lock store's verify() (with a router, only when the carrier of
-   * this Resizer's queue needs it), then each decoder's optional verify(), then the engine's
-   * optional verify() and its `formats` against the config; then check this Resizer's queueName: a
-   * name whose backend is unavailable rejects with the reason, then its carrier (a backend that
-   * fails to build rejects), its timing, the carrier's own verify(), and that it is served (and, on
-   * a router, a lock store when the carrier lacks gatesByTask). Only the carrier of this Resizer's
-   * own queue is built and checked. Framework hosts call it after
-   * `Server.init()` to fail at boot instead of at the first upload or read; it is the one call
-   * that rejects for a task queue that cannot be used (the read path degrades instead). The worker
-   * runs the same checks for the queue names it consumes. It also logs a warning when
+   * task queue without gatesByTask); run the media store's verify() and check the revisioned write
+   * protocol; run the lock store's verify(), then each decoder's optional verify(), then the
+   * engine's optional verify() and its `formats` against the config; then check this Resizer's
+   * queueName: its timing, the task queue's own verify(), and that it is served. Framework hosts
+   * call it after `Server.init()` to fail at boot instead of at the first upload or read; it is the
+   * one call that rejects for a task queue that cannot be used (the read path degrades instead).
+   * The worker runs the same checks for the queue names it consumes. It also logs a warning when
    * `upload.maxBytes` is above `limits.sourceBytes`: the stricter limit wins, since a task could
    * never read a larger stored file, so the host's larger number silently does nothing. Once per
    * Resizer, it warns when `cleanup` is on and the storage has no `delete(ref)`.
@@ -789,15 +776,14 @@ export class Resizer<Name extends string = string> {
       );
     }
     if (this.tasks) {
-      await this.#verifyRoute(this.queueName, undefined);
+      await this.#verifyQueue(this.queueName, undefined);
     }
   }
 
   /**
    * The checks of verify() that need no queue name: the parts, the config, the Resizer-wide queue
-   * set-up, the media store, the lock store (unless the task queue is a router: its lock store is
-   * checked with a carrier that needs it), the decoders and the engine. Builds no route and reads
-   * no timing. A lock store already in `verified` is not checked again.
+   * set-up, the media store, the lock store, the decoders and the engine. Reads no timing. A lock
+   * store already in `verified` is not checked again.
    */
   async #verifyServices(verified: Set<object> | undefined): Promise<void> {
     // ready() resolves while the task queue cannot be used; verify() rejects with the reason.
@@ -806,11 +792,7 @@ export class Resizer<Name extends string = string> {
       throw this.#queueFailure.error;
     }
     await this.media.verify?.();
-    // With a router, the lock store may serve no route at all (every route gates by task), so it
-    // is verified only beside a carrier that needs it.
-    if (!this.tasks || !isRouter(this.tasks)) {
-      await verifyPart(this.locks, verified);
-    }
+    await verifyPart(this.locks, verified);
     await this.#decoders.verify();
     const { encode, limits } = this.config;
     await this.#engine.verify?.({
@@ -821,13 +803,10 @@ export class Resizer<Name extends string = string> {
   }
 
   /**
-   * The checks of verify() for one queue name: its unavailable reason, then, on a router, its
-   * carrier (built now), its timing, the carrier's verify() and the lock store when the carrier
-   * lacks gatesByTask; on any other task queue, its timing, the task queue's verify() and that it
-   * serves the name. Only that name's route is built. A carrier or lock store already in `verified`
-   * is not checked again.
+   * The checks of verify() for one queue name: its timing, the task queue's verify() and that it
+   * serves the name. A task queue already in `verified` is not checked again.
    */
-  async #verifyRoute(
+  async #verifyQueue(
     queue: string,
     verified: Set<object> | undefined,
   ): Promise<void> {
@@ -836,38 +815,16 @@ export class Resizer<Name extends string = string> {
     if (!tasks) {
       return;
     }
-    const reason = unavailableReason(tasks, queue);
-    if (reason) {
-      throw reason.error;
-    }
-    const notServed = () =>
-      new ResizeSetupError(
+    const timing = timingOf(tasks, queue);
+    tasks.checkTiming?.(queue, timing);
+    await verifyPart(tasks, verified);
+    if (tasks.servesQueue && !tasks.servesQueue(queue)) {
+      throw new ResizeSetupError(
         queue === this.queueName
           ? `resize: Resizer '${this.name}' queues to '${queue}' (its \`queueName\`), which its task queue does not serve`
           : `resize: Resizer '${this.name}' cannot use queue '${queue}', which its task queue does not serve`,
         { code: 'RESIZE_QUEUE_NOT_SERVED' },
       );
-    if (!isRouter(tasks)) {
-      const timing = timingOf(tasks, queue);
-      tasks.checkTiming?.(queue, timing);
-      await verifyPart(tasks, verified);
-      if (tasks.servesQueue && !tasks.servesQueue(queue)) {
-        throw notServed();
-      }
-      return;
-    }
-    const carrier = await carrierOf(tasks, queue);
-    if (!carrier) {
-      throw notServed();
-    }
-    const timing = timingOf(tasks, queue);
-    carrier.checkTiming?.(queue, timing);
-    await verifyPart(carrier, verified);
-    if (!carrier.gatesByTask) {
-      if (!this.#locks) {
-        throw locksRequired(this.name);
-      }
-      await verifyPart(this.#locks, verified);
     }
   }
 
@@ -1014,10 +971,10 @@ export function listResizers(): Resizer[] {
 }
 
 /**
- * The part shared in this process under `key` (e.g. the framework adapter's task queue of one
- * backend): built once by `build`, forgotten with the Resizers by resetResizerForTests(). A build
- * that rejects is built again on the next call. Internal: the main entry does not export it, and
- * it may change in any release.
+ * The part shared in this process under `key` (the framework adapter's task queue): built once by
+ * `build`, forgotten with the Resizers by resetResizerForTests(). A build that rejects is built
+ * again on the next call. Internal: the main entry does not export it, and it may change in any
+ * release.
  * @internal
  */
 export function sharedPart<V>(
@@ -1028,30 +985,9 @@ export function sharedPart<V>(
 }
 
 /**
- * The value shared in this process under `key` (e.g. the framework adapter's queue drivers): the
- * first call records `value`, and every call until resetResizerForTests() returns that recorded
- * value, so the caller can compare its own with it. Internal: the main entry does not export it,
- * and it may change in any release.
- * @internal
- */
-export function sharedValue<V>(key: string, value: V): V {
-  return registry.sharedValue(key, value);
-}
-
-/**
- * The value sharedValue() recorded in this process under `key`, if any; records nothing, so a
- * caller can compare its own value before it commits to recording it. Internal, like sharedValue.
- * @internal
- */
-export function recordedValue<V>(key: string): V | undefined {
-  return registry.recordedValue<V>(key);
-}
-
-/**
- * TEST-ONLY: forget every constructed Resizer, shared part and shared value so a test can construct
- * fresh ones. The framework adapter's task queues are such shared parts, kept per process: a test
- * that installs another fake app without calling this keeps the task queues built for the previous
- * app.
+ * TEST-ONLY: forget every constructed Resizer and shared part so a test can construct fresh ones.
+ * The framework adapter's task queue is such a shared part, kept per process: a test that installs
+ * another fake app without calling this keeps the task queue built for the previous app.
  */
 export function resetResizerForTests(): void {
   registry.reset();

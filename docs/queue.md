@@ -1,6 +1,6 @@
 # Queues
 
-How a queued task behaves, and how to write your own task queue, lock store or queue driver. The contracts are abstract classes in `@adaptivestone/framework-module-resize/drivers.js`. Extend one, or pass any object of the same shape.
+How a queued task behaves, and how to write your own task queue or lock store. The contracts are abstract classes in `@adaptivestone/framework-module-resize/drivers.js`. Extend one, or pass any object of the same shape.
 
 ## Delivery
 
@@ -51,7 +51,7 @@ Optional members:
 | `gatesByTask: true` | The queue itself keeps one active task per Resizer, media, pipeline and queue, see below. Without it the Resizer needs `locks` |
 | `claimFilters: true` | `claim()` returns only tasks of the Resizers in `resizers` |
 | `release(task, { signal }?)` | Give the task back at once, if possible without counting the attempt. Used when a worker stops |
-| `servesQueue(queue)` | `false` for a queue name that you cannot serve |
+| `servesQueue(queue)` | `false` for a queue name that you cannot serve. A request for it is `RESIZE_QUEUE_NOT_SERVED` |
 | `getTiming(queue)` | The timing keys of [`queues`](../README.md#config-reference) for that name. The others keep their defaults |
 | `checkTiming(queue, timing)` | Throw for a timing that you cannot keep |
 | `verify()` | Throw at startup when the queue cannot work |
@@ -73,38 +73,3 @@ Only a queue without `gatesByTask`, such as SQS, needs locks. A lock has a key, 
 | `extend(key, owner, ttlMs, { signal }?)` | This owner has a live lock, and it now ends `ttlMs` from now |
 | `release(key, owner, { signal }?)` | This owner had the lock, live or ended, and it is deleted |
 | `verify()` | Optional startup check: throws when the store cannot work |
-
-## Queues on several backends
-
-When `queues` has entries on several backends, `resizer.tasks` is a `RoutingTaskQueue`. Get the backend of a name with `carrierOf()`:
-
-```ts
-import { carrierOf } from '@adaptivestone/framework-module-resize/drivers.js';
-
-const queue = resizer.tasks && (await carrierOf(resizer.tasks, 'bulk')); // a MongoTaskQueue or an SqsTaskQueue
-```
-
-In code, give it one task queue per name, or a function that builds it on first use:
-
-```ts
-import { RoutingTaskQueue } from '@adaptivestone/framework-module-resize/drivers.js';
-
-const tasks = new RoutingTaskQueue(
-  { default: mongoTasks, bulk: async () => buildSqsQueue() },
-  { getTiming: (queue) => (queue === 'bulk' ? { leaseMs: 300000 } : undefined) }, // for names with a function
-);
-```
-
-The function must not wait for the network. If it fails, the next call runs it again.
-
-## A queue driver by name
-
-A queue driver builds task queues from the entries of `queues`. Register it as `drivers: { queue: { redis: RedisDriver } }`.
-
-| Member | Meaning |
-|---|---|
-| `fromConfig(entries, context)` | Return the task queue that serves the names in `entries`. Do not wait for the network |
-| `backendOf(section)` | Optional. A string: entries with the same string share one task queue. By default all entries of the driver do |
-| `validate(entries, { where })` | Optional. Check all entries, and throw a `ResizeConfigError` for a wrong one |
-
-An entry is `{ name, section, timing }`: the queue name, its section in the config and its complete timing. `context` has `logger`, `where` and `database`, the parts of the config's `database` section. `backendOf` and `validate` are synchronous.

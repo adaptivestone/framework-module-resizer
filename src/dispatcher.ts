@@ -14,18 +14,12 @@ import { randomHex } from './helpers/random.ts';
 import { canonicalizeVariants } from './images.ts';
 import { payloadGateKey } from './lockKeys.ts';
 import { queueIo } from './queueIo.ts';
-import {
-  carrierOf,
-  type UnavailableReason,
-  unavailableReason,
-  unavailableText,
-} from './routing.ts';
 import type { QueueTiming } from './timing.ts';
 import type { MissingPreview, ResizeLogger } from './types.d.ts';
 
 export interface DispatcherDeps {
-  tasks: TaskQueue; // the Resizer's task queue; each call uses the carrier of its queue on it
-  locks: LockStore | undefined; // the gate locks, beside a carrier without gatesByTask
+  tasks: TaskQueue; // the Resizer's task queue
+  locks: LockStore | undefined; // the gate locks, beside a task queue without gatesByTask
   coordination: Coordination; // the validated policy: a gate lock lasts gateTtlMs
   // The timing of a queue name (timingOf(tasks, queue)); throws when it is invalid. Its lease is
   // how long a call's gate lock is kept when the queue may or may not have stored the task (never
@@ -52,10 +46,9 @@ interface EnqueueIssue {
     | 'RESIZE_ENQUEUE_UNCONFIRMED'
     | 'RESIZE_TASK_IN_FLIGHT' // a task of this media, pipeline and queue is active or cooling down
     | 'RESIZE_QUEUE_NOT_SERVED';
-  // The code of the error behind the issue when that code is not one of the above, e.g.
-  // RESIZE_PEER_MISSING or a custom driver's code behind RESIZE_ENQUEUE_QUEUE_FAILED,
-  // RESIZE_LOCKS_REQUIRED behind RESIZE_ENQUEUE_LOCK_FAILED, or what a task queue names behind
-  // RESIZE_ENQUEUE_UNCONFIRMED (RESIZE_MONGO_MODEL_OUTDATED).
+  // The code of the error behind the issue, e.g. a driver's code behind
+  // RESIZE_ENQUEUE_QUEUE_FAILED, or what a task queue names behind RESIZE_ENQUEUE_UNCONFIRMED
+  // (RESIZE_MONGO_MODEL_OUTDATED).
   causeCode?: string;
   message: string;
   retryable: boolean;
@@ -94,7 +87,7 @@ export function noQueueResult(
   };
 }
 
-/** What `add` on the carrier did: its result, a throw, or a result in none of the shapes. */
+/** What `add` did: its result, a throw, or a result in none of the shapes. */
 type AddOutcome =
   | TaskAddResult
   | { status: 'add-failed'; error: unknown } // `add` threw
@@ -105,67 +98,10 @@ type AddOutcome =
 /** What one dispatch did: the add result, or why nothing was added. */
 type DispatchOutcome =
   | AddOutcome
-  // Nothing carries the request's queue; `reason`, when the name's backend is unavailable.
-  | { status: 'not-served'; reason: UnavailableReason | undefined }
-  | { status: 'route-failed'; error: unknown } // the backend of the request's queue failed to build
+  | { status: 'not-served' } // the task queue does not serve the request's queue
   | { status: 'timing-invalid'; error: unknown } // the request's queue has invalid timing
-  | { status: 'locks-missing' } // the carrier needs the gate lock and there is no lock store
   | { status: 'gate-held' } // another request holds the gate lock
   | { status: 'gate-failed'; error: unknown }; // the gate lock could not be acquired
-
-/** Why a call on `queue` queues nothing when nothing carries that name. */
-const notServed = (
-  queue: string,
-  reason: UnavailableReason | undefined,
-): string =>
-  `cannot queue to '${queue}': its task queue does not serve that queue (${reason ? unavailableText(reason) : 'a queue name it does not route'})`;
-
-/** Why a call on `queue` queues nothing: its backend needs the gate lock and there is no store. */
-const locksMissing = (queue: string, name: string): string =>
-  `cannot queue to '${queue}': its backend has no gatesByTask, so the gate needs a lock store, and Resizer '${name}' has no \`locks\``;
-
-// The issue codes ensure reports: a backend's build error with one of them keeps it; any other
-// code travels in `causeCode`.
-const ISSUE_CODES: ReadonlySet<string> = new Set(
-  Object.keys({
-    RESIZE_ENQUEUE_NO_QUEUE: true,
-    RESIZE_ENQUEUE_LOCK_CONTENDED: true,
-    RESIZE_ENQUEUE_LOCK_FAILED: true,
-    RESIZE_ENQUEUE_QUEUE_FAILED: true,
-    RESIZE_ENQUEUE_UNCONFIRMED: true,
-    RESIZE_TASK_IN_FLIGHT: true,
-    RESIZE_QUEUE_NOT_SERVED: true,
-  } satisfies Record<EnqueueIssue['code'], true>),
-);
-
-function isIssueCode(code: string): code is EnqueueIssue['code'] {
-  return ISSUE_CODES.has(code);
-}
-
-/**
- * The issue of a backend that failed to build, without its previews: an error of this package (by
- * its brand) keeps its code when it is an issue code, else the code is RESIZE_ENQUEUE_QUEUE_FAILED
- * and the error's code is `causeCode`; either way with the error's own `retryable`. Any other error
- * is RESIZE_ENQUEUE_QUEUE_FAILED and retryable.
- */
-function routeFailureIssue(error: unknown): Omit<EnqueueIssue, 'previews'> {
-  if (ResizeError.isResizeError(error)) {
-    const { code, message, retryable } = error;
-    return isIssueCode(code)
-      ? { code, message, retryable }
-      : {
-          code: 'RESIZE_ENQUEUE_QUEUE_FAILED',
-          causeCode: code,
-          message,
-          retryable,
-        };
-  }
-  return {
-    code: 'RESIZE_ENQUEUE_QUEUE_FAILED',
-    message: error instanceof Error ? error.message : String(error),
-    retryable: true,
-  };
-}
 
 const TASK_ADD_RESULT =
   "TaskAddResult ({ status: 'added', taskId } | { status: 'in-flight', taskId?, previews? } | { status: 'unconfirmed' })";
@@ -280,19 +216,9 @@ export class Dispatcher {
       case 'not-served':
         return none(
           'RESIZE_QUEUE_NOT_SERVED',
-          notServed(req.queue, outcome.reason),
+          `cannot queue to '${req.queue}': its task queue does not serve that queue`,
           false,
         );
-      case 'route-failed':
-        // No ensure advice here: the error says itself whether a retry can help.
-        return failed(routeFailureIssue(outcome.error));
-      case 'locks-missing':
-        return failed({
-          code: 'RESIZE_ENQUEUE_LOCK_FAILED',
-          causeCode: 'RESIZE_LOCKS_REQUIRED',
-          message: locksMissing(req.queue, this.#deps.name),
-          retryable: false,
-        });
       case 'timing-invalid':
         throw outcome.error;
       case 'in-flight':
@@ -346,13 +272,11 @@ export class Dispatcher {
 
   /**
    * One dispatch of `variants` (canonical, one per identity) for the request's media, pipeline and
-   * queue. First the carrier of the queue name: a backend that fails to build is `route-failed`,
-   * a name nothing carries is `not-served` (with the name's unavailable reason, if any), and only
-   * then is its timing read, so a name that is not served never enters the timing cache; invalid
-   * timing is `timing-invalid`. None of them takes a lock or calls `add`.
-   * On a carrier with gatesByTask it is one `add`. Without it, the gate is a lock: with no lock
-   * store that is `locks-missing`; else acquire the gate lock with a fresh owner for gateTtlMs,
-   * then `add` the task carrying that owner. The lock, by outcome:
+   * queue. A name the task queue does not serve is `not-served`, and only then is its timing read,
+   * so such a name never enters the timing cache; invalid timing is `timing-invalid`. Neither
+   * takes a lock or calls `add`.
+   * With gatesByTask it is one `add`. Without it, the gate is a lock: acquire the gate lock with a
+   * fresh owner for gateTtlMs, then `add` the task carrying that owner. The lock, by outcome:
    * - held by another request: this call never had it;
    * - the acquire failed: it may still have committed, so shorten only this owner's lock;
    * - `added`, even with an unusable task id: kept for gateTtlMs (a worker extends it once it
@@ -395,11 +319,9 @@ export class Dispatcher {
     req: DispatchRequest,
     variants: MissingPreview[],
   ): Promise<DispatchOutcome> {
-    if (this.#deps.tasks.servesQueue?.(req.queue) === false) {
-      return {
-        status: 'not-served',
-        reason: unavailableReason(this.#deps.tasks, req.queue),
-      };
+    const { tasks } = this.#deps;
+    if (tasks.servesQueue && !tasks.servesQueue(req.queue)) {
+      return { status: 'not-served' };
     }
     let budget: number;
     try {
@@ -422,19 +344,6 @@ export class Dispatcher {
     signal: AbortSignal,
   ): Promise<DispatchOutcome> {
     const { tasks, locks, coordination, name } = this.#deps;
-    let carrier: TaskQueue | undefined;
-    try {
-      carrier = await carrierOf(tasks, req.queue);
-      signal.throwIfAborted();
-    } catch (error) {
-      return { status: 'route-failed', error };
-    }
-    if (!carrier) {
-      return {
-        status: 'not-served',
-        reason: unavailableReason(tasks, req.queue),
-      };
-    }
     let timing: QueueTiming;
     try {
       timing = this.#deps.timingOf(req.queue);
@@ -448,11 +357,10 @@ export class Dispatcher {
       pipeline: req.pipeline,
       previews: canonicalizeVariants(variants),
     };
-    if (carrier.gatesByTask) {
-      return this.#add(carrier, task, signal);
-    }
-    if (!locks) {
-      return { status: 'locks-missing' };
+    // Without gatesByTask there is a lock store: the Resizer refuses to build a Dispatcher
+    // otherwise (RESIZE_LOCKS_REQUIRED).
+    if (tasks.gatesByTask || !locks) {
+      return this.#add(task, signal);
     }
     // A distinct durable payload must never be suppressed by an unrelated active task.
     const key = payloadGateKey(
@@ -476,7 +384,6 @@ export class Dispatcher {
       return { status: 'gate-failed', error };
     }
     const outcome = await this.#add(
-      carrier,
       { ...task, gateOwner: owner, gateKey: key },
       signal,
     );
@@ -516,16 +423,12 @@ export class Dispatcher {
     }
   }
 
-  /** `carrier.add(task)`: its result, a throw, or a result in none of the TaskAddResult shapes. */
-  async #add(
-    carrier: TaskQueue,
-    task: NewTask,
-    signal: AbortSignal,
-  ): Promise<AddOutcome> {
+  /** `tasks.add(task)`: its result, a throw, or a result in none of the TaskAddResult shapes. */
+  async #add(task: NewTask, signal: AbortSignal): Promise<AddOutcome> {
     let result: unknown;
     try {
       signal.throwIfAborted();
-      result = await carrier.add(task, { signal });
+      result = await this.#deps.tasks.add(task, { signal });
     } catch (error) {
       return { status: 'add-failed', error };
     }

@@ -1311,16 +1311,14 @@ describe('SqsTaskQueue options', () => {
 });
 
 describe('SqsTaskQueue.fromConfig', () => {
-  test("one queue for one backend's entries, each name with its URL and timing", async (t) => {
+  test('one queue for every entry, each name with its URL, timing, dead-letter queue and long poll', async (t) => {
     const { errors, logger } = recordingLogger();
-    // The factory has grouped these entries into one backend (same connection settings) and
-    // checked their URLs; the driver takes the first entry's connection settings.
     const entries = resolveQueueEntries(
       {
         a: {
           driver: 'sqs',
           queueUrl: 'https://sqs.example/a',
-          deadLetterQueueUrl: 'https://sqs.example/dead',
+          deadLetterQueueUrl: 'https://sqs.example/dead-a',
           waitTimeSeconds: 3,
           region: 'eu-west-1',
           maxAttempts: 7,
@@ -1328,8 +1326,6 @@ describe('SqsTaskQueue.fromConfig', () => {
         b: {
           driver: 'sqs',
           queueUrl: 'https://sqs.example/b',
-          deadLetterQueueUrl: 'https://sqs.example/dead',
-          waitTimeSeconds: 3,
           region: 'eu-west-1',
           leaseMs: 45_000,
         },
@@ -1339,7 +1335,6 @@ describe('SqsTaskQueue.fromConfig', () => {
     const tasks = SqsTaskQueue.fromConfig(entries, {
       logger,
       where: 'src/config/resize.ts',
-      database: undefined,
     });
     assert.ok(tasks instanceof SqsTaskQueue);
     assert.equal(tasks.servesQueue('a'), true);
@@ -1368,18 +1363,75 @@ describe('SqsTaskQueue.fromConfig', () => {
       },
     );
     await tasks.add(newTask({ queue: 'b' }));
+    // A message that cannot be read goes to the dead-letter queue of the name it came from.
     assert.equal(await tasks.claim('a', 30_000), null);
+    assert.equal(await tasks.claim('b', 30_000), null);
+    // So does a dead task; a name without one only deletes it.
+    const dead = (queue: string) =>
+      claimedTask({
+        queue,
+        token: JSON.stringify([`https://sqs.example/${queue}`, 'rh']),
+      });
+    await tasks.fail(dead('a'), 'dead', 'boom');
+    await tasks.fail(dead('b'), 'dead', 'boom');
     assert.equal(region, 'eu-west-1');
     assert.deepEqual(
       sent.map(({ name, input }) => [name, input.QueueUrl]),
       [
         ['SendMessageCommand', 'https://sqs.example/b'],
         ['ReceiveMessageCommand', 'https://sqs.example/a'],
-        ['SendMessageCommand', 'https://sqs.example/dead'],
+        ['SendMessageCommand', 'https://sqs.example/dead-a'],
         ['DeleteMessageCommand', 'https://sqs.example/a'],
+        ['ReceiveMessageCommand', 'https://sqs.example/b'],
+        ['SendMessageCommand', 'https://sqs.example/dead-a'],
+        ['DeleteMessageCommand', 'https://sqs.example/a'],
+        ['DeleteMessageCommand', 'https://sqs.example/b'],
       ],
     );
     assert.equal(sent[1].input.WaitTimeSeconds, 3);
-    assert.equal(errors.length, 1, 'the context logger gets the driver logs');
+    assert.equal(sent[4].input.WaitTimeSeconds, 10);
+    // Two unreadable messages, and the dead task of the name without a dead-letter queue.
+    assert.equal(errors.length, 3, 'the context logger gets the driver logs');
+  });
+
+  test("a queue's own settings in `queues` win over the task queue's", async () => {
+    const { client, commands } = makeFakeSqsClient();
+    const tasks = new SqsTaskQueue({
+      client,
+      queueUrl: 'q',
+      deadLetterQueueUrl: DEAD_URL,
+      waitTimeSeconds: 7,
+      queues: {
+        bulk: {
+          queueUrl: BULK_URL,
+          deadLetterQueueUrl: 'https://q/bulk-dead',
+          waitTimeSeconds: 1,
+        },
+      },
+    });
+    await tasks.claim('default', 30_000);
+    await tasks.claim('bulk', 30_000);
+    await tasks.fail(claimedTask(), 'dead', 'boom');
+    await tasks.fail(
+      claimedTask({ queue: 'bulk', token: JSON.stringify([BULK_URL, 'rh']) }),
+      'dead',
+      'boom',
+    );
+    assert.deepEqual(
+      commands.map((command) => [
+        command.constructor.name,
+        command.input.QueueUrl,
+      ]),
+      [
+        ['ReceiveMessageCommand', 'q'],
+        ['ReceiveMessageCommand', BULK_URL],
+        ['SendMessageCommand', DEAD_URL],
+        ['DeleteMessageCommand', 'q'],
+        ['SendMessageCommand', 'https://q/bulk-dead'],
+        ['DeleteMessageCommand', BULK_URL],
+      ],
+    );
+    assert.equal(commands[0].input.WaitTimeSeconds, 7);
+    assert.equal(commands[1].input.WaitTimeSeconds, 1);
   });
 });

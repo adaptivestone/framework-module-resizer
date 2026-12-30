@@ -1,36 +1,26 @@
-// The drivers a config can name without registering them: storage 'local' and 's3', database
-// 'mongo', queues 'database' and 'sqs'. Each driver module is imported only inside its entry's
-// fromConfig, with a literal dynamic import, so the main entry reaches no driver and an optional
-// SDK loads only when a config selects its driver. The drivers that need an optional package
-// declare it here, and probeDriver asks the resolver for it before anything is built (it loads
-// nothing), so a backend whose SDK is missing can be left out without loading its driver.
+// What a config can name: the storage drivers 'local' and 's3', the database driver 'mongo' and
+// the queue drivers 'database' and 'sqs'. Each driver module is imported only when a config
+// selects it, with a literal dynamic import, so the main entry reaches no driver and an optional
+// SDK loads only with its driver.
 import type {
-  DatabaseDriver,
-  QueueDriver,
+  DatabaseParts,
+  QueueEntry,
   StorageDriver,
 } from '../contracts/drivers.ts';
-import type { ResizeSetupError } from '../errors.ts';
-import { importDriver, probePeers } from '../helpers/peers.ts';
-import { sqsBackendKey, validateSqsEntries } from '../helpers/queueSections.ts';
+import type { TaskQueue } from '../contracts/taskQueue.ts';
+import { invalidConfig, isRecord } from '../helpers/checks.ts';
+import { importDriver } from '../helpers/peers.ts';
 import type {
   LocalStorageConfig,
   MongoDatabaseConfig,
+  ResizeLogger,
   S3StorageConfig,
   SqsQueueConfig,
 } from '../types.d.ts';
-import { databaseQueueDriver } from './databaseQueue.ts';
-
-const S3_PEERS = ['@aws-sdk/client-s3'];
-const SQS_PEERS = ['@aws-sdk/client-sqs'];
 
 const local: StorageDriver<LocalStorageConfig> = {
   async fromConfig(section, ctx) {
-    const { LocalFsStorage } = await importDriver(
-      () => import('../drivers/fs.ts'),
-      'local',
-      [],
-      ctx.where,
-    );
+    const { LocalFsStorage } = await import('../drivers/fs.ts');
     return LocalFsStorage.fromConfig(section, ctx);
   },
 };
@@ -40,89 +30,69 @@ const s3: StorageDriver<S3StorageConfig> = {
     const { S3Storage } = await importDriver(
       () => import('../drivers/s3.ts'),
       's3',
-      S3_PEERS,
+      ['@aws-sdk/client-s3'],
       ctx.where,
     );
     return S3Storage.fromConfig(section, ctx);
   },
 };
 
-const mongo: DatabaseDriver<MongoDatabaseConfig> = {
-  async fromConfig(section, ctx) {
-    const { MongoDatabase } = await importDriver(
-      () => import('../drivers/mongo/database.ts'),
-      'mongo',
-      [],
-      ctx.where,
-    );
-    return MongoDatabase.fromConfig(section, ctx);
-  },
-};
+/** The built-in storage drivers by name; a host's driver of the same name wins over one. */
+export const builtinStorage: Record<string, StorageDriver> = { local, s3 };
 
-// Grouping and checking the SQS entries need no SDK: both come from the peer-free helpers.
-const sqs: QueueDriver<SqsQueueConfig> = {
-  backendOf: sqsBackendKey,
-  validate: validateSqsEntries,
-  async fromConfig(entries, ctx) {
+/** The parts of createResizer's `database` section in `where` (undefined without one). */
+export async function mongoPartsOf(
+  section: unknown,
+  where: string,
+): Promise<DatabaseParts | undefined> {
+  if (section === undefined) {
+    return undefined;
+  }
+  if (!isRecord(section) || section.driver !== 'mongo') {
+    throw invalidConfig(`\`database\` in ${where} needs driver 'mongo'`);
+  }
+  const { MongoDatabase } = await import('../drivers/mongo/database.ts');
+  return MongoDatabase.fromConfig(
+    section as unknown as MongoDatabaseConfig,
+    where,
+  );
+}
+
+/**
+ * The one task queue of `entries` (not empty, all on one driver): SqsTaskQueue, or the task queue
+ * of the config's database, serving every name with its own timing.
+ */
+export async function taskQueueOf(
+  entries: readonly QueueEntry[],
+  ctx: {
+    where: string; // the config that defines `queues`, as messages name it
+    logger: ResizeLogger;
+    database: () => Promise<DatabaseParts | undefined>; // the config's database parts, if any
+  },
+): Promise<TaskQueue> {
+  const [first] = entries;
+  if (first.section.driver === 'sqs') {
     const { SqsTaskQueue } = await importDriver(
       () => import('../drivers/sqs.ts'),
       'sqs',
-      SQS_PEERS,
-      `\`queues.${entries[0]?.name}\` in ${ctx.where}`,
+      ['@aws-sdk/client-sqs'],
+      `\`queues.${first.name}\` in ${ctx.where}`,
     );
-    return SqsTaskQueue.fromConfig(entries, ctx);
-  },
-};
-
-/** The built-in drivers by kind and name; a host's drivers of the same name win over them. */
-export const builtinDrivers: {
-  storage: Record<string, StorageDriver>;
-  database: Record<string, DatabaseDriver>;
-  queue: Record<string, QueueDriver>;
-} = {
-  storage: { local, s3 },
-  database: { mongo },
-  queue: { database: databaseQueueDriver, sqs },
-};
-
-// The optional packages of each built-in driver that needs one, by driver object: a host driver
-// registered under the same name is not the built-in one and is never probed.
-const PEERS = new Map<object, readonly string[]>([
-  [s3, S3_PEERS],
-  [sqs, SQS_PEERS],
-]);
-
-/** The optional packages `driver` needs (none for a host driver or a peer-free built-in). */
-function peersOf(driver: object): readonly string[] {
-  return PEERS.get(driver) ?? [];
-}
-
-/** A driver whose optional packages are not all installed. */
-export interface PeerProbe {
-  error: ResizeSetupError; // RESIZE_PEER_MISSING, naming the driver, its packages and `where`
-  missing: readonly string[]; // the packages the resolver cannot find
-}
-
-const resolveHere = (specifier: string): string =>
-  import.meta.resolve(specifier);
-
-/**
- * What is missing when an optional package of `driver` (registered as `name`, selected in
- * `where`) cannot be resolved from here; undefined when all of them resolve or it needs none.
- * Nothing is loaded.
- */
-export function probeDriver(
-  driver: object,
-  name: string,
-  where: string,
-): PeerProbe | undefined {
-  const peers = peersOf(driver);
-  const error = probePeers(peers, name, where, resolveHere);
-  if (!error) {
-    return undefined;
+    return SqsTaskQueue.fromConfig(
+      entries as readonly QueueEntry<SqsQueueConfig>[],
+      ctx,
+    );
   }
-  const missing = peers.filter(
-    (peer) => probePeers([peer], name, where, resolveHere) !== undefined,
-  );
-  return { error, missing };
+  const database = await ctx.database();
+  if (!database) {
+    throw invalidConfig(
+      `\`queues.${first.name}\` in ${ctx.where} uses driver 'database', which needs a \`database\` section`,
+    );
+  }
+  const timing = new Map(entries.map((entry) => [entry.name, entry.timing]));
+  return database.taskQueue({
+    queues: entries.map((entry) => entry.name),
+    getTiming: (queue) => timing.get(queue),
+    logger: ctx.logger,
+  });
 }

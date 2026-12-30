@@ -1,5 +1,5 @@
-// Each child hides one optional package from both import.meta.resolve and import(), and records
-// resolved driver modules. Installed SDKs in the parent process cannot conceal missing-peer paths.
+// Each child hides one optional package from import(), and records resolved driver modules.
+// Installed SDKs in the parent process cannot conceal missing-peer paths.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { test } from 'node:test';
@@ -51,9 +51,7 @@ test('the ready factory rejects missing S3 storage support before returning an i
       { storage: { driver: 's3', bucketPublic: 'cdn' } },
       { profiles, media: fakes.docMedia(new Map()), logger: silent },
     ));
-    const { builtinDrivers, probeDriver } = await import(${href('./builtins.ts')});
-    const probe = probeDriver(builtinDrivers.storage.s3, 's3', 'the test');
-    console.log(JSON.stringify({ error, driverFiles, missing: probe.missing }));
+    console.log(JSON.stringify({ error }));
   `,
   );
   const error = seen.error as { code: string; message: string };
@@ -61,8 +59,6 @@ test('the ready factory rejects missing S3 storage support before returning an i
   assert.ok(error.message.includes(`'s3' driver selected in ${WHERE}`));
   assert.ok(error.message.includes('@aws-sdk/client-s3'));
   assert.ok(!error.message.includes('@aws-sdk/s3-request-presigner'));
-  assert.deepEqual(seen.missing, ['@aws-sdk/client-s3']);
-  assert.deepEqual(seen.driverFiles, []);
 });
 
 test('missing presigner permits factory verification but signedUrl reports its own peer and checks the ref first', async () => {
@@ -122,7 +118,7 @@ test('the ready factory rejects a selected SQS queue without its SDK and names t
       { queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } } },
       { profiles, storage: fakes.memoryStorage().storage, media: fakes.docMedia(new Map()), logger: silent },
     ));
-    console.log(JSON.stringify({ error, driverFiles }));
+    console.log(JSON.stringify({ error }));
   `,
   );
   const error = seen.error as { code: string; message: string };
@@ -134,95 +130,9 @@ test('the ready factory rejects a selected SQS queue without its SDK and names t
     error.message,
   );
   assert.ok(error.message.includes('@aws-sdk/client-sqs'));
-  assert.deepEqual(seen.driverFiles, []);
 });
 
-test('database profiles read and render beside an unavailable optional SQS queue without loading its driver', async () => {
-  const seen = await inChild(
-    '@aws-sdk/client-sqs',
-    `
-    const fake = fakes.fakeDatabaseDriver();
-    const images = await createResizer({
-      database: { driver: 'fake' },
-      queues: { default: { driver: 'database', idlePollMs: 5 }, bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' } },
-    }, { profiles, drivers: { database: { fake } }, storage: fakes.memoryStorage().storage, logger: silent });
-    const original = await images.uploadOriginal({ body: png, visibility: 'private' });
-    const media = { id: 'm1', original, previews: [] };
-    fake.docs.set('m1', media);
-    const lazy = await images.readAndQueue(media, ['thumb']);
-    const onBulk = (await images.ensure('m1', ['thumb'], { mode: 'queue', queue: 'bulk' })).results;
-    await workUntil({ resizers: [images], logger: silent }, () => media.previews.length === 1);
-    const read = images.read(media, ['thumb']);
-    const bulkWorker = await errorOf(workUntil({ queue: 'bulk', resizers: [images], logger: silent }, () => false));
-    console.log(JSON.stringify({ tasks: images.tasks.constructor.name, locks: images.locks === undefined, lazy, onBulk, read, bulkWorker, driverFiles, sqsResolved: resolved.filter((s) => s.startsWith('@aws-sdk/')) }));
-  `,
-  );
-  assert.equal(seen.tasks, 'MemoryTaskQueue');
-  assert.equal(seen.locks, true);
-  const lazy = seen.lazy as {
-    view: { status: string }[];
-    results: { status: string }[];
-  };
-  assert.equal(lazy.view[0].status, 'missing');
-  assert.equal(lazy.results[0].status, 'accepted');
-  const [bulk] = seen.onBulk as {
-    status: string;
-    reason: string;
-    retryable: boolean;
-  }[];
-  assert.equal(bulk.status, 'unconfirmed');
-  assert.equal(bulk.reason, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.equal(bulk.retryable, false);
-  assert.equal((seen.read as { status: string }[])[0].status, 'ready');
-  const error = seen.bulkWorker as { code: string; message: string };
-  assert.equal(error.code, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.ok(error.message.includes("'bulk'"));
-  assert.ok(error.message.includes('@aws-sdk/client-sqs'));
-  assert.deepEqual(seen.driverFiles, []);
-  const asked = seen.sqsResolved as string[];
-  assert.ok(asked.length > 0);
-  assert.deepEqual([...new Set(asked)], ['@aws-sdk/client-sqs']);
-});
-
-test('selecting a database lane permits profiles beside a missing SQS default lane', async () => {
-  const seen = await inChild(
-    '@aws-sdk/client-sqs',
-    `
-    const fake = fakes.fakeDatabaseDriver();
-    const images = await createResizer({
-      database: { driver: 'fake' }, queue: 'bulk',
-      queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' }, bulk: { driver: 'database', idlePollMs: 5 } },
-    }, { profiles, drivers: { database: { fake } }, storage: fakes.memoryStorage().storage, logger: silent });
-    const original = await images.uploadOriginal({ body: png, visibility: 'private' });
-    const media = { id: 'm1', original, previews: [] };
-    fake.docs.set('m1', media);
-    const onDefault = await images.readAndQueue(media, ['thumb'], 'default');
-    const onBulk = (await images.ensure('m1', ['thumb'], { mode: 'queue' })).results;
-    await workUntil({ queue: 'bulk', resizers: [images], logger: silent }, () => media.previews.length === 1);
-    const missingWorker = await errorOf(workUntil({ queue: 'default', resizers: [images], logger: silent }, () => false));
-    console.log(JSON.stringify({ selected: images.queueName, locks: images.locks === undefined, onDefault, onBulk, read: images.read(media, ['thumb']), verify: await errorOf(images.verify()), missingWorker, driverFiles }));
-  `,
-  );
-  assert.equal(seen.selected, 'bulk');
-  assert.equal(seen.locks, true);
-  const [unconfirmed] = (
-    seen.onDefault as {
-      results: { status: string; reason: string; retryable: boolean }[];
-    }
-  ).results;
-  assert.equal(unconfirmed.status, 'unconfirmed');
-  assert.equal(unconfirmed.reason, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.equal(unconfirmed.retryable, false);
-  assert.equal((seen.onBulk as { status: string }[])[0].status, 'accepted');
-  assert.equal((seen.read as { status: string }[])[0].status, 'ready');
-  assert.equal(seen.verify, null);
-  const error = seen.missingWorker as { code: string; message: string };
-  assert.equal(error.code, 'RESIZE_QUEUE_NOT_SERVED');
-  assert.ok(error.message.includes('@aws-sdk/client-sqs'));
-  assert.deepEqual(seen.driverFiles, []);
-});
-
-test('local profile storage and a host database load no AWS module', async () => {
+test('local storage and the database queue load no AWS module', async () => {
   const seen = await inChild(
     undefined,
     `
@@ -231,11 +141,14 @@ test('local profile storage and a host database load no AWS module', async () =>
     const { join } = await import('node:path');
     const root = await mkdtemp(join(tmpdir(), 'resize-peers-'));
     try {
-      const fake = fakes.fakeDatabaseDriver();
-      const images = await createResizer({ storage: { driver: 'local', rootDir: join(root, 'public'), publicBaseUrl: '/media' }, database: { driver: 'fake' }, queues: { default: { driver: 'database', idlePollMs: 5 } } }, { profiles, drivers: { database: { fake } }, logger: silent });
+      // The database parts are fakes: the proof is about the AWS packages, not about MongoDB.
+      const { MongoDatabase } = await import(${href('../drivers/mongo/database.ts')});
+      const docs = new Map();
+      MongoDatabase.fromConfig = () => fakes.fakeDatabaseParts(fakes.docMedia(docs));
+      const images = await createResizer({ storage: { driver: 'local', rootDir: join(root, 'public'), publicBaseUrl: '/media' }, database: { driver: 'mongo' }, queues: { default: { driver: 'database', idlePollMs: 5 } } }, { profiles, logger: silent });
       const original = await images.uploadOriginal({ body: png, visibility: 'private' });
       const media = { id: 'm1', original, previews: [] };
-      fake.docs.set('m1', media);
+      docs.set('m1', media);
       const demand = (await images.ensure('m1', ['thumb'], { mode: 'queue' })).results;
       await workUntil({ resizers: [images], logger: silent }, () => media.previews.length === 1);
       console.log(JSON.stringify({ demand, read: images.read(media, ['thumb']), aws: resolved.filter((s) => s.startsWith('@aws-sdk/')), driverFiles }));
@@ -245,5 +158,10 @@ test('local profile storage and a host database load no AWS module', async () =>
   assert.equal((seen.demand as { status: string }[])[0].status, 'accepted');
   assert.equal((seen.read as { status: string }[])[0].status, 'ready');
   assert.deepEqual(seen.aws, []);
-  assert.deepEqual(seen.driverFiles, ['drivers/fs.ts', 'drivers/placement.ts']);
+  assert.deepEqual(
+    (seen.driverFiles as string[]).filter(
+      (file) => !file.startsWith('drivers/mongo/'),
+    ),
+    ['drivers/fs.ts', 'drivers/placement.ts'],
+  );
 });

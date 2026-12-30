@@ -24,10 +24,9 @@ import {
   resetResizerForTests,
   sharedPart,
   taskCoordinationOf,
-  verifyRouteOf,
+  verifyQueueOf,
   verifyServicesOf,
 } from './resizer.ts';
-import { markUnavailable, RoutingTaskQueue } from './routing.ts';
 import {
   docMedia,
   fakeMedia,
@@ -721,8 +720,8 @@ test('queue timing failures leave reads usable and dispatch recovers on the next
   assert.equal(tasks.added.length, 1);
 });
 
-describe('a Resizer on a router', () => {
-  const routed = (
+describe('the checks of one queue name', () => {
+  const queued = (
     tasks: ResizerOptions['tasks'],
     over: Partial<ResizerOptions> = {},
   ) =>
@@ -741,109 +740,41 @@ describe('a Resizer on a router', () => {
     previews: [],
     resizeGenerations: {},
   };
-  const locksRequired = (e: unknown) =>
-    e instanceof ResizeSetupError && e.code === 'RESIZE_LOCKS_REQUIRED';
   const leaseInvalid = (e: unknown) =>
     e instanceof ResizeConfigError &&
     e.code === 'RESIZE_CONFIG_QUEUE_LEASE_INVALID';
 
-  test("a Resizer with a router builds its Dispatcher without a lock store; verify() checks the lock store only for its own queue's carrier", async () => {
-    const memory = new MemoryTaskQueue();
-    const plain = new PlainTaskQueue();
-    const routes = { default: memory, bulk: plain };
-    const own = routed(new RoutingTaskQueue(routes));
-    await own.verify();
-    const { results: demand } = await own.readAndQueue(cold, ['card']);
-    assert.equal(demand[0].status, 'accepted');
-    assert.equal(memory.added.length, 1);
-    const onPlain = routed(new RoutingTaskQueue(routes), {
-      name: 'bulk',
-      queueName: 'bulk',
-    });
-    await assert.rejects(() => onPlain.verify(), locksRequired);
-  });
-
-  test("verify() rejects with the unavailable reason of the Resizer's own queue", async () => {
-    const tasks = new MemoryTaskQueue({ queues: ['default'] });
-    const error = new ResizeSetupError('install @aws-sdk/client-sqs', {
-      code: 'RESIZE_PEER_MISSING',
-    });
-    markUnavailable(tasks, ['bulk'], {
-      driver: 'sqs',
-      packages: ['@aws-sdk/client-sqs'],
-      error,
-    });
-    const r = routed(tasks, { queueName: 'bulk' });
-    await assert.rejects(
-      () => r.verify(),
-      (e: unknown) => e === error,
-    );
-  });
-
-  test('verifyServicesOf builds no route and reads no timing; verifyRouteOf builds only the named one', async () => {
-    const built: string[] = [];
+  test('verifyServicesOf reads no timing; verifyQueueOf reads only the named one', async () => {
     const timings: string[] = [];
-    const builder = (name: string) => async () => {
-      built.push(name);
-      return new MemoryTaskQueue();
+    const tasks = new MemoryTaskQueue();
+    tasks.getTiming = (queue) => {
+      timings.push(queue);
+      return {};
     };
-    const r = routed(
-      new RoutingTaskQueue(
-        { default: builder('default'), bulk: builder('bulk') },
-        {
-          getTiming: (queue) => {
-            timings.push(queue);
-            return undefined;
-          },
-        },
-      ),
-    );
+    const r = queued(tasks);
     await verifyServicesOf(r);
-    assert.deepEqual(built, []);
     assert.deepEqual(timings, []);
-    await verifyRouteOf(r, 'bulk');
-    assert.deepEqual(built, ['bulk']);
+    await verifyQueueOf(r, 'bulk');
     assert.deepEqual(timings, ['bulk']);
   });
 
-  test('verify() of a router whose own name has invalid timing rejects with RESIZE_CONFIG_QUEUE_LEASE_INVALID; a call on its other name still queues', async () => {
-    const bulk = new MemoryTaskQueue();
-    const routers = [
-      // The invalid timing is the object route's own.
-      new RoutingTaskQueue({
-        default: new MemoryTaskQueue({ timing: { leaseMs: 0 } }),
-        bulk,
-      }),
-      // A builder route's timing is the router's option.
-      new RoutingTaskQueue(
-        { default: async () => new MemoryTaskQueue(), bulk },
-        {
-          getTiming: (queue) =>
-            queue === 'default' ? { leaseMs: 0 } : undefined,
-        },
-      ),
-    ];
-    for (const [i, router] of routers.entries()) {
-      resetResizerForTests();
-      const r = routed(router);
-      await assert.rejects(() => r.verify(), leaseInvalid);
-      const { results: demand } = await r.readAndQueue(cold, ['card'], 'bulk');
-      assert.equal(demand[0].status, 'accepted');
-      assert.equal(bulk.added.length, i + 1);
-    }
+  test('verify() rejects for invalid timing of its own queue name with RESIZE_CONFIG_QUEUE_LEASE_INVALID; a call on another name still queues', async () => {
+    const tasks = new MemoryTaskQueue({
+      queueTiming: { default: { leaseMs: 0 } },
+    });
+    const r = queued(tasks);
+    await assert.rejects(() => r.verify(), leaseInvalid);
+    const { results: demand } = await r.readAndQueue(cold, ['card'], 'bulk');
+    assert.equal(demand[0].status, 'accepted');
+    assert.equal(tasks.added.length, 1);
   });
 
-  test('a supplied lock store is verified in the shared step, with no task queue and with a plain one, but not with a router', async () => {
-    const cases: [string, ResizerOptions['tasks'], boolean][] = [
-      ['no task queue', undefined, true],
-      ['a plain task queue', new PlainTaskQueue(), true],
-      [
-        'a router',
-        new RoutingTaskQueue({ default: new MemoryTaskQueue() }),
-        false,
-      ],
+  test('a supplied lock store is verified with no task queue and with one that takes gate locks', async () => {
+    const cases: [string, ResizerOptions['tasks']][] = [
+      ['no task queue', undefined],
+      ['a plain task queue', new PlainTaskQueue()],
     ];
-    for (const [label, tasks, verified] of cases) {
+    for (const [label, tasks] of cases) {
       resetResizerForTests();
       let checks = 0;
       const base = memoryLocks();
@@ -856,13 +787,9 @@ describe('a Resizer on a router', () => {
           throw new Error('lock model missing');
         },
       };
-      const r = routed(tasks, { locks });
-      if (verified) {
-        await assert.rejects(() => r.verify(), /lock model missing/, label);
-      } else {
-        await r.verify();
-      }
-      assert.equal(checks, verified ? 1 : 0, label);
+      const r = queued(tasks, { locks });
+      await assert.rejects(() => r.verify(), /lock model missing/, label);
+      assert.equal(checks, 1, label);
     }
   });
 });

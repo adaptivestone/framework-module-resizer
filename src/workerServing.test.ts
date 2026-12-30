@@ -11,7 +11,6 @@ import {
   type ResizerOptions,
   resetResizerForTests,
 } from './resizer.ts';
-import { RoutingTaskQueue } from './routing.ts';
 import {
   fakeMedia,
   memoryLocks,
@@ -84,10 +83,7 @@ test('a worker keeps accepts on a queue that can give back', async () => {
     resizers: [make({ tasks })],
     logger: silentLogger,
   });
-  assert.equal(
-    serving?.depsOf('default', tasks, tasks).accepts?.(other),
-    false,
-  );
+  assert.equal(serving?.depsOf('default', tasks).accepts?.(other), false);
 });
 
 test('prepareServing names the lanes and the served Resizers, and finds the owner of a task', async () => {
@@ -242,7 +238,7 @@ const notServedTask = async ({ logger }: { logger: ResizeLogger }) => {
     logger,
   });
   assert.ok(serving);
-  return serving.depsOf('default', tasks, tasks);
+  return serving.depsOf('default', tasks);
 };
 const NOT_SERVED_BY_WORKER =
   "Resizer 'other' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)";
@@ -305,26 +301,6 @@ const WORDINGS: Wording[] = [
     worker: [
       "resize worker: a task queue does not serve queue 'bulk' — skipping it",
       "resize worker: no task queue serves queue 'bulk'",
-    ],
-  },
-  {
-    what: 'a backend that cannot be built',
-    run: (opts) =>
-      prepareServing({
-        ...opts,
-        resizers: [
-          make({
-            tasks: new RoutingTaskQueue({
-              default: async () => {
-                throw new Error('no backend');
-              },
-            }),
-          }),
-        ],
-      }),
-    worker: [
-      "resize worker: queue 'default' of Resizer 'default': its backend could not be built",
-      'no backend',
     ],
   },
   {
@@ -398,7 +374,7 @@ test('a worker that can give a task back still says so, in its own words', async
     resizers: [make({ tasks })],
     logger: { info: line, warn: line, error: line },
   });
-  serving?.depsOf('default', tasks, tasks).accepts?.(other);
+  serving?.depsOf('default', tasks).accepts?.(other);
   assert.deepEqual(lines, [
     `resize worker: ${NOT_SERVED_BY_WORKER} — its tasks are given back to the queue for a worker that serves it`,
   ]);

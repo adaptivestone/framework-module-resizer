@@ -346,7 +346,7 @@ export type StorageConfig = LocalStorageConfig | S3StorageConfig;
 // The database a Resizer's media store (and its gate locks and database queue) lives in: the
 // config's `database` section.
 export interface MongoDatabaseConfig {
-  driver: 'mongo'; // MongoDatabase (…/drivers/mongo.js)
+  driver: 'mongo'; // the stores of mongoParts() (…/drivers/mongo.js)
   connection: unknown; // a Mongoose connection; the driver checks it
   mediaModel: unknown; // the host's media model on that connection; the driver checks it
 }
@@ -370,25 +370,22 @@ export interface SqsQueueConfig extends Partial<QueueTimingOptions> {
   deadLetterQueueUrl?: string;
   /** Long poll per claim; default 10. */
   waitTimeSeconds?: number;
+  /** The same on every SQS entry: a process has one SQS client. */
   region?: string;
+  /** The same on every SQS entry. */
   endpoint?: string;
 }
 
 // ---------------------------------------------------------------------------
-// The sections a registered custom driver adds. The driver registry (DriverRegistry, beside the
-// driver contracts) fits this structural shape, so the helpers below need no import. Each reads the
-// section type off a registered driver's `fromConfig` parameter (for a queue driver, off its
-// entries' `section`) and adds `{ driver: <the name it is registered under> }`.
+// The `storage` section a registered storage driver adds. The driver registry (DriverRegistry,
+// beside the driver contracts) fits this structural shape, so the helper below needs no import. It
+// reads the section type off the driver's `fromConfig` parameter and adds
+// `{ driver: <the name it is registered under> }`.
 // ---------------------------------------------------------------------------
 
-/** A driver registry as the section helpers read it (internal to this file). */
+/** A driver registry as the section helper reads it (internal to this file). */
 interface DriverRegistryShape {
   storage?: Record<string, { fromConfig(section: never, ctx: never): unknown }>;
-  database?: Record<
-    string,
-    { fromConfig(section: never, ctx: never): unknown }
-  >;
-  queue?: Record<string, { fromConfig(entries: never, ctx: never): unknown }>;
 }
 
 /** The `storage` sections of the storage drivers registered in `D`. */
@@ -400,42 +397,21 @@ export type StorageSectionOf<D extends DriverRegistryShape> = {
     : never) & { driver: K };
 }[keyof NonNullable<D['storage']> & string];
 
-/** The `database` sections of the database drivers registered in `D`. */
-export type DatabaseSectionOf<D extends DriverRegistryShape> = {
-  [K in keyof NonNullable<D['database']> & string]: (NonNullable<
-    D['database']
-  >[K] extends { fromConfig(section: infer S, ctx: never): unknown }
-    ? S
-    : never) & { driver: K };
-}[keyof NonNullable<D['database']> & string];
-
-/** The `queues` entries of the queue drivers registered in `D`. */
-export type QueueSectionOf<D extends DriverRegistryShape> = {
-  [K in keyof NonNullable<D['queue']> & string]: (NonNullable<
-    D['queue']
-  >[K] extends {
-    fromConfig(entries: readonly { section: infer S }[], ctx: never): unknown;
-  }
-    ? S
-    : never) &
-    Partial<QueueTimingOptions> & { driver: K };
-}[keyof NonNullable<D['queue']> & string];
-
 /**
  * The sections of a Resizer's config beside its image settings (createResizer's config). `D` is the
- * registry of the host's own drivers: each adds its sections to the built-in ones.
+ * registry of the host's own storage drivers: each adds its `storage` section to the built-in ones.
  */
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
 export interface ResizerSections<D extends DriverRegistryShape = {}> {
   storage?: StorageConfig | StorageSectionOf<D>;
-  database?: MongoDatabaseConfig | DatabaseSectionOf<D>;
+  database?: MongoDatabaseConfig;
   /**
    * The queue name of this Resizer's tasks (a key of `queues`), or false for inline only. Missing:
    * 'default' when `queues` has entries, else inline only.
    */
   queue?: string | false;
   /** Every queue, by name. */
-  queues?: Record<string, QueueConfig | QueueSectionOf<D>>;
+  queues?: Record<string, QueueConfig>;
   coordination?: CoordinationOptions;
 }
 
@@ -443,8 +419,8 @@ export interface ResizerSections<D extends DriverRegistryShape = {}> {
 // (`configName`). The image settings, `mediaModelName`, `storage` and `queue` belong to that
 // Resizer. `queues`, `worker` and `coordination` are process-wide: the adapter reads them only from
 // src/config/resize.ts and rejects them in any other file. resize.<NODE_ENV>.ts overrides any of
-// them per environment. `D` is the registry of the host's own drivers (the `drivers` option): each
-// adds its `storage` and `queues` sections.
+// them per environment. `D` is the registry of the host's own storage drivers (the `drivers`
+// option): each adds its `storage` section.
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
 export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
   extends ResizeConfigInput {
@@ -456,7 +432,7 @@ export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
    */
   queue?: string | false;
   /** Process-wide: every queue, by name. */
-  queues?: Record<string, QueueConfig | QueueSectionOf<D>>;
+  queues?: Record<string, QueueConfig>;
   /** Process-wide; a missing key takes defaultWorkerOptions. */
   worker?: Partial<FrameworkWorkerConfig>;
   /** Process-wide; default: defaultCoordination. */

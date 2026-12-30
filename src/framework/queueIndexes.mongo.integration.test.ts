@@ -13,7 +13,7 @@ import { gateKey } from '../lockKeys.ts';
 import { resetResizerForTests } from '../resizer.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import { appLogger } from './app.ts';
-import { FrameworkDatabase } from './database.ts';
+import { frameworkDatabase } from './database.ts';
 import { FrameworkLockStore } from './locks.ts';
 import ResizeTaskModel from './ResizeTaskModel.ts';
 
@@ -92,15 +92,11 @@ async function createFixture(name: string) {
   // itself: a leaked server or connection would keep the test file from exiting.
   let tasks: TaskQueue | undefined;
   try {
-    tasks = FrameworkDatabase.fromConfig(
-      { driver: 'framework', configName: 'resize' },
-      { logger: appLogger, where: 'test' },
-    ).taskQueue?.({
+    tasks = frameworkDatabase('resize').taskQueue({
       queues: ['default'],
       getTiming: () => undefined,
       logger: appLogger,
     });
-    assert.ok(tasks, 'the framework database builds a task queue');
   } catch (err) {
     await closeFixture({ connection, server });
     throw err;

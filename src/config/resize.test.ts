@@ -369,13 +369,20 @@ describe('config split: core validation vs framework loading', () => {
 
   // Each entry check is tested once, beside the core helper that makes it
   // (src/factory/queues.test.ts, src/helpers/helpers.test.ts); this case pins that the adapter
-  // runs them and the SQS checks. Any driver name passes here: a Resizer checks it against its
-  // own drivers when it reads the queues.
-  test('queues resolve through the core checks; any driver name passes the file read', () => {
+  // runs them and the SQS checks.
+  test('queues resolve through the core checks', () => {
     const noDriver = `\`queues.bulk\` in src/config/resize.ts ${OVERRIDE} needs driver 'database' or 'sqs'`;
     for (const [queues, ...parts] of [
       [{ bulk: {} }, noDriver],
+      [{ bulk: { driver: 'redis' } }, noDriver],
       [{ bulk: { driver: 'sqs' } }, '`queues.bulk.queueUrl`', 'required'],
+      [
+        {
+          default: { driver: 'database' },
+          bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
+        },
+        'name two drivers',
+      ],
     ] as Array<[unknown, ...string[]]>) {
       assert.throws(
         () => resolveProcessConfig({ queues }),
@@ -392,18 +399,12 @@ describe('config split: core validation vs framework loading', () => {
     );
     const resolved = resolveProcessConfig({
       queues: {
-        default: { driver: 'database' },
+        default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },
         bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
         gone: undefined,
       },
     });
     assert.deepEqual([...resolved.queues.keys()], ['default', 'bulk']);
-    assert.equal(
-      resolveProcessConfig({
-        queues: { bulk: { driver: 'redis' } },
-      }).queues.get('bulk')?.section.driver,
-      'redis',
-    );
   });
 
   test('resize.ts with only process-wide sections resolves without mediaModelName', () => {

@@ -3,10 +3,8 @@ import { test } from 'node:test';
 import type { TaskAddResult, TaskQueue } from './contracts/taskQueue.ts';
 import { Dispatcher, noQueueResult } from './dispatcher.ts';
 import { type MongoLockModel, MongoLockStore } from './drivers/mongo/locks.ts';
-import { ResizeSetupError } from './errors.ts';
 import { canonicalizeVariants } from './helpers/variants.ts';
 import { payloadGateKey } from './lockKeys.ts';
-import { RoutingTaskQueue } from './routing.ts';
 import {
   clockLocks,
   MemoryTaskQueue,
@@ -195,9 +193,9 @@ for (const { what, held, requested, accepted, codes } of [
       taskId: 'active',
       previews: held,
     });
-    const result = await fixture(
-      new RoutingTaskQueue({ default: tasks }),
-    ).dispatcher.enqueueConfirmed(request(requested));
+    const result = await fixture(tasks).dispatcher.enqueueConfirmed(
+      request(requested),
+    );
     assert.deepEqual(result.accepted, canonicalizeVariants(accepted));
     assert.deepEqual(
       result.tasks,
@@ -482,37 +480,6 @@ for (const stage of ['send', 'acquire-response', 'acquire-error'] as const) {
     assert.equal(addCalls, stage === 'send' ? 1 : 0);
   });
 }
-
-test('a broker without a lock store is a setup refusal', async () => {
-  const tasks = new PlainTaskQueue();
-  const without = new Dispatcher({
-    tasks,
-    locks: undefined,
-    name: 'default',
-    coordination: { gateTtlMs: 1000, cooldownMs: 1000 },
-    timingOf: () => fillTiming({}),
-    logger: { info() {}, warn() {}, error() {} },
-  });
-  const refused = await without.enqueueConfirmed(request([large]));
-  assert.equal(refused.issues[0].causeCode, 'RESIZE_LOCKS_REQUIRED');
-  assert.equal(refused.issues[0].retryable, false);
-});
-
-test('routing failures retain their retryable module cause and do no broker I/O', async () => {
-  const tasks = new RoutingTaskQueue({
-    bulk: async () => {
-      throw new ResizeSetupError('missing peer', {
-        code: 'RESIZE_PEER_MISSING',
-        retryable: false,
-      });
-    },
-  });
-  const result = await fixture(tasks).dispatcher.enqueueConfirmed(
-    request([small], 'bulk'),
-  );
-  assert.equal(result.issues[0].causeCode, 'RESIZE_PEER_MISSING');
-  assert.equal(result.issues[0].retryable, false);
-});
 
 test('an unknown queue is rejected before reading timing or sending', async () => {
   const tasks = new PlainTaskQueue({ queues: ['bulk'] });

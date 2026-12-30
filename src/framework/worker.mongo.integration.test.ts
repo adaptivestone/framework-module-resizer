@@ -15,11 +15,7 @@ import { resizeMediaSchemaFragment } from '../drivers/mongo/mediaFragment.ts';
 import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import { ResizeSetupError } from '../errors.ts';
 import { type Resizer, resetResizerForTests } from '../resizer.ts';
-import {
-  docMedia,
-  fakeQueueDriver,
-  memoryStorage,
-} from '../testHelpers/fakes.ts';
+import { docMedia, memoryStorage } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import type {
   FrameworkResizeConfig,
@@ -333,16 +329,11 @@ test('FrameworkMediaStore commits each profile identity once under concurrent in
   assert.equal(images.read(stored, ['small'])[0].status, 'ready');
 });
 
-test('a named backend routed to a broker retains distinct compiled demand beside the database lane', async () => {
-  const broker = fakeQueueDriver();
+test('a named queue retains distinct compiled demand beside the default queue', async () => {
   install({
     resize: makeResizeConfig({
       queues: {
-        default: {
-          driver: 'sqs',
-          queueUrl: 'https://example.invalid/queue',
-          ...timing,
-        },
+        default: { driver: 'database', ...timing },
         bulk: { driver: 'database', ...timing },
       },
     }),
@@ -353,7 +344,6 @@ test('a named backend routed to a broker retains distinct compiled demand beside
     profiles,
     storage: files.storage,
     media: docMedia(new Map([[String(media.id), media]])),
-    drivers: { queue: { sqs: broker } },
   });
   const bulk = (
     await images.ensure(String(media.id), ['large'], {
@@ -364,7 +354,19 @@ test('a named backend routed to a broker retains distinct compiled demand beside
   const own = await images.readAndQueue(media, ['small']);
   assert.equal(bulk[0].status, 'accepted');
   assert.equal(own.results[0].status, 'accepted');
-  assert.equal(broker.built[0].rows[0].task.previews[0].profile, 'small');
+  const pending = await ResizeTask.find({}).lean();
+  assert.deepEqual(
+    pending
+      .map((row) => [
+        row.queue,
+        (row.previews as unknown as { profile: string }[])[0].profile,
+      ])
+      .sort(),
+    [
+      ['bulk', 'large'],
+      ['default', 'small'],
+    ],
+  );
   await drain([images], {}, ['default', 'bulk']);
   assert.deepEqual(
     images.read(media, ['small', 'large']).map((row) => row.status),

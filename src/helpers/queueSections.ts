@@ -1,31 +1,26 @@
-// What the 'sqs' queue driver knows about its `queues` entries without loading its module: the
-// driver needs the optional SQS SDK, and these checks must run (and the entries must be grouped
-// into backends) whether or not that package is installed.
-
-import type { QueueEntry, QueueSection } from '../contracts/drivers.ts';
+// The checks of the 'sqs' entries of `queues`. They run whether or not the SQS SDK is installed,
+// so they live apart from the driver module, which needs it.
+import type { QueueEntry } from '../contracts/drivers.ts';
 import type { SqsQueueConfig } from '../types.d.ts';
 import { invalidConfig } from './checks.ts';
 import { validateSqsTiming } from './sqsTiming.ts';
 
-// SqsTaskQueue's long poll when `waitTimeSeconds` is not set. Keep in step with the driver's own
-// default (`this.#opts.waitTimeSeconds ?? 10` in SqsTaskQueue.claim, src/drivers/sqs.ts), which is
-// not imported here: that module loads the optional AWS SDK.
-const SQS_DEFAULT_WAIT_TIME_SECONDS = 10;
-
 /**
- * Check the SQS entries (every entry given, whatever its driver name): each needs its own
- * non-empty queueUrl, so one SQS queue never carries the tasks of two names (each name's worker
- * would take the other's).
+ * Check the SQS entries: each needs its own non-empty queueUrl, so one SQS queue never carries the
+ * tasks of two names (each name's worker would take the other's), and all have one region and one
+ * endpoint, since one client serves them.
  */
 export function validateSqsEntries(
   entries: readonly QueueEntry[],
   ctx: { where: string },
 ): void {
+  const first = entries[0];
   // A queue URL → the entry that uses it.
   const urls = new Map<string, string>();
   for (const { name, section, timing } of entries) {
     validateSqsTiming(timing, name);
-    const url = (section as Partial<SqsQueueConfig>).queueUrl;
+    const sqs = section as Partial<SqsQueueConfig>;
+    const url = sqs.queueUrl;
     if (typeof url !== 'string' || url.length === 0) {
       throw invalidConfig(
         `\`queues.${name}.queueUrl\` in ${ctx.where} is required for the 'sqs' driver`,
@@ -38,15 +33,12 @@ export function validateSqsEntries(
       );
     }
     urls.set(url, name);
+    for (const key of ['region', 'endpoint'] as const) {
+      if (sqs[key] !== (first.section as Partial<SqsQueueConfig>)[key]) {
+        throw invalidConfig(
+          `\`queues.${first.name}\` and \`queues.${name}\` in ${ctx.where} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+        );
+      }
+    }
   }
-}
-
-/**
- * The backend of an SQS entry: one per region, endpoint, dead-letter queue and effective long
- * poll, the settings one SqsTaskQueue holds for all its names.
- */
-export function sqsBackendKey(section: QueueSection): string {
-  const { region, endpoint, deadLetterQueueUrl, waitTimeSeconds } =
-    section as Partial<SqsQueueConfig>;
-  return `sqs:${JSON.stringify([region ?? null, endpoint ?? null, deadLetterQueueUrl ?? null, waitTimeSeconds ?? SQS_DEFAULT_WAIT_TIME_SECONDS])}`;
 }

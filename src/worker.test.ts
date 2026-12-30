@@ -14,7 +14,6 @@ import {
   type ResizerOptions,
   resetResizerForTests,
 } from './resizer.ts';
-import { RoutingTaskQueue } from './routing.ts';
 import {
   clockLocks,
   docMedia,
@@ -461,21 +460,24 @@ test('unknown queue names fail before any task is claimed', async () => {
   assert.equal(tasks.claims.length, 0);
 });
 
-test('a worker consumes each router lane with that queue timing', async () => {
-  const normal = new MemoryTaskQueue({ timing: { ...fast, leaseMs: 1000 } });
-  const bulk = new MemoryTaskQueue({ timing: { ...fast, leaseMs: 2000 } });
-  const s = await world({
-    tasks: new RoutingTaskQueue({ default: normal, bulk }),
+test("a worker consumes each queue name with that name's timing", async () => {
+  const tasks = new MemoryTaskQueue({
+    queueTiming: {
+      default: { ...fast, leaseMs: 1000 },
+      bulk: { ...fast, leaseMs: 2000 },
+    },
   });
+  const s = await world({ tasks });
   await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' });
   await s.resizer.ensure('m1', ['large'], { mode: 'queue', queue: 'bulk' });
   await workUntil(
     { logger, resizers: [s.resizer], queue: ['default', 'bulk'] },
-    () =>
-      [...normal.rows, ...bulk.rows].every((row) => row.status === 'completed'),
+    () => tasks.rows.every((row) => row.status === 'completed'),
   );
-  assert.equal(normal.claims[0].leaseMs, 1000);
-  assert.equal(bulk.claims[0].leaseMs, 2000);
+  const leaseOf = (queue: string) =>
+    tasks.claims.find((claim) => claim.queue === queue)?.leaseMs;
+  assert.equal(leaseOf('default'), 1000);
+  assert.equal(leaseOf('bulk'), 2000);
   assert.equal(s.media.previews?.length, 2);
 });
 

@@ -7,12 +7,12 @@ import { describe, test } from 'node:test';
 import vm from 'node:vm';
 import { runBounded } from '../../bench/concurrency.ts';
 import { defaultQueueOptions } from '../config/resize.ts';
-import type { QueueEntry, QueueSection } from '../contracts/drivers.ts';
+import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
 import type { SqsQueueConfig } from '../types.d.ts';
 import { asBuffer, isBytes } from './bytes.ts';
 import { logNeverThrow } from './log.ts';
-import { sqsBackendKey, validateSqsEntries } from './queueSections.ts';
+import { validateSqsEntries } from './queueSections.ts';
 import { randomHex } from './random.ts';
 import { sleep } from './sleep.ts';
 
@@ -226,12 +226,10 @@ describe('logNeverThrow', () => {
 
 describe('validateSqsEntries', () => {
   const WHERE = 'src/config/resize.ts (or its resize.<NODE_ENV>.ts override)';
-  const entry = (
-    name: string,
-    section: QueueSection & Partial<SqsQueueConfig>,
-  ): QueueEntry => ({
+  type Section = { driver: 'sqs' } & Partial<SqsQueueConfig>;
+  const entry = (name: string, section: Section): QueueEntry => ({
     name,
-    section,
+    section: section as SqsQueueConfig,
     timing: defaultQueueOptions,
   });
   const invalid = (message: string) => (err: unknown) =>
@@ -240,7 +238,7 @@ describe('validateSqsEntries', () => {
     err.message === message;
 
   test('each entry needs its own non-empty queueUrl', () => {
-    const sections: Array<QueueSection & Partial<SqsQueueConfig>> = [
+    const sections: Section[] = [
       { driver: 'sqs' },
       { driver: 'sqs', queueUrl: '' },
     ];
@@ -272,43 +270,54 @@ describe('validateSqsEntries', () => {
     );
   });
 
-  test('entries with their own URLs pass', () => {
+  test('entries with their own URLs, dead-letter queues and long polls pass', () => {
     validateSqsEntries(
       [
         entry('default', { driver: 'sqs', queueUrl: 'https://sqs.example/a' }),
-        entry('bulk', { driver: 'sqs', queueUrl: 'https://sqs.example/b' }),
+        entry('bulk', {
+          driver: 'sqs',
+          queueUrl: 'https://sqs.example/b',
+          deadLetterQueueUrl: 'https://sqs.example/dead',
+          waitTimeSeconds: 20,
+          maxAttempts: 3,
+        }),
       ],
       { where: WHERE },
     );
     validateSqsEntries([], { where: WHERE });
   });
-});
 
-describe('sqsBackendKey', () => {
-  test('SQS entries share a backend by region, endpoint, dead-letter queue and effective long poll', () => {
-    const sqs: SqsQueueConfig = {
-      driver: 'sqs',
-      queueUrl: 'https://sqs.example/a',
-    };
-    assert.equal(sqsBackendKey(sqs), 'sqs:[null,null,null,10]');
-    // The default long poll written out, another URL and other timing: the same backend.
-    const same: SqsQueueConfig = {
-      ...sqs,
-      queueUrl: 'https://sqs.example/b',
-      maxAttempts: 3,
-      waitTimeSeconds: 10,
-    };
-    assert.equal(sqsBackendKey(same), sqsBackendKey(sqs));
-    const other: SqsQueueConfig = {
-      ...sqs,
-      region: 'eu-west-1',
-      endpoint: 'http://localhost:4566',
-      deadLetterQueueUrl: 'https://sqs.example/dead',
-      waitTimeSeconds: 20,
-    };
-    assert.equal(
-      sqsBackendKey(other),
-      'sqs:["eu-west-1","http://localhost:4566","https://sqs.example/dead",20]',
+  test('two entries with different regions or endpoints are RESIZE_CONFIG_INVALID, naming both', () => {
+    for (const [key, a, b] of [
+      ['region', 'eu-west-1', 'us-east-1'],
+      ['region', undefined, 'us-east-1'],
+      ['endpoint', 'http://localhost:4566', undefined],
+    ] as const) {
+      assert.throws(
+        () =>
+          validateSqsEntries(
+            [
+              entry('default', { driver: 'sqs', queueUrl: 'u1', [key]: a }),
+              entry('bulk', { driver: 'sqs', queueUrl: 'u2', [key]: b }),
+            ],
+            { where: WHERE },
+          ),
+        invalid(
+          `resize config: \`queues.default\` and \`queues.bulk\` in ${WHERE} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+        ),
+        `${key}: ${a} and ${b}`,
+      );
+    }
+    validateSqsEntries(
+      [
+        entry('default', {
+          driver: 'sqs',
+          queueUrl: 'u1',
+          region: 'eu-west-1',
+        }),
+        entry('bulk', { driver: 'sqs', queueUrl: 'u2', region: 'eu-west-1' }),
+      ],
+      { where: WHERE },
     );
   });
 });

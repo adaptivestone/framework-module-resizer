@@ -5,11 +5,11 @@
 // settings are merged over the package defaults, so a file may set only what it changes. What
 // belongs to the process is read only from src/config/resize.ts and rejected in any other file:
 // `queues` (every queue, by name, with its timing), `worker` (the worker command's settings) and
-// `coordination` (passed to every Resizer as it is: the core validates it). A driver name is
-// checked here only for its shape: each Resizer checks it against its own drivers when it reads
-// the section.
+// `coordination` (passed to every Resizer as it is: the core validates it). A storage driver's
+// name is checked here only for its shape: each Resizer checks it against its own drivers when it
+// reads the section.
 
-import type { QueueDriver, QueueEntry } from '../contracts/drivers.ts';
+import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
 import { checkedQueue } from '../factory/lane.ts';
 import { resolveQueueEntries } from '../factory/queues.ts';
@@ -18,7 +18,6 @@ import {
   isPositiveSafeInteger,
   isRecord,
 } from '../helpers/checks.ts';
-import { validateSqsEntries } from '../helpers/queueSections.ts';
 import { MAX_TIMER_MS } from '../helpers/sleep.ts';
 import { resolveImageConfig } from '../resizeConfig.ts';
 import type {
@@ -51,8 +50,6 @@ export interface ResolvedFrameworkConfig {
 export interface ResolvedProcessConfig {
   // Every `queues` entry by name, in the file's order (empty: no queues), each with its timing.
   queues: ReadonlyMap<string, QueueEntry>;
-  // The queue drivers' checks already run on these entries: the built-in SQS ones.
-  validated: ReadonlySet<QueueDriver['validate']>;
   worker: FrameworkWorkerConfig; // the file's `worker` over defaultWorkerOptions
   // Unvalidated: the core validates it when a Resizer sets up its task queue.
   coordination: CoordinationOptions | undefined;
@@ -148,7 +145,7 @@ export function resolveFrameworkConfig(
   const where = sourceName(source);
   if (raw.drivers !== undefined) {
     throw invalidConfig(
-      `\`drivers\` in ${where} is not a config key — pass storage and queue drivers to new FrameworkResizer({ drivers })`,
+      `\`drivers\` in ${where} is not a config key — pass storage drivers to new FrameworkResizer({ drivers })`,
     );
   }
   if (raw.database !== undefined) {
@@ -209,14 +206,8 @@ export function resolveProcessConfig(raw: unknown): ResolvedProcessConfig {
   }
   const where = configFile('resize');
   const entries = resolveQueueEntries(raw.queues, where);
-  // The built-in SQS driver's checks, run on the file whatever drivers a Resizer registers.
-  validateSqsEntries(
-    entries.filter((entry) => entry.section.driver === 'sqs'),
-    { where },
-  );
   const result: ResolvedProcessConfig = {
     queues: new Map(entries.map((entry) => [entry.name, entry])),
-    validated: new Set([validateSqsEntries]),
     worker: resolveWorker(raw.worker, where),
     coordination: raw.coordination as CoordinationOptions | undefined,
   };

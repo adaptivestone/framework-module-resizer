@@ -62,7 +62,6 @@ for (const driver of [
   'MongoLockStore',
   'MongoTaskQueue',
   'mongoParts',
-  'MongoDatabase',
   'SqsTaskQueue',
   'S3Storage',
   'LocalFsStorage',
@@ -112,7 +111,6 @@ const safe = [
   ['/drivers/mongo.js', 'MongoMediaStore'],
   ['/drivers/mongo.js', 'MongoLockStore'],
   ['/drivers/mongo.js', 'MongoTaskQueue'],
-  ['/drivers/mongo.js', 'MongoDatabase'],
   ['/drivers/mongo.js', 'createResizeModels'],
   ['/drivers/mongo.js', 'resizeMediaSchemaFragment'],
   ['/drivers/mongo.js', 'resizeMediaPaths'],
@@ -223,7 +221,6 @@ new mongo.MongoLockStore({
   },
 });
 assert.equal(typeof mongo.mongoParts, 'function');
-assert.equal(typeof mongo.MongoDatabase.fromConfig, 'function');
 assert.equal(typeof fs.LocalFsStorage.fromConfig, 'function');
 console.log('  ok  drivers/fs.js and drivers/mongo.js load without mongoose; custom drivers extend MediaStore and LockStore');
 // createResizer builds the local storage through its built-in driver, imported on first use.
@@ -293,7 +290,7 @@ const CHECK_TYPES = `import {
 } from '@adaptivestone/framework-module-resize';
 import {
   type DriverRegistry, LockStore, type ResizeStorage, MediaStore, NoopMetrics,
-  type QueueConfig, type QueueDriver, type StorageDriver, type StorageRef, type TaskQueue,
+  type QueueConfig, type StorageDriver, type StorageRef, type TaskQueue,
 } from '@adaptivestone/framework-module-resize/drivers.js';
 import {
   defaultWorkerOptions,
@@ -458,15 +455,8 @@ const memoryStorageDriver: StorageDriver<MemoryStorageSection> = {
     publicUrl: () => section.prefix,
   }),
 };
-interface RedisQueueSection { driver: 'redis'; url: string }
-const redisQueueDriver: QueueDriver<RedisQueueSection> = {
-  fromConfig: () => {
-    throw new Error('never built here');
-  },
-};
 const hostDrivers = {
   storage: { memory: memoryStorageDriver },
-  queue: { redis: redisQueueDriver },
 } satisfies DriverRegistry;
 const viaHostDrivers = (): Promise<Resizer> =>
   createResizer(
@@ -474,12 +464,16 @@ const viaHostDrivers = (): Promise<Resizer> =>
       storage: { driver: 'memory', prefix: '/m' },
       queues: {
         default: { driver: 'database' },
-        bulk: { driver: 'redis', url: 'redis://r' },
-        // A custom queue's entry takes the timing keys the core reads from every entry.
-        timed: { driver: 'redis', url: 'redis://r', maxAttempts: 3 },
+        timed: { driver: 'database', maxAttempts: 3 },
       },
     },
     { drivers: hostDrivers, media: plainMedia },
+  );
+const otherQueueDriver = (): Promise<Resizer> =>
+  createResizer(
+    // @ts-expect-error a queues entry has driver 'database' or 'sqs'
+    { queues: { bulk: { driver: 'redis', url: 'redis://r' } } },
+    { media: plainMedia },
   );
 const missingPrefix = (): Promise<Resizer> =>
   // @ts-expect-error a registered storage section keeps its own required keys
@@ -506,6 +500,7 @@ void [
   core,
   viaFactory,
   viaHostDrivers,
+  otherQueueDriver,
   missingPrefix,
   unregistered,
   invalidated,

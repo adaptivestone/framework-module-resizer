@@ -5,19 +5,13 @@
 // media, pipeline and queue, and a dead task holds the gate until its cooldown ends), filters
 // claims by Resizer, gives tasks back with `release`. PlainTaskQueue has
 // the SQS shape and stores every task; ReleasingTaskQueue adds `release` to it. observedQueue
-// wraps one so a test can stop an idle worker once its work is handled. fakeQueueDriver is a queue
-// driver factory over PlainTaskQueue; fakeDatabaseParts are database parts whose task queue is a
-// MemoryTaskQueue; memoryStorage keeps files in a map; memoryStorageDriver and
-// fakeDatabaseDriver are the storage and database drivers a test registers by name;
+// wraps one so a test can stop an idle worker once its work is handled. fakeDatabaseParts are
+// database parts whose task queue is a MemoryTaskQueue; memoryStorage keeps files in a map;
+// memoryStorageDriver is the storage driver a test registers by name;
 // silentLogger drops every message; recordingMetrics keeps every metrics call; refKey reads the
 // key of a fake storage ref; asS3Client types a recording fake as the S3 SDK client.
 import type { S3Client } from '@aws-sdk/client-s3';
-import type {
-  DatabaseDriver,
-  DatabaseParts,
-  QueueDriver,
-  StorageDriver,
-} from '../contracts/drivers.ts';
+import type { DatabaseParts, StorageDriver } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
 import type {
   LoadedMedia,
@@ -773,34 +767,9 @@ export function sigtermOnceClaimed(
   };
 }
 
-/**
- * A queue driver with the given `validate` (none by default): its `fromConfig` builds a
- * PlainTaskQueue serving exactly the names of the entries it is given, each with its entry's
- * timing, and keeps each queue it built in `built`.
- */
-export function fakeQueueDriver(
-  validate?: QueueDriver['validate'],
-): QueueDriver & { built: PlainTaskQueue[] } {
-  const built: PlainTaskQueue[] = [];
-  return {
-    ...(validate ? { validate } : {}),
-    built,
-    fromConfig: (entries) => {
-      const tasks = new PlainTaskQueue({
-        queues: entries.map((entry) => entry.name),
-        queueTiming: Object.fromEntries(
-          entries.map((entry) => [entry.name, entry.timing]),
-        ),
-      });
-      built.push(tasks);
-      return tasks;
-    },
-  };
-}
-
 /** What DatabaseParts.taskQueue is given. */
 export type DatabaseTaskQueueOptions = Parameters<
-  NonNullable<DatabaseParts['taskQueue']>
+  DatabaseParts['taskQueue']
 >[0];
 
 /** Database parts as fakeDatabaseParts() builds them, with its records. */
@@ -915,25 +884,4 @@ export function docMedia(
       return invalidate(args);
     },
   });
-}
-
-/**
- * A database driver whose `fromConfig` builds fakeDatabaseParts() over docMedia(docs); each parts
- * object it built is kept in `built`.
- */
-export function fakeDatabaseDriver(): DatabaseDriver & {
-  docs: Map<string, MediaLike>;
-  built: FakeDatabaseParts[];
-} {
-  const docs = new Map<string, MediaLike>();
-  const built: FakeDatabaseParts[] = [];
-  return {
-    docs,
-    built,
-    fromConfig: () => {
-      const parts = fakeDatabaseParts(docMedia(docs));
-      built.push(parts);
-      return parts;
-    },
-  };
 }

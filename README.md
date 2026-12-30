@@ -311,7 +311,7 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | `hooks` | | See [Hooks](#hooks) |
 | `storage`, `media`, `locks` | from the config | Your own [drivers](#drivers) |
 | `tasks` | from the config | Your own task queue. `false`: inline only; for `new Resizer()` leave it out |
-| `drivers` | | Your drivers [by name](#drivers-by-name). Not for `new Resizer()` |
+| `drivers` | | Your storage drivers [by name](#drivers-by-name). Not for `new Resizer()` |
 | `decoders` | | More [input formats](./docs/render.md#a-decoder-of-your-own) |
 | `queueName` | `'default'` | The queue of this Resizer's tasks |
 | `coordination` | | See [Coordination](#coordination) |
@@ -419,11 +419,11 @@ An entry of `queues`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `driver` | required | `'database'`: the `ResizeTask` model, for media whose `_id` is an ObjectId. `'sqs'`: an SQS queue |
+| `driver` | required | `'database'`: the `ResizeTask` model, for media whose `_id` is an ObjectId. `'sqs'`: an SQS queue. The same on every entry |
 | `queueUrl` | required for SQS | Each entry needs its own SQS queue: a standard one, not FIFO |
 | `deadLetterQueueUrl` | | SQS. Without it a dead task is logged and deleted |
 | `waitTimeSeconds` | `10` | SQS long poll, 0 to 20 |
-| `region`, `endpoint` | from AWS | SQS |
+| `region`, `endpoint` | from AWS | SQS. The same on every entry |
 | `leaseMs` | `60000` | How long a worker owns a task without renewing it. The task of a crashed worker waits this long. Use at least twice your slowest encode |
 | `retryBackoffMs` | `{ base: 5000, max: 300000 }` | Wait before a retry. It doubles each time |
 | `maxAttempts` | `5` | Deliveries before a task is dead |
@@ -478,8 +478,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID` | — | See `RESIZE_CONFIG_UPLOAD_INVALID`. |
 | `RESIZE_DECODER_INVALID` | `true` | An entry of `decoders` is not a decoder, or it returned a wrong result → fix the decoder |
 | `RESIZE_DECODER_MISSING` | `true` | No decoder in this process reads the stored format → pass the same `decoders` in the API and the worker, or fix `original.format` |
-| `RESIZE_DRIVER_CONFLICT` | — | Two `FrameworkResizer`s pass different `drivers.queue` → pass the same object to each |
-| `RESIZE_DRIVER_INVALID` | — | A driver in `drivers` has no `fromConfig`, or the part it built lacks a required method → fix the driver in the message |
+| `RESIZE_DRIVER_INVALID` | — | A storage driver in `drivers` has no `fromConfig`, or it built something that is not a storage, or `drivers` has another key than `storage` → fix what the message names |
 | `RESIZE_DUPLICATE_RESIZER` | — | `a Resizer named '…' already exists` → construct each name once and use `getResizer(name)` elsewhere. In a test runner see [Tests that evaluate `src/resizer.ts` twice](#tests-that-evaluate-srcresizerts-twice) |
 | `RESIZE_ENGINE_FORMAT_UNSUPPORTED` | — | The engine cannot write a format of a profile → use another format |
 | `RESIZE_ENGINE_INVALID` | `true` | The image engine is incomplete or returned a wrong result → fix the engine |
@@ -541,8 +540,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_PIPELINE_UNKNOWN` | `true` | A task names a pipeline that this worker does not have → register it, and deploy workers before the API |
 | `RESIZE_PREVIEW_STORAGE_REF_INVALID` | `true` | A custom storage returned no ref for a preview → fix `upload()` |
 | `RESIZE_QUEUE_INVALID` | — | A queue name is empty or not a string → fix `queueName` or `runWorker({ queue })` |
-| `RESIZE_QUEUE_NOT_SERVED` | — | No task queue in this process serves that queue name → define it in `queues`, or install its SDK |
-| `RESIZE_QUEUE_ROUTES_INVALID` | — | A route of `RoutingTaskQueue` is not a task queue or a function → fix the route in the message |
+| `RESIZE_QUEUE_NOT_SERVED` | — | No task queue in this process serves that queue name → define it in `queues` |
 | `RESIZE_QUEUE_SHARED_RESIZER_UNLISTED` | — | A Resizer that is not in `resizers` uses the same SQS queue as this worker → list it, or give it its own queue |
 | `RESIZE_QUEUE_TIMEOUT` | `true` | A queue call took too long, and its result is unknown → check the queue's latency and the timeouts |
 | `RESIZE_S3_BUCKET_NOT_ALLOWED` | `false` | The bucket of a ref is not `bucketPublic` or `bucketPrivate` → copy the object into one of them |
@@ -608,7 +606,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 |---|---|---|
 | `storage`: files | `LocalFsStorage`, `S3Storage` | [Storage](./docs/storage.md#a-storage-of-your-own) |
 | `media`: your documents | `MongoMediaStore`, `FrameworkMediaStore` | [Media store](./docs/storage.md#a-media-store-of-your-own) |
-| `tasks`: the queue | `MongoTaskQueue`, `SqsTaskQueue`, `RoutingTaskQueue` | [Task queue](./docs/queue.md#a-task-queue-of-your-own) |
+| `tasks`: the queue | `MongoTaskQueue`, `SqsTaskQueue` | [Task queue](./docs/queue.md#a-task-queue-of-your-own) |
 | `locks`: only for SQS and similar queues | `MongoLockStore`, `FrameworkLockStore` | [Lock store](./docs/queue.md#a-lock-store-of-your-own) |
 | `decoders`: input formats | Sharp's formats and SVG | [Decoder](./docs/render.md#a-decoder-of-your-own) |
 
@@ -674,6 +672,7 @@ const tasks = new SqsTaskQueue({
 ```
 
 - Other options: `timing`, `getTiming(queue)`, `waitTimeSeconds`, `region`, `endpoint`, `client` and `logger`.
+- A value of `queues` can also be `{ queueUrl, deadLetterQueueUrl?, waitTimeSeconds? }`, for a queue with its own dead-letter queue or long poll.
 - The Resizer also needs `locks`. A framework app uses the framework's `Lock` model.
 - The module itself sends dead tasks to `deadLetterQueueUrl`. If the queue also has a redrive policy, set its `maxReceiveCount` above `maxAttempts`.
 - The API needs `sqs:SendMessage`. The worker needs `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility` and `sqs:DeleteMessage`, and `sqs:SendMessage` on the dead-letter queue.
@@ -703,10 +702,9 @@ export default {
 } satisfies FrameworkResizeConfig<{ storage: { gcs: typeof GcsStorage } }>;
 ```
 
-- The kinds are `storage`, `queue` and, for `createResizer()` only, `database`. A driver is a class or an object with `fromConfig(section, context)`. One under a built-in name replaces the built-in driver.
+- `drivers` holds storage drivers only. Pass a task queue of your own as `tasks` and a media store as `media`.
+- A driver is a class or an object with `fromConfig(section, context)`. One under a built-in name replaces the built-in driver.
 - `context` has `logger` and `where`, the name of the config for your messages. `fromConfig` must not wait for the network. Check the connection in the part's `verify()`.
-- A database driver returns `{ media, locks?, taskQueue? }`. For a queue driver see [A queue driver by name](./docs/queue.md#a-queue-driver-by-name).
-- Every `FrameworkResizer` in a process must pass the same `drivers.queue`.
 
 ### Deleting files
 
@@ -873,7 +871,7 @@ Most apps need only the main entry and `…/framework.js`.
 | Import | Purpose and public names |
 |---|---|
 | `@adaptivestone/framework-module-resize` | Application API<br>`ResizeError`, `Resizer`, `createResizer`, `getResizer`, `hasOriginal`, `runWorker`, `CreateResizerOptions`, `ResizerConfig`, `ResizerOptions`, `RunWorkerOptions`, `AdoptOriginalOpts`, `EnsureOptions`, `InvalidateOpts`, `MediaInput`, `Original`, `Preview`, `PreviewReport`, `ProfileCatalog`, `ProfileRead`, `ProfileResult`, `ResizeConfigInput`, `ResizeProfile`, `UploadOriginalOpts` |
-| `…/drivers.js` | Extension contracts, queue routing and metrics<br>`ImageEngine`, `LockStore`, `LogMetrics`, `MediaStore`, `NoopMetrics`, `ResizeMetrics`, `ResizeStorage`, `RoutingTaskQueue`, `SharpEngine`, `SourceDecoder`, `TaskQueue`, `carrierOf`, `DecodeBox`, `RenderOptions`, `SourceInfo`, `DatabaseDriver`, `DatabaseParts`, `DriverContext`, `DriverRegistry`, `QueueDriver`, `QueueDriverContext`, `QueueEntry`, `QueueSection`, `StorageDriver`, `EncodedImage`, `EncodeRequest`, `EngineCallOptions`, `EngineVerification`, `ResizeRequest`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `MetricContext`, `MetricLabels`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `LogMetricsOptions`, `Route`, `RoutingTaskQueueOptions`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
+| `…/drivers.js` | Extension contracts and metrics<br>`ImageEngine`, `LockStore`, `LogMetrics`, `MediaStore`, `NoopMetrics`, `ResizeMetrics`, `ResizeStorage`, `SharpEngine`, `SourceDecoder`, `TaskQueue`, `DecodeBox`, `RenderOptions`, `SourceInfo`, `DriverContext`, `DriverRegistry`, `StorageDriver`, `EncodedImage`, `EncodeRequest`, `EngineCallOptions`, `EngineVerification`, `ResizeRequest`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `MetricContext`, `MetricLabels`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `LogMetricsOptions`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
 | `…/pipeline.js` | Image transforms and hooks<br>`rasterToSharp`, `sharpToRaster`, `Raster`, `RasterInfo`, `HookName`, `HookSignatures`, `HookTaps`, `BeforeStep`, `Pipeline`, `VariantStep`, `ProfileGeometry`, `ProfileVariant` |
 | `…/errors.js` | Error classes<br>`ResizeConfigError`, `ResizeError`, `ResizeGenerateError`, `ResizeMediaError`, `ResizeNoOriginalError`, `ResizeOriginalError`, `ResizeSecurityError`, `ResizeSetupError`, `ResizeStorageError`, `ResizeErrorOptions` |
 | `…/testing.js` | Registry isolation in tests<br>`resetResizerForTests` |
@@ -882,7 +880,7 @@ Most apps need only the main entry and `…/framework.js`.
 | `…/framework/ResizeTaskModel.js` | Model import for framework code generation<br>default export, `TResizeTask` |
 | `…/drivers/fs.js` | Local files<br>`LocalFsStorage`, `LocalFsStorageOptions` |
 | `…/drivers/s3.js` | Object storage<br>`S3Storage`, `S3StorageOptions` |
-| `…/drivers/mongo.js` | MongoDB persistence<br>`MongoDatabase`, `MongoLockStore`, `MongoMediaStore`, `MongoTaskQueue`, `createResizeModels`, `mongoParts`, `resizeLockFields`, `resizeLockIndexes`, `resizeMediaPaths`, `resizeMediaSchemaFragment`, `resizeSchemaOptions`, `resizeTaskFields`, `resizeTaskIndexes`, `MongoLockModel`, `MongoLockStoreOptions`, `MongoMediaModel`, `MongoMediaStoreOptions`, `MongoMediaUpdateOptions`, `CreateResizeModelsOptions`, `MongoParts`, `MongoPartsOptions`, `MongoTaskQueueOptions` |
+| `…/drivers/mongo.js` | MongoDB persistence<br>`MongoLockStore`, `MongoMediaStore`, `MongoTaskQueue`, `createResizeModels`, `mongoParts`, `resizeLockFields`, `resizeLockIndexes`, `resizeMediaPaths`, `resizeMediaSchemaFragment`, `resizeSchemaOptions`, `resizeTaskFields`, `resizeTaskIndexes`, `MongoLockModel`, `MongoLockStoreOptions`, `MongoMediaModel`, `MongoMediaStoreOptions`, `MongoMediaUpdateOptions`, `CreateResizeModelsOptions`, `MongoParts`, `MongoPartsOptions`, `MongoTaskQueueOptions` |
 | `…/drivers/sqs.js` | Polling queue<br>`SqsTaskQueue`, `SqsTaskQueueOptions` |
 | `…/package.json` | Package metadata |
 

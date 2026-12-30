@@ -1,21 +1,13 @@
-// The `queues` map of a config: every queue, by name. resolveQueueEntries checks what every entry
-// needs whatever its driver (an object with a driver name, valid timing); validateQueueDrivers
-// checks each entry's driver is registered and lets each driver check its own entries.
+// The `queues` map of a config: every queue, by name, all on one driver ('database' or 'sqs').
 
-import type {
-  QueueDriver,
-  QueueEntry,
-  QueueSection,
-} from '../contracts/drivers.ts';
+import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError, ResizeError } from '../errors.ts';
 import { invalidConfig, isRecord } from '../helpers/checks.ts';
+import { validateSqsEntries } from '../helpers/queueSections.ts';
 import { fillTiming } from '../timing.ts';
-import type { QueueTimingOptions } from '../types.d.ts';
+import type { QueueConfig, QueueTimingOptions } from '../types.d.ts';
 
-/**
- * The driver names a message offers: the registered ones in registry order (the built-in ones
- * first), as 'a', 'b' or 'c'.
- */
+/** The driver names a message offers, as 'a', 'b' or 'c'. */
 export const driverChoice = (names: readonly string[]): string => {
   const quoted = names.map((name) => `'${name}'`);
   return quoted.length > 1
@@ -23,24 +15,14 @@ export const driverChoice = (names: readonly string[]): string => {
     : (quoted[0] ?? 'a registered driver');
 };
 
-// The built-in queue drivers, which a message names when the drivers are not known yet.
-const BUILT_IN_QUEUE_DRIVERS = ['database', 'sqs'];
-
-const needsDriver = (
-  name: string,
-  where: string,
-  names: readonly string[],
-): ResizeConfigError =>
-  invalidConfig(
-    `\`queues.${name}\` in ${where} needs driver ${driverChoice(names)}`,
-  );
+const QUEUE_DRIVERS = ['database', 'sqs'];
 
 /**
  * The entries of the `queues` map `value`, in the map's order; `where` names the config in
  * messages. No map is no entries, and an entry set to undefined is not defined: the framework's
  * merge keeps the key of an environment file that removes a queue that way. Each entry needs an
- * object with a non-empty `driver` name (which names are registered is validateQueueDrivers'
- * question); its timing keys fill the defaults.
+ * object with the driver 'database' or 'sqs', the same for every entry; its timing keys fill the
+ * defaults.
  */
 export function resolveQueueEntries(
   value: unknown,
@@ -64,15 +46,25 @@ export function resolveQueueEntries(
         `\`queues\` in ${where} has a blank queue name — name each queue, e.g. queues: { default: { driver: 'database' } }`,
       );
     }
-    if (
-      !isRecord(entry) ||
-      typeof entry.driver !== 'string' ||
-      entry.driver.trim().length === 0
-    ) {
-      throw needsDriver(name, where, BUILT_IN_QUEUE_DRIVERS);
+    if (!isRecord(entry) || !QUEUE_DRIVERS.includes(entry.driver as string)) {
+      throw invalidConfig(
+        `\`queues.${name}\` in ${where} needs driver ${driverChoice(QUEUE_DRIVERS)}`,
+      );
     }
-    const section = entry as unknown as QueueSection;
+    const section = entry as unknown as QueueConfig;
     entries.push({ name, section, timing: entryTiming(entry, name, where) });
+  }
+  const [first] = entries;
+  const other = entries.find(
+    ({ section }) => section.driver !== first.section.driver,
+  );
+  if (other) {
+    throw invalidConfig(
+      `\`queues.${first.name}\` (driver '${first.section.driver}') and \`queues.${other.name}\` (driver '${other.section.driver}') in ${where} name two drivers — every queue of a process uses one driver`,
+    );
+  }
+  if (first?.section.driver === 'sqs') {
+    validateSqsEntries(entries, { where });
   }
   return entries;
 }
@@ -93,42 +85,5 @@ function entryTiming(
       );
     }
     throw err;
-  }
-}
-
-/**
- * Check each entry's driver is registered in `drivers` (RESIZE_CONFIG_INVALID naming the entry and
- * the registered names), then run each selected driver's `validate` once, on all its entries.
- * A `validate` in `validated` already ran on these entries (e.g. the framework adapter checks its
- * SQS entries itself) and is skipped. The skip is by function, not by name: a host driver
- * registered under a built-in name has its own `validate`, which always runs.
- */
-export function validateQueueDrivers(
-  entries: readonly QueueEntry[],
-  drivers: Record<string, QueueDriver>,
-  where: string,
-  validated: ReadonlySet<QueueDriver['validate']>,
-): void {
-  const byDriver = new Map<string, QueueEntry[]>();
-  for (const entry of entries) {
-    const name = entry.section.driver;
-    if (!Object.hasOwn(drivers, name)) {
-      throw needsDriver(entry.name, where, Object.keys(drivers));
-    }
-    const group = byDriver.get(name);
-    if (group) {
-      group.push(entry);
-    } else {
-      byDriver.set(name, [entry]);
-    }
-  }
-  for (const [name, group] of byDriver) {
-    const driver = drivers[name];
-    if (
-      typeof driver.validate === 'function' &&
-      !validated.has(driver.validate)
-    ) {
-      driver.validate(group, { where });
-    }
   }
 }
