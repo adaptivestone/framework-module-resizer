@@ -71,7 +71,8 @@ Readers get only stored previews, never the original.
    - Local storage is `{ driver: 'local', rootDir, publicBaseUrl, privateRootDir? }`. The scaffold
      reads `publicBaseUrl` from `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment.
    - Changes for one environment go in `resize.<NODE_ENV>.ts`, with
-     `satisfies PartialFrameworkResizeConfig`. The framework merges the two files.
+     `satisfies PartialFrameworkResizeConfig`. The framework merges the two files key by key: a file
+     that changes `storage` to `s3` must set `publicBaseUrl` too, or it keeps the local one.
    - An unknown image setting is refused at boot, but an unknown key in `storage` or `queues` is
      ignored. All keys are in the [Config reference](./README.md#config-reference).
 
@@ -143,7 +144,7 @@ if (!report.ok) logger.warn('previews failed', report.issues);
   `{ mode: 'inline' }` or `{ mode: 'queue' }`.
 - `report.ok`: every preview is stored or accepted by the queue. `report.ready`: every preview is
   stored. `report.results` has one entry for each format. A `superseded` entry means that the original
-  changed: load the document again.
+  changed or the previews were invalidated: load the document again.
 - `uploadOriginal` rejects with a `ResizeError`: `error.code` says why, for example a file that is not
   an image. Catch it in the upload route.
 

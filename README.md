@@ -172,7 +172,7 @@ const files = await File.find().select(['title', ...resizeMediaPaths]);
 | `alreadyReady`, `created` | Stored. The row is in `preview` |
 | `accepted` | The queue has the task `taskId` |
 | `unconfirmed` | The queue did not confirm the task. Stored previews are still served |
-| `superseded` | The original changed, or the document is gone. Reload |
+| `superseded` | The original changed, the previews were invalidated, or the document is gone. Reload |
 | `failed` | Not made |
 
 The last three have `reason` (an [error code](#error-codes) or a short word) and `retryable`. One failed preview does not throw. A wrong setup or an unknown name does.
@@ -411,6 +411,8 @@ export const pipelines = { listing: { version: '1', steps: [watermark] } };
 | `coordination` | See [Coordination](#coordination) |
 
 `src/config/resize.<NODE_ENV>.ts` overrides it per environment. Write only the changed keys, with `satisfies Partial<FrameworkResizeConfig>`, or `PartialFrameworkResizeConfig` when you leave out nested keys.
+
+The two files are merged key by key. So a file that changes `storage.driver` to `'s3'` keeps the local `publicBaseUrl`: set `publicBaseUrl` there too, or previews get the local URL.
 
 A second Resizer reads its own file: `new FrameworkResizer({ name: 'listings', configName: 'resizeListings' })`. `queues`, `worker` and `coordination` are for the whole process and are allowed only in `src/config/resize.ts`.
 
