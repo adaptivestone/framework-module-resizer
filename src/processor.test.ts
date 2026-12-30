@@ -580,7 +580,6 @@ test('an observer that changes the row it gets does not fail the task', async ()
   const task = await queue.claim('default', 60000);
   assert.ok(task);
   assert.deepEqual(await processorOf(images).processTask(task), {
-    requested: 3,
     rendered: 3,
   });
 });

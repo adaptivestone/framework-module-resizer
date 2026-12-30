@@ -57,10 +57,8 @@ test('empty invalidation rejects the first in-flight render and dimensions in on
   const expected = writeExpectation(snapshot, scope);
   const invalidated = await store.invalidatePreviews({ mediaId: id, ...scope });
   assert.deepEqual(invalidated.removed, []);
-  assert.equal(
-    generationOf({ resizeGenerations: invalidated.generations }, scope),
-    '0:1',
-  );
+  const stored = (await store.loadMedia(id)) as MediaLike;
+  assert.equal(generationOf(stored, scope), '0:1');
   const result = await store.commit({
     mediaId: id,
     expected,

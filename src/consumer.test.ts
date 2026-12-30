@@ -19,7 +19,6 @@ import type { LockStore } from './contracts/locks.ts';
 import type { LeasedTask, NewTask, TaskEvent } from './contracts/taskQueue.ts';
 import {
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeNoOriginalError,
 } from './errors.ts';
@@ -104,12 +103,7 @@ const untilAborted =
 // Like the worker on SIGTERM: the task signal aborts, the current variant ends, the remaining ones
 // are skipped, and the handler rejects as incomplete.
 const stoppedByShutdown = untilAborted(
-  new ResizeGenerateError({
-    mediaId: 'm1',
-    failed: 1,
-    requested: 1,
-    code: 'RESIZE_WORKER_INCOMPLETE',
-  }),
+  new ResizeError('incomplete', { code: 'RESIZE_WORKER_INCOMPLETE' }),
 );
 
 /** What a run of the loop did. `calls`: every logger call; the lines are their first arguments. */

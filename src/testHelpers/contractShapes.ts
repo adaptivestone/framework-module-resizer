@@ -72,7 +72,6 @@ export const media: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'committed',
     removed: [],
-    generations: {},
   }),
 };
 // A loaded media snapshot must contain the entire previews array, including when empty.
@@ -95,7 +94,6 @@ export const verifiedMedia: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'committed',
     removed: [],
-    generations: {},
   }),
   verify: () => {},
 };
@@ -112,14 +110,13 @@ export const invalidCommitMedia: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'gone',
     removed: [],
-    generations: {},
   }),
 };
 export const invalidInvalidateMedia: MediaStore = {
   loadMedia: async () => null,
   commit: async () => ({ status: 'gone', stored: [], removed: [] }),
-  // @ts-expect-error — invalidation includes the new persistent generation snapshot.
-  invalidatePreviews: async () => ({ status: 'committed', removed: [] }),
+  // @ts-expect-error — an invalidation names the rows it removed.
+  invalidatePreviews: async () => ({ status: 'committed' }),
 };
 // @ts-expect-error — a media store is not a lock store.
 export const locklessMedia: LockStore = media;

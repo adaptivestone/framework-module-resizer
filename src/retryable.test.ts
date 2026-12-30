@@ -19,7 +19,6 @@ import { S3Storage } from './drivers/s3.ts';
 import {
   ResizeConfigError,
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeSecurityError,
   ResizeSetupError,
@@ -218,14 +217,6 @@ const rows: [
     false,
     () => {
       throw new ResizeSecurityError('m');
-    },
-  ],
-  // false only when every variant failed with false: processor.test.ts.
-  [
-    'RESIZE_GENERATE_FAILED',
-    true,
-    () => {
-      throw new ResizeGenerateError({ mediaId: 'm', failed: 1, requested: 1 });
     },
   ],
   [

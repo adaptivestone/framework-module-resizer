@@ -30,13 +30,15 @@ never published: its changes are part of this release.
 - When a queue call fails, the `reason` of `unconfirmed` is the error's own code, such as
   `RESIZE_QUEUE_TIMEOUT` or `RESIZE_MONGO_MODEL_MISSING`. Before, it was always
   `RESIZE_ENQUEUE_QUEUE_FAILED` or `RESIZE_ENQUEUE_UNCONFIRMED`, which stay for errors without one.
+- `ResizeGenerateError` is removed. A task that could not make every preview fails with a
+  `ResizeError`, whose `code` is `RESIZE_WORKER_INCOMPLETE` as before.
 - The worker's `--config` flag, refused since 0.3.0, no longer exists.
 - `resizer.hasPipeline()` is removed.
 - These codes are removed: `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_DECODER_INVALID`,
   `RESIZE_DECODER_MISSING`, `RESIZE_DRIVER_CONFLICT`, `RESIZE_ENGINE_INVALID`,
-  `RESIZE_ENQUEUE_CONFIRM_FAILED`, `RESIZE_ENQUEUE_VARIANT_CONFLICT`, `RESIZE_METRICS_INVALID`,
-  `RESIZE_NOT_READY`, `RESIZE_ORIGINAL_PUBLIC_REFUSED`, `RESIZE_QUEUE_ROUTES_INVALID` and
-  `RESIZE_SVG_PUBLIC_PREVIEW`.
+  `RESIZE_ENQUEUE_CONFIRM_FAILED`, `RESIZE_ENQUEUE_VARIANT_CONFLICT`, `RESIZE_GENERATE_FAILED`,
+  `RESIZE_METRICS_INVALID`, `RESIZE_NOT_READY`, `RESIZE_ORIGINAL_PUBLIC_REFUSED`,
+  `RESIZE_QUEUE_ROUTES_INVALID` and `RESIZE_SVG_PUBLIC_PREVIEW`.
 
 **Breaking changes for your own drivers and pipelines**
 
@@ -44,6 +46,8 @@ never published: its changes are part of this release.
   `media`.
 - `RoutingTaskQueue`, `carrierOf` and `TaskQueue.routeOf` are removed, with their types. One task
   queue serves every queue name.
+- `MongoDatabase` is removed: `mongoParts()` builds the same parts. So are the types of queue and
+  database drivers, and the classes `SharpEngine`, `LogMetrics` and `NoopMetrics`.
 - A function that builds a driver must be synchronous, and so must the `fromConfig` of a storage
   driver. A promise is `RESIZE_DRIVER_INVALID`.
 - Task queues: `findActive` and its type `EnqueueReceipt` are removed from the contract. When
@@ -51,8 +55,9 @@ never published: its changes are part of this release.
   A stopping worker no longer aborts a waiting `claim()`, so keep the wait short. `release()` is
   called only when a worker stops: a task of a Resizer that the worker does not know now fails, and
   is tried again after its backoff.
-- Media stores: the worker no longer reads rows back to check that the store kept them. Only
-  `MongoMediaStore` throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
+- Media stores: `invalidatePreviews()` resolves only `status` and `removed`, without `generations`.
+  The worker no longer reads rows back to check that the store kept them. Only `MongoMediaStore`
+  throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
 - `verify()` refuses a custom preview schema whose `actualWidth` or `actualHeight` is not a number.
 - An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
 

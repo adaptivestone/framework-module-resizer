@@ -1,6 +1,6 @@
 // Atomic persistence of generated previews.
 import type { MediaStore, MediaWriteExpectation } from './contracts/media.ts';
-import { ResizeGenerateError, ResizeSetupError } from './errors.ts';
+import { ResizeError, ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { canonicalJson, locatorJson } from './signatures.ts';
 import type { Preview, ResizeLogger } from './types.d.ts';
@@ -88,13 +88,10 @@ export class PreviewRecorder {
     };
     if (opts.detached?.aborted) {
       return fail(
-        new ResizeGenerateError({
-          mediaId,
-          failed: rows.length,
-          requested: rows.length,
-          code: 'RESIZE_WORKER_INCOMPLETE',
-          message: `resize: task for media ${mediaId} was detached before its commit`,
-        }),
+        new ResizeError(
+          `resize: task for media ${mediaId} was detached before its commit`,
+          { code: 'RESIZE_WORKER_INCOMPLETE' },
+        ),
       );
     }
     try {

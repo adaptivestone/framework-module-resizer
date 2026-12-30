@@ -273,7 +273,7 @@ export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
       (async (args) => {
         const doc = docs.get(args.mediaId);
         if (!doc) {
-          return { status: 'gone', removed: [], generations: {} };
+          return { status: 'gone', removed: [] };
         }
         const keys = generationKeys({
           resizer: args.resizer,
@@ -306,11 +306,7 @@ export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
           }
         }
         schedule(doc, removed, args.resizer, args.cleanup?.notBefore);
-        return {
-          status: 'committed',
-          removed,
-          generations: { ...doc.resizeGenerations },
-        };
+        return { status: 'committed', removed };
       }),
     pendingCleanup:
       parts.pendingCleanup ??

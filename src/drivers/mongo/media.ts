@@ -700,7 +700,7 @@ export class MongoMediaStore extends MediaStore {
       },
     )) as MediaLike | null;
     if (!before) {
-      return { status: 'gone', removed: [], generations: {} };
+      return { status: 'gone', removed: [] };
     }
     return {
       status: 'committed',
@@ -711,10 +711,6 @@ export class MongoMediaStore extends MediaStore {
           (args.pipeline === undefined ||
             (row.pipeline ?? 'default') === args.pipeline),
       ),
-      generations: {
-        ...before.resizeGenerations,
-        [generation]: (before.resizeGenerations?.[generation] ?? 0) + 1,
-      },
     };
   }
 

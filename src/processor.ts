@@ -23,7 +23,6 @@ import { decoder } from './decoders/sharp.ts';
 import type { EncodedImage } from './engines/sharp.ts';
 import {
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeNoOriginalError,
   ResizeSetupError,
@@ -533,9 +532,8 @@ export interface InlineRenderResult {
   variantFailures: ReadonlyMap<string, unknown>;
 }
 
-/** What a queued task did: the variants it asked for, and those this delivery stored. */
+/** What a queued task did: how many previews this delivery stored. */
 export interface ProcessTaskResult {
-  requested: number;
   rendered: number;
 }
 
@@ -681,7 +679,7 @@ export class Processor {
    * worker loop (src/consumer.ts) runs it through the worker; it SUCCEEDS by returning and FAILS by
    * throwing (which engages the queue's retry → dead-letter). It takes no locks: the lease keeps
    * the task to one worker at a time, and the media store keeps one row per preview identity. It
-   * resolves how many variants the task asked for and how many this delivery stored.
+   * resolves how many previews this delivery stored.
    */
   async processTask(
     task: LeasedTask,
@@ -705,7 +703,7 @@ export class Processor {
         undefined,
         'info',
       );
-      return { requested: task.previews.length, rendered: 0 };
+      return { rendered: 0 };
     }
     if (media.original?.storageRef == null) {
       throw new ResizeNoOriginalError(task.mediaId);
@@ -718,7 +716,7 @@ export class Processor {
       task.previews,
     );
     if (requested.length === 0 && task.previews.length > 0) {
-      return { requested: task.previews.length, rendered: 0 };
+      return { rendered: 0 };
     }
     // The original as the render finds it, taken now: a store's cached document can change under
     // this task, in place too, and would then look the same as its reload.
@@ -745,15 +743,10 @@ export class Processor {
         throw err;
       }
       const missing = requested.map((v) => catalog.identity(scope, v));
-      throw new ResizeGenerateError({
-        mediaId: task.mediaId,
-        failed: missing.length,
-        requested: missing.length,
-        missing,
-        message: `resize worker: task for media ${task.mediaId} is incomplete (its original was replaced while it ran); missing ${missing.join(', ')} — failing for retry/dead-letter`,
-        code: 'RESIZE_WORKER_INCOMPLETE',
-        cause: err,
-      });
+      throw new ResizeError(
+        `resize worker: task for media ${task.mediaId} is incomplete (its original was replaced while it ran); missing ${missing.join(', ')} — failing for retry/dead-letter`,
+        { code: 'RESIZE_WORKER_INCOMPLETE', cause: err },
+      );
     });
     const {
       generated,
@@ -781,7 +774,7 @@ export class Processor {
       if (mismatch) {
         throw mismatch;
       }
-      return { requested: requested.length, rendered: generated.length };
+      return { rendered: generated.length };
     }
 
     // A queued task is complete only when every requested identity is now persisted fresh. Re-read
@@ -816,7 +809,7 @@ export class Processor {
         undefined,
         'info',
       );
-      return { requested: requested.length, rendered: 0 };
+      return { rendered: 0 };
     }
     // A competing writer can win just one identity and fence our entire batch.
     // Only a change of source or generation makes the remaining demand obsolete.
@@ -824,7 +817,7 @@ export class Processor {
       held.sourceRevision !== refreshed.original?.sourceRevision ||
       generation !== generationOf(refreshed, scope)
     ) {
-      return { requested: requested.length, rendered: 0 };
+      return { rendered: 0 };
     }
     if (
       backfilled &&
@@ -872,22 +865,20 @@ export class Processor {
         failed.length > 1
           ? ` (${failed.length} variants failed, the first is the cause)`
           : '';
-      throw new ResizeGenerateError({
-        mediaId: task.mediaId,
-        failed: Math.max(failures.size, missing.length),
-        requested: requested.length,
-        missing: missingIdentities,
-        message: `resize worker: task for media ${task.mediaId} is incomplete${counted}; missing ${missingIdentities.join(', ')} — failing for retry/dead-letter`,
-        code: 'RESIZE_WORKER_INCOMPLETE',
-        retryable: !allFinal,
-        cause: failed[0],
-      });
+      throw new ResizeError(
+        `resize worker: task for media ${task.mediaId} is incomplete${counted}; missing ${missingIdentities.join(', ')} — failing for retry/dead-letter`,
+        {
+          code: 'RESIZE_WORKER_INCOMPLETE',
+          retryable: !allFinal,
+          cause: failed[0],
+        },
+      );
     }
     // Preserve compatible work before reporting an identity that has no local recipe.
     if (mismatch) {
       throw mismatch;
     }
-    return { requested: requested.length, rendered: generated.length };
+    return { rendered: generated.length };
   }
 
   /**

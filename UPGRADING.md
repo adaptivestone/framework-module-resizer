@@ -89,7 +89,8 @@ other. With SQS, give every entry the same `region` and `endpoint`.
 
 **If your code checks error codes**, search it for the removed ones in the
 [changelog](./CHANGELOG.md#090). A missing AWS package is now `RESIZE_PEER_MISSING`, not
-`ERR_MODULE_NOT_FOUND`.
+`ERR_MODULE_NOT_FOUND`. In place of `instanceof ResizeGenerateError`, check for the code
+`RESIZE_WORKER_INCOMPLETE`.
 
 **If you render animations** (`animated: true`), check the memory of each process that renders. It
 holds the frames at the size of the original, even for a small preview: up to 200 MB of raw pixels
@@ -101,6 +102,8 @@ animations are accepted. `limits.previewMemoryBytes` refuses a preview that need
 **If you wrote your own driver or schema**
 
 - `drivers` accepts only `storage`. Pass the other parts themselves: `tasks`, `media` and `locks`.
+  `MongoDatabase` and the types of queue and database drivers are gone:
+  `mongoParts(connection, { mediaModel })` builds the MongoDB parts.
 - A function that builds a driver, and the `fromConfig` of a storage driver, must return the driver,
   not a promise. Connect on the first call, and check the connection in the driver's `verify()`.
 - `RoutingTaskQueue`, `carrierOf` and `routeOf` are removed. One task queue serves every name:
@@ -110,9 +113,10 @@ animations are accepted. `limits.previewMemoryBytes` refuses a preview that need
   `gatesByTask` must return the active task's variants from `add()`:
   `{ status: 'in-flight', taskId, previews }`. Without both, variants that are already queued are
   reported as `RESIZE_TASK_IN_FLIGHT`, not as accepted.
-- Media store: read from the primary. The worker no longer checks that your store kept every field
-  of a row. A lost field makes the preview render again and again, so test that a stored row reads
-  back unchanged. After a `revoke`, `notBefore` is the Unix epoch.
+- Media store: read from the primary. `invalidatePreviews()` no longer returns `generations`. The
+  worker no longer checks that your store kept every field of a row. A lost field makes the preview
+  render again and again, so test that a stored row reads back unchanged. After a `revoke`,
+  `notBefore` is the Unix epoch.
 - MongoDB preview schema: declare `actualWidth` and `actualHeight`, if you have them, as numbers.
 - A pipeline or an S3 option given by a class getter is now read. If that adds a pipeline `version`,
   its previews are made again.

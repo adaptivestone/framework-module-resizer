@@ -17,7 +17,7 @@ import type {
   TaskAddResult,
   TaskEventHandler,
 } from '../../contracts/taskQueue.ts';
-import { ResizeGenerateError, ResizeSetupError } from '../../errors.ts';
+import { ResizeError, ResizeSetupError } from '../../errors.ts';
 import ResizeTaskModel from '../../framework/ResizeTaskModel.ts';
 import { canonicalizeVariants } from '../../images.ts';
 import { Resizer, resetResizerForTests } from '../../resizer.ts';
@@ -2654,10 +2654,7 @@ describe('Consumer with MongoTaskQueue', () => {
       configureQueue(undefined, { maxAttempts: 1, leaseMs: 5_000 });
       const payload = request();
       const taskId = await addedTaskId(payload);
-      const failure = new ResizeGenerateError({
-        mediaId: payload.mediaId,
-        failed: 1,
-        requested: 1,
+      const failure = new ResizeError('incomplete', {
         retryable: reason !== 'not retryable',
       });
       const { metrics, lines } = recordedMetrics();
@@ -2781,17 +2778,14 @@ describe('Consumer with MongoTaskQueue', () => {
     let started = false;
     const consumer = startConsumer(
       // Like the worker: on abort it skips the remaining variants and rejects as incomplete.
-      (task, { signal }) =>
+      (_task, { signal }) =>
         new Promise<void>((_resolve, reject) => {
           started = true;
           signal.addEventListener(
             'abort',
             () =>
               reject(
-                new ResizeGenerateError({
-                  mediaId: task.mediaId,
-                  failed: 1,
-                  requested: 1,
+                new ResizeError('incomplete', {
                   code: 'RESIZE_WORKER_INCOMPLETE',
                 }),
               ),
