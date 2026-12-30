@@ -145,7 +145,8 @@ if (!report.ok) logger.warn('previews failed', report.issues);
   `{ mode: 'inline' }` or `{ mode: 'queue' }`.
 - `report.ok`: every preview is stored or accepted by the queue. `report.ready`: every preview is
   stored. `report.results` has one entry for each format. A `superseded` entry means that the original
-  changed or the previews were invalidated: load the document again.
+  changed, the previews were invalidated, or another process wrote them at that moment: load the
+  document again.
 - `uploadOriginal` rejects with a `ResizeError`: `error.code` says why, for example a file that is not
   an image. Catch it in the upload route.
 

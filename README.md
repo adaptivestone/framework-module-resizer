@@ -172,7 +172,7 @@ const files = await File.find().select(['title', ...resizeMediaPaths]);
 | `alreadyReady`, `created` | Stored. The row is in `preview` |
 | `accepted` | The queue has the task `taskId` |
 | `unconfirmed` | The queue did not confirm the task. Stored previews are still served |
-| `superseded` | The original changed, the previews were invalidated, or the document is gone. Reload |
+| `superseded` | The original changed, the previews were invalidated, the document is gone, or another process wrote these previews at that moment. Reload the document, and call `ensure()` again if one is missing |
 | `failed` | Not made |
 
 The last three have `reason` (an [error code](#error-codes) or a short word) and `retryable`. One failed preview does not throw. A wrong setup or an unknown name does.

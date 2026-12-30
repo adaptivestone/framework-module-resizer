@@ -14,7 +14,8 @@ For every upgrade:
 
 This includes the changes of 0.8.2, which was never published. Stored previews, indexes and the
 built-in models stay as they are. Both versions can use one database and one queue during the deploy,
-and you can go back to 0.8.1 without a change to the data.
+and you can go back to 0.8.1 without a change to the data. One exception: 0.8.1 cannot render an SVG
+sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
 
 **Check in every app**
 
@@ -28,11 +29,11 @@ and you can go back to 0.8.1 without a change to the data.
    or two databases can name the same preview file. See
    [Deleting files](./README.md#deleting-files).
 2. **Remove unknown keys from the image config.** A misspelled or old key was ignored, and now
-   stops the app with `RESIZE_CONFIG_INVALID`. The error comes from `verify()` and at worker start. It
-   holds at every depth, except inside `encode.formats`. The message lists the valid keys. The top
-   level accepts `upload`, `animated`, `encode`, `limits`, `concurrency`, `cleanup` and
-   `cleanupRetentionMs`. The other sections (`mediaModelName`, `storage`, `database`, `queue`,
-   `queues`, `worker` and `coordination`) stay.
+   stops the app with `RESIZE_CONFIG_INVALID`. The error comes from `verify()`, at worker start, or
+   from `createResizer()` itself. It holds at every depth, except inside `encode.formats`. The
+   message lists the valid keys. The top level accepts `upload`, `animated`, `encode`, `limits`,
+   `concurrency`, `cleanup` and `cleanupRetentionMs`. The other sections (`mediaModelName`,
+   `storage`, `database`, `queue`, `queues`, `worker` and `coordination`) stay.
    Unknown keys in `storage` and in an entry of `queues` are ignored, so check those yourself. If a
    key worked in an old version, look in [Removed keys](#removed-keys).
 3. **Check pipeline objects.** They accept only `beforeSteps`, `steps`, `version` and `serveStale`.
@@ -54,8 +55,8 @@ const picture = { id: String(file.id), sizes }; // was formatPictureUrls(view, {
 ```
 
 **If you listen to `resize:<hook>` on the app event bus**, or pass the `events` option, register a
-hook. Search your code for `resize:on`: an old listener fails nowhere, it is only never called. The
-module waits for hooks, so keep them short:
+hook. Search your code for `resize:`, with the colon: an old listener fails nowhere, it is only
+never called. The module waits for hooks, so keep them short:
 
 ```ts
 // before: app.events.on('resize:onPreviewGenerated', onPreview);
