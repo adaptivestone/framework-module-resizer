@@ -330,12 +330,12 @@ export class SqsTaskQueue extends TaskQueue {
         opts,
       );
     }
-    const [queueUrl, receiptHandle] = parseToken(task.token);
+    const [queueUrl, receiptHandle, queue] = parseToken(task.token);
     const { sdk, client } = await this.#load();
     // Copy first, then delete: a failed send leaves the message for a retry, so a dead task is
     // never lost. If the delete then finds the lease lost, another worker holds the task and the
     // dead-letter queue may get a second copy later — a rare duplicate, never a loss.
-    const deadLetterUrl = this.#deadLetterUrl(task.queue);
+    const deadLetterUrl = this.#deadLetterUrl(queue);
     if (deadLetterUrl) {
       await client.send(
         new sdk.SendMessageCommand({
@@ -442,8 +442,9 @@ export class SqsTaskQueue extends TaskQueue {
       mediaId: body.mediaId,
       pipeline: body.pipeline,
       previews: body.previews ?? [],
-      // The URL travels with the token: complete/fail/renew act on the queue it came from.
-      token: JSON.stringify([queueUrl, receipt]),
+      // The queue it came from travels with the token: complete, fail and renew act on its URL, and
+      // a dead task goes to its dead-letter queue, whatever name the body holds.
+      token: JSON.stringify([queueUrl, receipt, queue]),
       attempts: Number(receiveCount ?? 1),
       ...(typeof body.gateOwner === 'string'
         ? { gateOwner: body.gateOwner }
@@ -501,7 +502,6 @@ function parseBody(message: Message): TaskBody | null {
   }
 }
 
-function parseToken(token: string): [string, string] {
-  const [queueUrl, receiptHandle] = JSON.parse(token) as [string, string];
-  return [queueUrl, receiptHandle];
-}
+/** The token of a claimed task: its queue's URL, its receipt handle and its queue's name. */
+const parseToken = (token: string): [string, string, string] =>
+  JSON.parse(token);

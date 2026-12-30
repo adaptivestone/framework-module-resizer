@@ -149,7 +149,7 @@ const claimedTask = (over: Partial<ClaimedTask> = {}): ClaimedTask => ({
   mediaId: 'm1',
   pipeline: 'photo',
   previews: [variant()],
-  token: JSON.stringify(['q', 'rh']),
+  token: JSON.stringify(['q', 'rh', 'default']),
   attempts: 1,
   ...over,
 });
@@ -472,7 +472,7 @@ describe('SqsTaskQueue.claim', () => {
       claimedTask({
         resizer: 'listings',
         queue: 'bulk',
-        token: JSON.stringify([BULK_URL, 'rh']),
+        token: JSON.stringify([BULK_URL, 'rh', 'bulk']),
         attempts: 3,
       }),
     );
@@ -550,7 +550,7 @@ describe('SqsTaskQueue.claim', () => {
     assert.equal(receiveParams[0].WaitTimeSeconds, 10);
     assert.equal(receiveParams[0].QueueUrl, 'q');
     assert.equal(task?.queue, 'bulk');
-    assert.deepEqual(JSON.parse(task?.token ?? 'null'), ['q', 'rh']);
+    assert.deepEqual(JSON.parse(task?.token ?? 'null'), ['q', 'rh', 'default']);
   });
   test('empty receives and messages without a receipt handle return null', async () => {
     const { client } = makeFakeSqsClient({
@@ -660,7 +660,7 @@ describe('SqsTaskQueue lease operations', () => {
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const task = claimedTask({
       queue: 'bulk',
-      token: JSON.stringify([BULK_URL, 'bulk-rh']),
+      token: JSON.stringify([BULK_URL, 'bulk-rh', 'bulk']),
     });
     assert.equal(await tasks.renew(task, 1250), true);
     assert.deepEqual(changeVis[0], {
@@ -712,7 +712,7 @@ describe('SqsTaskQueue lease operations', () => {
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const task = claimedTask({
       queue: 'bulk',
-      token: JSON.stringify([BULK_URL, 'bulk-rh']),
+      token: JSON.stringify([BULK_URL, 'bulk-rh', 'bulk']),
     });
     assert.equal(await tasks.release(task), true);
     assert.deepEqual(changeVis, [
@@ -1370,7 +1370,7 @@ describe('SqsTaskQueue.fromConfig', () => {
     const dead = (queue: string) =>
       claimedTask({
         queue,
-        token: JSON.stringify([`https://sqs.example/${queue}`, 'rh']),
+        token: JSON.stringify([`https://sqs.example/${queue}`, 'rh', queue]),
       });
     await tasks.fail(dead('a'), 'dead', 'boom');
     await tasks.fail(dead('b'), 'dead', 'boom');
@@ -1413,7 +1413,7 @@ describe('SqsTaskQueue.fromConfig', () => {
     await tasks.claim('bulk', 30_000);
     await tasks.fail(claimedTask(), 'dead', 'boom');
     await tasks.fail(
-      claimedTask({ queue: 'bulk', token: JSON.stringify([BULK_URL, 'rh']) }),
+      claimedTask({ token: JSON.stringify([BULK_URL, 'rh', 'bulk']) }),
       'dead',
       'boom',
     );
@@ -1433,5 +1433,35 @@ describe('SqsTaskQueue.fromConfig', () => {
     );
     assert.equal(commands[0].input.WaitTimeSeconds, 7);
     assert.equal(commands[1].input.WaitTimeSeconds, 1);
+  });
+
+  // A queue renamed in a deploy: the task was sent under the old name.
+  test('a dead task goes to the dead-letter queue of the queue it came from, whatever name its body holds', async () => {
+    const { client, sent, deletes } = makeFakeSqsClient({
+      message: message({
+        Body: JSON.stringify({
+          queue: 'old-name',
+          mediaId: 'm1',
+          pipeline: 'photo',
+          previews: [variant()],
+        }),
+      }),
+    });
+    const tasks = new SqsTaskQueue({
+      client,
+      queues: { bulk: { queueUrl: BULK_URL, deadLetterQueueUrl: DEAD_URL } },
+      logger: recordingLogger().logger,
+    });
+    const task = (await tasks.claim('bulk', 30_000)) as ClaimedTask;
+    assert.equal(task.queue, 'old-name');
+    assert.equal(await tasks.fail(task, 'dead', 'boom'), true);
+    assert.deepEqual(
+      sent.map(({ input }) => input.QueueUrl),
+      [DEAD_URL],
+    );
+    assert.deepEqual(
+      deletes.map(({ QueueUrl }) => QueueUrl),
+      [BULK_URL],
+    );
   });
 });
