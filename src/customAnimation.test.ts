@@ -57,7 +57,6 @@ test('custom animated formats invalidate stored output for frame and pixel limit
       mode: 'inside',
       width: 2,
       formats: ['avif'],
-      stale: 'same-source-and-pipeline',
     },
     still: {
       mode: 'inside',
@@ -107,7 +106,6 @@ test('custom animated formats invalidate stored output for frame and pixel limit
     assert.notEqual(row.profileStamp, previous.profileStamp);
     previous = row;
   }
-  // The opt-in stale policy still accepts quality changes alone for a custom animated format.
   const codecs = makeImageConfig().encode.formats;
   const quality = await world.build({
     config: {
@@ -119,7 +117,7 @@ test('custom animated formats invalidate stored output for frame and pixel limit
   });
   assert.deepEqual(
     quality.read(world.doc, names).map((row) => row.status),
-    ['stale', 'ready'],
+    ['missing', 'ready'],
   );
 });
 

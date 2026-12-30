@@ -56,6 +56,4 @@ export interface Pipeline {
    * this pipeline are replaced by the next ensure or readAndQueue.
    */
   version?: string;
-  /** False overrides the profile's opt-in for stale previews after quality-only changes. */
-  serveStale?: boolean;
 }

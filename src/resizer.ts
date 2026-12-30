@@ -606,19 +606,14 @@ export class Resizer<Name extends string = string> {
     ) as ProfileRead<Name>[];
   }
 
-  /** First ready URL in profile format order. An opted-in stale URL is a last resort. */
+  /** The first ready URL in profile format order. */
   url(media: MediaInput, profile: Name): string | undefined {
-    const view = this.read(media, [profile]);
-    let stale: string | undefined;
-    for (const entry of view) {
+    for (const entry of this.read(media, [profile])) {
       if (entry.status === 'ready') {
         return entry.url;
       }
-      if (entry.status === 'stale') {
-        stale ??= entry.url;
-      }
     }
-    return stale;
+    return undefined;
   }
 
   /** Prefer the configured queue. Never fall back to rendering after a queue failure. */

@@ -25,7 +25,6 @@ import type {
 
 export interface CompiledProfile {
   pipeline: string;
-  allowStale: boolean;
   variants: readonly CompiledVariant[];
 }
 
@@ -36,7 +35,6 @@ const PROFILE_FIELDS = new Set([
   'upscale',
   'formats',
   'pipeline',
-  'stale',
 ]);
 
 function invalid(name: string, reason: string): never {
@@ -136,13 +134,6 @@ export class Catalog {
       if (!pipelines.has(pipeline)) {
         invalid(name, `unknown pipeline '${pipeline}'`);
       }
-      if (
-        spec.stale !== undefined &&
-        spec.stale !== 'never' &&
-        spec.stale !== 'same-source-and-pipeline'
-      ) {
-        invalid(name, 'invalid stale policy');
-      }
       const steps = pipelines.get(pipeline);
       const geometry = Object.freeze(
         geometryOf(name, spec, config.limits.resultDimension),
@@ -168,7 +159,6 @@ export class Catalog {
         this.#formats.add(format);
         const animated =
           engine.animatedFormats.includes(format) && config.animated;
-        // Quality is the only setting allowed to differ for a stale response.
         const stamp = shortHash(
           canonicalJson({
             geometry,
@@ -203,9 +193,6 @@ export class Catalog {
       }
       this.#profiles.set(name, {
         pipeline,
-        allowStale:
-          spec.stale === 'same-source-and-pipeline' &&
-          steps.serveStale !== false,
         variants,
       });
     }
@@ -259,14 +246,13 @@ export class Catalog {
     return getPreviewIdentity(scope, variant.sizeKey, variant.format);
   }
 
-  /** A fresh row always wins. Only quality changes are eligible for stale serving. */
-  splitStored(
+  /** The stored rows of `scope` made from this original with these settings, by identity. */
+  freshRows(
     media: MediaLike,
     scope: PreviewScope,
     originDims?: { width: number; height: number },
-  ) {
+  ): Map<string, Preview> {
     const fresh = new Map<string, Preview>();
-    const stale = new Map<string, Preview>();
     const revision = media.original?.sourceRevision;
     if (
       !Array.isArray(media.previews) ||
@@ -274,11 +260,11 @@ export class Catalog {
       typeof revision !== 'string' ||
       !revision
     ) {
-      return { fresh, stale };
+      return fresh;
     }
     const origin = expectedOrigin(media.original, originDims);
     if (!origin) {
-      return { fresh, stale };
+      return fresh;
     }
     const generation = generationOf(media, scope);
     for (const row of storedPreviewRows(media, scope)) {
@@ -294,15 +280,11 @@ export class Catalog {
       ) {
         continue;
       }
-      const identity = this.identity(scope, variant);
       if (isFreshRow(row, { origin, encodeSig: variant.recipe })) {
-        fresh.set(identity, row);
-        stale.delete(identity);
-      } else if (!fresh.has(identity)) {
-        stale.set(identity, row);
+        fresh.set(this.identity(scope, variant), row);
       }
     }
-    return { fresh, stale };
+    return fresh;
   }
 
   freshIdentities(
@@ -310,7 +292,7 @@ export class Catalog {
     scope: PreviewScope,
     originDims?: { width: number; height: number },
   ): Set<string> {
-    return new Set(this.splitStored(media, scope, originDims).fresh.keys());
+    return new Set(this.freshRows(media, scope, originDims).keys());
   }
 
   taskVariants(

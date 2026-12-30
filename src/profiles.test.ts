@@ -29,7 +29,6 @@ const profiles = {
     width: 50,
     height: 50,
     formats: ['webp'],
-    stale: 'same-source-and-pipeline',
   },
 } as const satisfies ProfileCatalog;
 
@@ -138,7 +137,7 @@ test('an unconfirmed queue never silently falls back to inline processing', asyn
   assert.deepEqual(file.previews, []);
 });
 
-test('url prefers any ready format over a stale favorite and never returns an obsolete source', async () => {
+test('url returns the first ready format, never one of other settings or of an old source', async () => {
   const { media, storage, file } = await world();
   const build = (quality: number) =>
     createResizer(
@@ -152,7 +151,6 @@ test('url prefers any ready format over a stale favorite and never returns an ob
             mode: 'inside',
             width: 40,
             formats: ['webp', 'jpeg'],
-            stale: 'same-source-and-pipeline',
           },
         },
       },
@@ -161,14 +159,14 @@ test('url prefers any ready format over a stale favorite and never returns an ob
   await initial.ensure('a', 'card');
   const current = await build(70);
   const [webp, jpeg] = current.read(file, 'card');
-  assert.equal(webp.status, 'stale');
-  assert.equal(jpeg.status, 'ready');
+  assert.equal(webp.status, 'missing');
+  assert.ok(jpeg.status === 'ready');
   assert.equal(current.url(file, 'card'), jpeg.url);
   const webpOnly = {
     ...file,
     previews: file.previews?.filter((row) => row.format === 'webp'),
   };
-  assert.equal(current.url(webpOnly, 'card'), webp.url);
+  assert.equal(current.url(webpOnly, 'card'), undefined);
   assert.ok(file.original);
   file.original.sourceRevision = 'replaced';
   assert.equal(current.url(file, 'card'), undefined);
@@ -250,14 +248,14 @@ test('read returns plain numbers for dimensions a hydrated document holds as Dou
   );
 });
 
-test('only an explicitly compatible quality change may serve stale rows', async () => {
+test('a changed quality, pipeline version or source makes stored previews missing', async () => {
   const { images, file, build } = await world();
   const names = ['avatar', 'article'] as const;
   await images.ensure('a', names, { mode: 'inline' });
   const other = await build(70);
   assert.deepEqual(
     other.read(file, names).map((row) => row.status),
-    ['missing', 'missing', 'stale'],
+    ['missing', 'missing', 'missing'],
   );
   const changed = await build(70, '2');
   assert.equal(changed.read(file, ['article'])[0].status, 'missing');

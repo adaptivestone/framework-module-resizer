@@ -120,7 +120,7 @@ export function encodeSignature(
   );
 }
 
-/** Compatibility for stale delivery permits a change in encoder quality alone. */
+/** Every setting but the encoder's quality, for `profileStamp`, which every recipe signs. */
 export function qualityIndependentSignature(
   config: ResizeConfig,
   row: SignatureInput,

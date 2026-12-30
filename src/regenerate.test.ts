@@ -26,7 +26,6 @@ const profiles = {
     width: 20,
     height: 20,
     formats: ['webp'],
-    stale: 'same-source-and-pipeline',
   },
 } as const satisfies ProfileCatalog;
 const deferred = () => {
@@ -37,7 +36,7 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-test('only a compatible quality change may serve a stale named profile', async () => {
+test('a changed quality or pipeline makes a preview missing until ensure replaces it', async () => {
   const world = await profileWorld({
     body: red,
     profiles,
@@ -47,7 +46,7 @@ test('only a compatible quality change may serve a stale named profile', async (
   const quality = await world.build({
     config: { encode: { formats: { webp: { quality: 60 } } } },
   });
-  assert.equal(quality.read(world.doc, ['card'])[0].status, 'stale');
+  assert.equal(quality.read(world.doc, ['card'])[0].status, 'missing');
   const changedPipeline = await world.build({
     pipelines: { default: { version: '2' } },
   });

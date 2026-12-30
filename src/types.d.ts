@@ -90,7 +90,7 @@ export interface Preview {
   sourceRevision?: string;
   /** Resizer-wide and pipeline invalidation generations captured before rendering. */
   generation?: string;
-  /** Profile revision excluding encoder quality. Used to decide whether a stale URL can be served. */
+  /** Profile revision excluding encoder quality. 0.8 does not serve a row without it. */
   profileStamp?: string;
   storageRef: StorageRef;
   // The full preview identity: resizer:pipeline:@profile:format.
@@ -152,7 +152,6 @@ export type ResizeProfile = ProfileGeometry & {
   /** Ordered by preference for url(). Defaults to WebP. */
   formats?: readonly PreviewFormat[];
   pipeline?: string;
-  stale?: 'never' | 'same-source-and-pipeline';
 };
 
 export type ProfileCatalog = Readonly<Record<string, ResizeProfile>>;
@@ -162,7 +161,7 @@ export type ProfileRead<Name extends string = string> = {
   format: string;
 } & (
   | {
-      status: 'ready' | 'stale';
+      status: 'ready';
       url: string;
       contentType: string;
       width?: number;

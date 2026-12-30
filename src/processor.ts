@@ -1173,7 +1173,7 @@ export class Processor {
     };
     if (stored === undefined) {
       // Measured now, before any pixel decode: the rows signed with this size are fresh after all.
-      const fresh = catalog.splitStored(atStart, scope, mediaDims).fresh;
+      const fresh = catalog.freshRows(atStart, scope, mediaDims);
       measuredFresh = fresh;
       pending = pending.filter((v) => !fresh.has(catalog.identity(scope, v)));
       if (pending.length === 0) {

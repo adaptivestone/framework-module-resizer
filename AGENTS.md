@@ -155,7 +155,7 @@ if (!report.ok) logger.warn('previews failed', report.issues);
 const src = resizer.url(file, 'card') ?? placeholder;
 
 for (const entry of resizer.read(file, ['card', 'gallery'])) {
-  if (entry.status === 'ready' || entry.status === 'stale') {
+  if (entry.status === 'ready') {
     // entry.profile, entry.format, entry.url, entry.contentType, entry.width, entry.height
   }
 }
@@ -256,8 +256,8 @@ waits for them, so keep them short.
   refuses one that is larger than the preview.
 - A step gets and returns a `Raster`, never a Sharp object or a `Buffer`. `greyscale()` loses
   transparency: use `modulate({ saturation: 0 })`.
-- For a blur that hides something, set `serveStale: false` on the pipeline, change its `version`, and
-  call `revoke` for the affected media.
+- After a change to a blur that hides something, change the pipeline's `version` and call `revoke` for
+  the affected media.
 - Render inline only at upload or in a background job, not while answering a read.
 - With `animated: true` a worker holds all frames at full size. Size its memory, or set
   `limits.previewMemoryBytes`. A pipeline with steps renders only the first frame.

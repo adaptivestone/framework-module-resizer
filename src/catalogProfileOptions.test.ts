@@ -14,7 +14,7 @@ const compile = (profile: object) =>
   );
 
 test('unknown profile fields fail during catalog setup', () => {
-  for (const field of ['format', 'pipline', 'unexpected']) {
+  for (const field of ['format', 'pipline', 'stale', 'unexpected']) {
     assert.throws(
       () => compile({ mode: 'cover', width: 10, height: 10, [field]: 'webp' }),
       {
@@ -42,7 +42,6 @@ test('all supported profile fields remain accepted', () => {
       upscale: false,
       formats: ['webp'],
       pipeline: 'default',
-      stale: 'never',
     }),
   );
 });

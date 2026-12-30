@@ -26,7 +26,6 @@ const profiles = {
     mode: 'inside',
     width: 10,
     formats: ['webp'],
-    stale: 'same-source-and-pipeline',
   },
   large: {
     mode: 'inside',
@@ -241,12 +240,12 @@ test('pipeline invalidation increments its generation and lazy demand only rebui
   );
 });
 
-test('a quality-only recipe change serves opt-in stale output until an inline ensure replaces it', async () => {
+test('a changed quality makes a preview missing until an inline ensure replaces it', async () => {
   const s = await mongoWorld({ queue: false, quality: 40 });
   await s.images.ensure(String(s.file.id), ['small'], { mode: 'inline' });
   const images = await s.build(90);
   const before = await File.findById(s.file.id).lean().orFail();
-  assert.equal(images.read(before, ['small'])[0].status, 'stale');
+  assert.equal(images.read(before, ['small'])[0].status, 'missing');
   assert.equal(
     (await images.ensure(String(s.file.id), ['small'], { mode: 'inline' }))
       .results[0].status,

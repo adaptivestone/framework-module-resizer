@@ -32,36 +32,6 @@ test("has() is true for 'default' and seeded names only", () => {
   assert.equal(new PipelineRegistry().has('default'), true);
 });
 
-// A non-boolean serveStale would fail open (`!== false` serves stale rows), so it is refused.
-for (const bad of ['false', 0, null] as const) {
-  test(`serveStale: ${JSON.stringify(bad)} throws RESIZE_CONFIG_INVALID naming the pipeline`, () => {
-    assert.throws(
-      () =>
-        new PipelineRegistry({
-          blurred: { serveStale: bad as unknown as boolean },
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof ResizeConfigError);
-        assert.equal(err.code, 'RESIZE_CONFIG_INVALID');
-        assert.match(err.message, /'blurred'/);
-        assert.match(err.message, /`serveStale` must be a boolean/);
-        return true;
-      },
-    );
-  });
-}
-
-test('serveStale true, false or absent constructs', () => {
-  const pipelines = new PipelineRegistry({
-    shown: { serveStale: true },
-    hidden: { serveStale: false },
-    plain: {},
-    unset: { serveStale: undefined },
-  });
-  assert.equal(pipelines.get('hidden').serveStale, false);
-  assert.equal(pipelines.has('plain'), true);
-});
-
 test('pipeline arrays and versions remain snapshots after host definitions change', () => {
   const first = (r: Raster) => r;
   const definition: Pipeline = {
@@ -82,17 +52,13 @@ test('pipeline arrays and versions remain snapshots after host definitions chang
 
 test('pipeline snapshots inherited getters once and allows class state', () => {
   const first = (r: Raster) => r;
-  const reads = { version: 0, serveStale: 0, steps: 0, beforeSteps: 0 };
+  const reads = { version: 0, steps: 0, beforeSteps: 0 };
   class Preset implements Pipeline {
     release = 'v1';
     readonly transforms = [first];
     get version() {
       reads.version++;
       return this.release;
-    }
-    get serveStale() {
-      reads.serveStale++;
-      return false;
     }
     get steps() {
       reads.steps++;
@@ -109,13 +75,11 @@ test('pipeline snapshots inherited getters once and allows class state', () => {
   preset.transforms.length = 0;
   assert.deepEqual(reads, {
     version: 1,
-    serveStale: 1,
     steps: 1,
     beforeSteps: 1,
   });
   assert.deepEqual(snapshot, {
     version: 'v1',
-    serveStale: false,
     steps: [first],
     beforeSteps: [first],
   });
@@ -157,9 +121,6 @@ test('class pipeline getters govern cached previews and regeneration', async () 
     get version() {
       return this.release;
     }
-    get serveStale() {
-      return false;
-    }
   }
   const world = await profileWorld({
     body,
@@ -168,7 +129,6 @@ test('class pipeline getters govern cached previews and regeneration', async () 
         mode: 'inside',
         width: 32,
         formats: ['webp'],
-        stale: 'same-source-and-pipeline',
       },
     },
     pipelines: { default: new Preset('v1', (r) => r) },
@@ -194,7 +154,7 @@ test('class pipeline getters govern cached previews and regeneration', async () 
 });
 
 test('plain pipelines reject unknown options, including misspelled steps', () => {
-  for (const key of ['beforeStep', 'step', 'serveStalee', 'versoin']) {
+  for (const key of ['beforeStep', 'step', 'serveStale', 'versoin']) {
     const input = { [key]: [] } as unknown as Pipeline;
     assert.throws(
       () => new PipelineRegistry({ private: input }),

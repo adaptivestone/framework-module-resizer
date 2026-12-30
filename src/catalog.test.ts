@@ -122,28 +122,25 @@ test('malformed payloads cannot be treated as retired profiles', () => {
   }
 });
 
-test('fresh wins over stale in either order, later rows of the same class win', () => {
+test('the last fresh row of an identity wins, in any order', () => {
   const newer = {
     ...row,
     storageRef: 'newer',
     identity: 'wrong:stored:identity',
   };
-  const stale = { ...row, encodeSig: 'previous quality' };
+  const older = { ...row, encodeSig: 'previous quality' };
   for (const previews of [
-    [stale, row, newer],
-    [row, newer, stale],
+    [older, row, newer],
+    [row, newer, older],
   ]) {
-    const result = catalog.splitStored({ original, previews }, scope);
-    assert.equal(result.fresh.get(id), newer);
-    assert.equal(result.stale.size, 0);
+    assert.deepEqual(
+      [...catalog.freshRows({ original, previews }, scope)],
+      [[id, newer]],
+    );
   }
-  assert.equal(
-    catalog.splitStored({ original, previews: [stale] }, scope).stale.get(id),
-    stale,
-  );
 });
 
-test('old source, changed recipe, invalid scope or malformed rows are never stale candidates', () => {
+test('a row of an old source, another recipe or scope, or a malformed one, is not fresh', () => {
   for (const change of [
     { sourceRevision: undefined },
     { origin: 'different' },
@@ -154,17 +151,18 @@ test('old source, changed recipe, invalid scope or malformed rows are never stal
     { resizer: 'other' },
     { contentType: 'image/svg+xml' },
     { storageRef: null },
+    { encodeSig: 'previous quality' },
     { encodeSig: undefined },
     { encodeSig: 42 },
     { contentType: 42 },
     { format: 'svg' },
     { sizeKey: null },
   ]) {
-    const result = catalog.splitStored(
+    const fresh = catalog.freshRows(
       { original, previews: [{ ...row, ...change } as Preview] },
       scope,
     );
-    assert.equal(result.fresh.size + result.stale.size, 0);
+    assert.equal(fresh.size, 0);
   }
 });
 
@@ -201,7 +199,7 @@ test('unchanged 0.6.1 cover and inside profiles reuse rows and accept queued rec
     );
     const saved = { ...row, profileStamp, encodeSig: recipe };
     const media = { original, previews: [saved] };
-    assert.equal(next.splitStored(media, scope).fresh.get(id), saved);
+    assert.equal(next.freshRows(media, scope).get(id), saved);
     const { requested } = next.taskVariants(media, scope, [
       { ...request, recipe },
     ]);

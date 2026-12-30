@@ -54,7 +54,6 @@ interface Cell {
   scope: PreviewScope;
   variant: CompiledVariant;
   fresh?: Preview;
-  stale?: Preview;
 }
 
 /** A hydrated Mongoose document holds a `Double` path as an object. */
@@ -113,25 +112,19 @@ export class ProfileOperations {
 
   #plan(media: MediaLike, selected: readonly CompiledProfile[]): Cell[] {
     const { catalog, name } = this.#deps;
-    const byPipeline = new Map<string, ReturnType<Catalog['splitStored']>>();
+    const byPipeline = new Map<string, Map<string, Preview>>();
     return selected.flatMap((profile) => {
       const scope = { resizer: name, pipeline: profile.pipeline };
       let rows = byPipeline.get(scope.pipeline);
       if (!rows) {
-        rows = catalog.splitStored(media, scope);
+        rows = catalog.freshRows(media, scope);
         byPipeline.set(scope.pipeline, rows);
       }
-      return profile.variants.map((variant) => {
-        const identity = catalog.identity(scope, variant);
-        const fresh = rows.fresh.get(identity);
-        const stale = rows.stale.get(identity);
-        return {
-          scope,
-          variant,
-          fresh,
-          stale: profile.allowStale ? stale : undefined,
-        };
-      });
+      return profile.variants.map((variant) => ({
+        scope,
+        variant,
+        fresh: rows.get(catalog.identity(scope, variant)),
+      }));
     });
   }
 
@@ -158,7 +151,7 @@ export class ProfileOperations {
               : 'projection',
         };
       }
-      const row = cell.fresh ?? cell.stale;
+      const row = cell.fresh;
       if (!row) {
         return { ...key, status: 'missing' };
       }
@@ -169,7 +162,7 @@ export class ProfileOperations {
         }
         return {
           ...key,
-          status: cell.fresh ? 'ready' : 'stale',
+          status: 'ready',
           url,
           contentType: row.contentType,
           width: numberOf(row.actualWidth),
@@ -188,7 +181,7 @@ export class ProfileOperations {
         return { ...key, status: 'unavailable', reason: 'url' };
       }
     });
-    const counts = { ready: 0, stale: 0, missing: 0, unavailable: 0 };
+    const counts = { ready: 0, missing: 0, unavailable: 0 };
     for (const entry of result) {
       counts[entry.status]++;
     }
@@ -198,7 +191,7 @@ export class ProfileOperations {
       {
         outcome: counts.unavailable
           ? 'failed'
-          : counts.missing || counts.stale
+          : counts.missing
             ? 'suppressed'
             : 'ready',
       },

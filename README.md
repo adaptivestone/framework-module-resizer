@@ -122,7 +122,6 @@ A profile is a named preview. All profiles are in code, and a request only picks
 | `upscale` | `false` | Allow a preview larger than its source |
 | `formats` | `['webp']` | One preview per format, best first. Each needs an [`encode.formats`](#config-reference) entry |
 | `pipeline` | `'default'` | The [pipeline](#config-reference) that makes it |
-| `stale` | `'never'` | `'same-source-and-pipeline'`: after a change of encoder quality, serve the old preview until the new one is ready |
 
 A name has letters, digits, `_` and `-`. Both modes keep the proportions. A 100×60 source in an 80×80 box gives 60×60 with `cover` and 80×48 with `inside`. With `width: 620` alone it stays 100×60, or becomes 620×372 with `upscale: true`.
 
@@ -139,7 +138,7 @@ A name has letters, digits, `_` and `-`. Both modes keep the proportions. A 100�
 
 | `status` | Other fields | Meaning |
 |---|---|---|
-| `ready`, `stale` | `url`, `contentType`, `width?`, `height?` | Show it. `stale` comes only when the profile allows it |
+| `ready` | `url`, `contentType`, `width?`, `height?` | Show it |
 | `missing` | | Not made yet |
 | `unavailable` | `reason` | `no-original`: the document has no original. `projection`: the query left out a field. `url`: the storage gave no URL |
 
@@ -148,7 +147,7 @@ Build the response for your client from these rows:
 ```ts
 const images = resizer
   .read(file, ['card', 'gallery'])
-  .filter((row) => 'url' in row) // 'ready' or 'stale'
+  .filter((row) => row.status === 'ready')
   .map(({ profile, format, url, width, height }) => ({ profile, format, url, width, height }));
 ```
 
@@ -385,7 +384,6 @@ export const pipelines = { listing: { version: '1', steps: [watermark] } };
 | `steps` | Run for each preview, after the resize and before the encode. Second argument: `{ variant, media, source, signal }` |
 | `beforeSteps` | Run once per task on the decoded image, before any resize. Second argument: `{ media, source, scale, signal }` |
 | `version` | A string. Change it when the output of a step changes, and the previews are made again |
-| `serveStale` | `false`: never serve an old preview of this pipeline. Set it when a step hides something |
 
 - A step gets and returns a `Raster`: `{ data, info }`, one frame of 8-bit sRGB pixels. Use `rasterToSharp()` and `sharpToRaster()`, never `sharp(raster.data)`.
 - Put a watermark in `steps`: in `beforeSteps` it shrinks with the picture. Fit it on both sides, because Sharp refuses an overlay larger than the preview.
@@ -743,7 +741,7 @@ A crash can leave a file that no document names. To remove such files, list the 
 
 When a pipeline hides something, such as a face or a number plate, and you change it:
 
-1. Set `serveStale: false` and a new `version` on the pipeline. Deploy it to the workers, then to the API.
+1. Set a new `version` on the pipeline. Deploy it to the workers, then to the API.
 2. For each media call `await resizer.revoke({ mediaId, pipeline })`, then `await resizer.ensure(mediaId, names)`.
 3. Purge the CDN.
 
@@ -839,7 +837,7 @@ Each Resizer logs one `info` line per minute in which something happened, and on
 resize: Resizer 'default' over 60 s: reads 1200 (ready 1150, suppressed 38, failed 12), uploads 25 (31457280 bytes), variants 75 (5242880 bytes), claims 12 (average wait 840 ms)
 ```
 
-`suppressed` reads had a missing or stale preview, `failed` reads an unavailable one. To turn the lines off pass `metrics: new NoopMetrics()`. To change them pass `metrics: new LogMetrics(logger, { summaryIntervalMs: 300000, debug: true })`. Both classes are in `…/drivers.js`. A short script can call `await resizer.metrics.flush?.()` before it ends.
+`suppressed` reads had a missing preview, `failed` reads an unavailable one. To turn the lines off pass `metrics: new NoopMetrics()`. To change them pass `metrics: new LogMetrics(logger, { summaryIntervalMs: 300000, debug: true })`. Both classes are in `…/drivers.js`. A short script can call `await resizer.metrics.flush?.()` before it ends.
 
 ### Your own metrics sink
 

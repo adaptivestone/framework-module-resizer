@@ -3,12 +3,7 @@ import type { Pipeline } from './contracts/pipeline.ts';
 import { ResizeConfigError } from './errors.ts';
 
 const EMPTY_PIPELINE: Pipeline = Object.freeze({});
-const PIPELINE_FIELDS = new Set([
-  'version',
-  'serveStale',
-  'steps',
-  'beforeSteps',
-]);
+const PIPELINE_FIELDS = new Set(['version', 'steps', 'beforeSteps']);
 
 export class PipelineRegistry {
   readonly #pipelines = new Map<string, Pipeline>();
@@ -44,12 +39,9 @@ export class PipelineRegistry {
       }
       // Read each option once, including inherited getters, before validating and
       // freezing the snapshot. Spreading the instance would omit prototype getters.
-      const { version, serveStale, steps, beforeSteps } = pipeline;
+      const { version, steps, beforeSteps } = pipeline;
       if (version !== undefined && typeof version !== 'string') {
         invalid('version must be a string');
-      }
-      if (serveStale !== undefined && typeof serveStale !== 'boolean') {
-        invalid('`serveStale` must be a boolean');
       }
       const snapshotSteps = <T>(
         list: T[] | undefined,
@@ -70,7 +62,6 @@ export class PipelineRegistry {
       };
       const copy: Pipeline = {
         ...(version === undefined ? {} : { version }),
-        ...(serveStale === undefined ? {} : { serveStale }),
         ...(steps === undefined
           ? {}
           : { steps: snapshotSteps(steps, 'steps') }),
