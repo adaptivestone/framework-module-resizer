@@ -370,13 +370,21 @@ test('a failed decode takes only its own previews down, in any order of the requ
 });
 
 test('when every decode of a task fails, it is retried if one of them can succeed later', async () => {
-  for (const damaged of [1, FRAMES]) {
+  for (const [damaged, stopped] of [
+    [1, false],
+    [FRAMES, false],
+    [1, true], // the worker stops during the last decode, the one of the still
+  ] as const) {
+    const stop = new AbortController();
     class Failing extends SharpDecoder {
       override async render(
         _bytes: Buffer,
         _box: DecodeBox,
         { frames }: RenderOptions,
       ): Promise<Raster> {
+        if (stopped && frames === 1) {
+          stop.abort();
+        }
         throw frames === damaged
           ? new ResizeMediaError('damaged', {
               code: 'RESIZE_SOURCE_DAMAGED',
@@ -402,9 +410,10 @@ test('when every decode of a task fails, it is retried if one of them can succee
     await world.images.ensure('m', names, { mode: 'queue' });
     const task = await queue.claim('default', 60_000);
     assert.ok(task);
-    await assert.rejects(processorOf(world.images).processTask(task), {
-      retryable: true,
-    });
+    await assert.rejects(
+      processorOf(world.images).processTask(task, { signal: stop.signal }),
+      { retryable: true },
+    );
     // Each preview names its own failure.
     const failures = [
       ['failed', 'RESIZE_SOURCE_DAMAGED', false],

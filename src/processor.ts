@@ -1354,11 +1354,12 @@ export class Processor {
       try {
         raster = await decode(source, passes[0]);
       } catch (err) {
-        // The memory limit splits the outputs by the request, so each decode fails for itself.
+        // The memory limit splits the outputs by the request, so each decode fails for itself. A
+        // stopped decode did not fail: the task goes back to the queue.
         if (
           (passes.length < 2 && failures.size === 0) ||
           memoryLimit === Number.POSITIVE_INFINITY ||
-          signal?.aborted
+          (signal?.aborted && !notRetryable(err))
         ) {
           throw err;
         }
