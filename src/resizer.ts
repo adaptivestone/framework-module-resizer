@@ -284,7 +284,7 @@ export class Resizer<Name extends string = string> {
       });
     }
     // The same for a removed option.
-    for (const option of ['engine', 'decoders', 'metrics']) {
+    for (const option of ['engine', 'decoders', 'metrics', 'events']) {
       if (Object.hasOwn(opts, option)) {
         throw new ResizeConfigError(
           `resize: the \`${option}\` option was removed — see UPGRADING.md`,

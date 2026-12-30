@@ -163,7 +163,7 @@ test('a config object and one call: a storage driver registered by name and the 
 });
 
 test('a removed option is refused, not ignored', () => {
-  for (const option of ['engine', 'decoders', 'metrics']) {
+  for (const option of ['engine', 'decoders', 'metrics', 'events']) {
     assert.throws(
       () =>
         buildLazyResizer(

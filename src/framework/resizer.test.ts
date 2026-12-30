@@ -252,7 +252,7 @@ describe('flushAtShutdown', () => {
 
 test('FrameworkResizer refuses a removed option', () => {
   installApp();
-  for (const option of ['engine', 'decoders', 'metrics']) {
+  for (const option of ['engine', 'decoders', 'metrics', 'events']) {
     assert.throws(
       () => new FrameworkResizer({ storage, [option]: {} }),
       configError(

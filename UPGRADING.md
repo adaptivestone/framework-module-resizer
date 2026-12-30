@@ -64,9 +64,9 @@ for (const entry of resizer.read(file, ['card', 'gallery'])) {
 const picture = { id: String(file.id), sizes }; // was formatPictureUrls(view, { id })
 ```
 
-**If you listen to `resize:<hook>` on the app event bus**, or pass the `events` option, register a
-hook. Search your code for `resize:`, with the colon: an old listener fails nowhere, it is only
-never called. The module waits for hooks, so keep them short:
+**If you listen to `resize:<hook>` on the app event bus**, or pass the `events` option, which is now
+refused, register a hook. Search your code for `resize:`, with the colon: an old listener fails
+nowhere, it is only never called. The module waits for hooks, so keep them short:
 
 ```ts
 // before: app.events.on('resize:onPreviewGenerated', onPreview);
