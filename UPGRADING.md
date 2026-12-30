@@ -89,8 +89,8 @@ other. With SQS, give every entry the same `region` and `endpoint`.
 
 **If your code checks error codes**, search it for the removed ones in the
 [changelog](./CHANGELOG.md#090). A missing AWS package is now `RESIZE_PEER_MISSING`, not
-`ERR_MODULE_NOT_FOUND`. In place of `instanceof ResizeGenerateError`, check for the code
-`RESIZE_WORKER_INCOMPLETE`.
+`ERR_MODULE_NOT_FOUND`. The class `ResizeGenerateError` is gone: check for the code
+`RESIZE_WORKER_INCOMPLETE`, and throw a `ResizeError` where your code created one.
 
 **If you render animations** (`animated: true`), check the memory of each process that renders. It
 holds the frames at the size of the original, even for a small preview: up to 200 MB of raw pixels
@@ -98,6 +98,8 @@ per task at the default `limits.sourcePixels`. That limit now counts one frame a
 animations are accepted. `limits.previewMemoryBytes` refuses a preview that needs too much.
 
 **If you use SQS**, keep `leaseMs` and `retryBackoffMs.max` at or below 43,200,000 ms (12 hours).
+Workers that serve different Resizers need queues of their own: a worker no longer gives back a task
+of a Resizer that it does not serve. The task fails there, and can end up dead.
 
 **If you wrote your own driver or schema**
 
