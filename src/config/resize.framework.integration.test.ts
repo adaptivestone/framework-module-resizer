@@ -48,7 +48,7 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
   // The host supplies only overrides. Loading the config needs no built runtime import.
   await loadScaffold(
     [],
-    '{ upload: { maxBytes: 1234 }, worker: { enabled: true } }',
+    '{ upload: { maxBytes: 1234 }, worker: { sharpConcurrency: 2 } }',
   );
   const resolved = getResizeConfig();
   assert.equal(resolved.image.upload.maxBytes, 1234);
@@ -64,24 +64,9 @@ test('the Framework loads the scaffold bridge and merges the environment overrid
   assert.equal(resolved.queue, undefined); // The default lane is chosen by the factory.
   const processConfig = getProcessConfig();
   assert.deepEqual(processConfig.worker, {
-    enabled: true,
-    sharpConcurrency: 1,
+    sharpConcurrency: 2,
     sharpCache: false,
   });
   assert.deepEqual([...processConfig.queues.keys()], ['default']);
   assert.equal(processConfig.queues.get('default')?.section.driver, 'database');
-});
-
-test('an inline scaffold switches the worker on from an environment file that sets only worker.enabled', async () => {
-  // The inline config has no worker section: the override's one key merges into nothing, and
-  // the missing keys come from defaultWorkerOptions.
-  await loadScaffold(['--inline'], '{ worker: { enabled: true } }');
-  const processConfig = getProcessConfig();
-  assert.deepEqual(processConfig.worker, {
-    enabled: true,
-    sharpConcurrency: 1,
-    sharpCache: false,
-  });
-  assert.equal(processConfig.queues.size, 0);
-  assert.equal(getResizeConfig().queue, false);
 });

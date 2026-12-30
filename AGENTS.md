@@ -64,7 +64,6 @@ Readers get only stored previews, never the original.
      storage: { driver: 's3', bucketPublic: 'app-previews', bucketPrivate: 'app-originals' },
      queue: 'default', // a key of `queues`, or false to render inline only
      queues: { default: { driver: 'database' } }, // or { driver: 'sqs', queueUrl }
-     worker: { enabled: true },
    } satisfies FrameworkResizeConfig;
    ```
 
@@ -286,5 +285,5 @@ them, so keep them short.
 | `RESIZE_SOURCE_DAMAGED` | the file is broken: replace the original. `upload.verify: 'decode'` finds this at upload |
 | `unavailable`, reason `no-original` | save the whole `original`, and check step 5 |
 | `unavailable`, reason `projection` | select `...resizeMediaPaths`, and check that `original.sourceRevision` is stored |
-| previews never appear, tasks stay `pending` | start a worker for that queue, with `worker.enabled: true` |
+| previews never appear, tasks stay `pending` | start a worker for that queue |
 | a log line says `task … is dead` | fix the cause in the line. The media can be queued again after 10 minutes (`coordination.cooldownMs`) |

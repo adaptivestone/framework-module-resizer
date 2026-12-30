@@ -315,7 +315,6 @@ export interface CoordinationOptions {
 
 // The framework worker command's settings (`worker` in src/config/resize.ts).
 export interface FrameworkWorkerConfig {
-  enabled: boolean; // default false — permits `npm run cli ResizeWorker` to run
   sharpConcurrency: number; // default 1 — sharp.concurrency()
   sharpCache: boolean; // default false — sharp.cache()
   // No default (no deadline); 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a

@@ -98,7 +98,6 @@ const src = resizer.url(fresh, 'card'); // '/media/….webp'
 
    ```ts
    queues: { default: { driver: 'database' } },
-   worker: { enabled: true },
    ```
 
 3. Create the indexes of the `ResizeTask` model in a migration: `await this.app.getModel('ResizeTask').createIndexes()`. The module never creates an index, and the worker does not start without them.
@@ -437,11 +436,10 @@ An entry of `queues`:
 
 Times are at most `2147483647` ms. On SQS `leaseMs` and `retryBackoffMs.max` are at most `43200000` (12 h).
 
-`worker`:
+`worker` (all optional, read by `npm run cli ResizeWorker`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | Allows `npm run cli ResizeWorker` to run. It starts nothing in the API |
 | `sharpConcurrency` | `1` | Threads per Sharp operation |
 | `sharpCache` | `false` | Sharp's cache |
 | `stopGraceMs` | not set | 0 to `2147483647`. See [Stopping a worker](#stopping-a-worker) |
@@ -589,7 +587,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 
 | Symptom | Cause → fix |
 |---|---|
-| previews never appear | No worker runs, or `worker.enabled` is `false` in it (it logs a warning and exits) → start one |
+| previews never appear | No worker runs → start one |
 | tasks stay `pending` on one queue | No worker serves that queue → `npm run cli ResizeWorker -- --queue=<name>` |
 | `resize worker: no Resizer has a task queue` | There are no `queues`, or `queue` is `false` → set them, or run no worker |
 | `resize worker: task … is dead` | The line has the code and the cause → fix it. New tasks for that media wait for `coordination.cooldownMs`, 10 minutes by default |

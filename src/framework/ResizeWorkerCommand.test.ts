@@ -38,15 +38,14 @@ describe('ResizeWorker CLI contract', () => {
     test(`reads worker settings from src/config/resize.ts (args ${JSON.stringify(args)})`, async () => {
       const asked = installApp();
       const command = new ResizeWorker(undefined, undefined, args);
-      // worker.enabled is false in these settings: this process consumes nothing.
-      assert.equal(await command.run(), false);
+      await assert.rejects(command.run(), { code: 'RESIZE_NO_RESIZER' });
       assert.deepEqual(asked, ['resize']);
     });
   }
 
   test('run() resolves false for inline-only wiring', async () => {
     setAppInstance({
-      getConfig: () => makeResizeConfig({ worker: { enabled: true } }),
+      getConfig: () => makeResizeConfig(),
       getModel: () => ({}),
       logger: { info() {}, warn() {}, error() {} },
     } as never);
@@ -70,7 +69,7 @@ describe('ResizeWorker CLI contract', () => {
       resetResizerForTests();
       resetAppInstance();
       setAppInstance({
-        getConfig: () => makeResizeConfig({ worker: { enabled: true } }),
+        getConfig: () => makeResizeConfig(),
         getModel: () => ({}),
         logger: { info() {}, warn() {}, error() {} },
       } as never);

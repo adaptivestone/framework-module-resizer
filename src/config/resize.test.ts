@@ -248,7 +248,7 @@ describe('config split: core validation vs framework loading', () => {
     assert.equal(makeResizeConfig().upload.verify, 'none');
     assert.equal(
       makeResizeConfig({ upload: { maxBytes: 8 } }).upload.verify,
-      'none',
+      'decode',
     );
     const config = makeImageConfig();
     for (const verify of ['none', 'decode']) {
@@ -410,12 +410,12 @@ describe('config split: core validation vs framework loading', () => {
   test('resize.ts with only process-wide sections resolves without mediaModelName', () => {
     install({
       queues: { bulk: { driver: 'database' } },
-      worker: { ...defaultWorkerOptions, enabled: true },
+      worker: { stopGraceMs: 5000 },
       coordination: { cooldownMs: 1000 },
     });
     const resolved = getProcessConfig();
     assert.deepEqual([...resolved.queues.keys()], ['bulk']);
-    assert.equal(resolved.worker.enabled, true);
+    assert.equal(resolved.worker.stopGraceMs, 5000);
     assert.deepEqual(resolved.coordination, { cooldownMs: 1000 });
   });
 
@@ -450,29 +450,26 @@ describe('config split: core validation vs framework loading', () => {
   });
 
   test('a partial worker section fills from defaultWorkerOptions; a wrong type is RESIZE_CONFIG_INVALID', () => {
-    assert.deepEqual(
-      resolveProcessConfig({ worker: { enabled: true } }).worker,
-      {
-        enabled: true,
-        sharpConcurrency: 1,
-        sharpCache: false,
-      },
-    );
+    assert.deepEqual(resolveProcessConfig({ worker: {} }).worker, {
+      sharpConcurrency: 1,
+      sharpCache: false,
+    });
     assert.deepEqual(
       resolveProcessConfig({
         worker: { sharpConcurrency: 4, sharpCache: undefined },
       }).worker,
-      { enabled: false, sharpConcurrency: 4, sharpCache: false },
+      { sharpConcurrency: 4, sharpCache: false },
     );
     for (const [worker, key] of [
-      [{ enabled: 'yes' }, '`worker.enabled`'],
+      // Removed in 0.9.0.
+      [{ enabled: true }, '`worker.enabled`'],
       [{ sharpConcurrency: 0 }, '`worker.sharpConcurrency`'],
       [{ sharpConcurrency: 1.5 }, '`worker.sharpConcurrency`'],
       [{ sharpCache: 1 }, '`worker.sharpCache`'],
       [true, '`worker`'],
       // A misspelled key would otherwise keep its default silently.
       [{ sharpConcurency: 8 }, '`worker.sharpConcurency`'],
-      [{ enabled: true, extra: false }, '`worker.extra`'],
+      [{ sharpCache: true, extra: false }, '`worker.extra`'],
     ] as const) {
       assert.throws(
         () => resolveProcessConfig({ worker }),
@@ -516,7 +513,7 @@ describe('config split: core validation vs framework loading', () => {
   test('queues, worker or coordination in another file, or in an explicit config, is RESIZE_CONFIG_INVALID naming the key and the override', () => {
     for (const [key, value] of [
       ['queues', { default: { driver: 'database' } }],
-      ['worker', { enabled: true }],
+      ['worker', { sharpCache: true }],
       ['coordination', { cooldownMs: 1000 }],
     ] as const) {
       const raw = { ...makeResizeConfig(), [key]: value };
@@ -577,7 +574,6 @@ describe('config split: core validation vs framework loading', () => {
     const framework = await import('../framework/index.ts');
     assert.equal('defaultFrameworkResizeConfig' in framework, false);
     assert.deepEqual(framework.defaultWorkerOptions, {
-      enabled: false,
       sharpConcurrency: 1,
       sharpCache: false,
     });
@@ -602,18 +598,18 @@ describe('config split: core validation vs framework loading', () => {
   });
 
   test('sees app.updateConfig()-style changes to the same config object', () => {
-    const config = makeResizeConfig({ worker: { enabled: false } });
+    const config = makeResizeConfig({ worker: { sharpCache: false } });
     install(config);
     assert.equal(getResizeConfig().mediaModelName, 'File');
-    assert.equal(getProcessConfig().worker.enabled, false);
+    assert.equal(getProcessConfig().worker.sharpCache, false);
     // The framework's updateConfig() assigns into the cached object.
     Object.assign(config, {
       mediaModelName: 'Media',
-      worker: { ...config.worker, enabled: true },
+      worker: { sharpCache: true },
       queues: { default: { driver: 'database' } },
     });
     assert.equal(getResizeConfig().mediaModelName, 'Media');
-    assert.equal(getProcessConfig().worker.enabled, true);
+    assert.equal(getProcessConfig().worker.sharpCache, true);
     assert.deepEqual([...getProcessConfig().queues.keys()], ['default']);
   });
 

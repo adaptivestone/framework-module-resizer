@@ -97,7 +97,6 @@ function install(
     getConfig: (name: string) =>
       configs[name] ??
       makeResizeConfig({
-        worker: { enabled: true },
         queues: {
           default: { driver: 'database', ...timing },
           bulk: { driver: 'database', ...timing },
@@ -234,7 +233,6 @@ test('runResizeWorker discovers a config-wired profile Resizer and exits on SIGT
   const root = await mkdtemp(join(tmpdir(), 'resize-framework-profiles-'));
   install({
     resize: makeResizeConfig({
-      worker: { enabled: true },
       queues: { default: { driver: 'database', ...timing } },
       storage: {
         driver: 'local',
@@ -278,7 +276,6 @@ test('runResizeWorker discovers a config-wired profile Resizer and exits on SIGT
 test('named Framework config files share process queues while keeping their own media and recipes', async () => {
   install({
     resize: makeResizeConfig({
-      worker: { enabled: true },
       queues: { default: { driver: 'database', ...timing } },
     }),
     resizeListings: makeResizeConfig({
@@ -340,7 +337,6 @@ test('a named backend routed to a broker retains distinct compiled demand beside
   const broker = fakeQueueDriver();
   install({
     resize: makeResizeConfig({
-      worker: { enabled: true },
       queues: {
         default: {
           driver: 'sqs',

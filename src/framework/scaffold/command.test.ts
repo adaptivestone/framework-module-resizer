@@ -116,7 +116,7 @@ describe('runScaffold — default run', () => {
       /^ {2}queue:/m,
       'the default queue is implicit',
     );
-    assert.match(config, /^ {2}worker: \{ enabled: false \},$/m);
+    assert.doesNotMatch(config, /worker:/);
     assert.match(config, /Create ResizeTask indexes through a migration/);
   });
 
@@ -136,7 +136,6 @@ describe('runScaffold — default run', () => {
           process.env.RESIZE_PUBLIC_BASE_URL || 'http://localhost:3300/media',
       },
       queues: { default: { driver: 'database' } },
-      worker: { enabled: false },
     });
   });
 });
@@ -795,11 +794,7 @@ describe('runScaffold — local storage', () => {
     );
     assert.doesNotMatch(out, /was kept/);
     assert.match(out, /'sqs'/);
-    assert.match(
-      out,
-      /worker: \{ enabled: true \} in src\/config\/resize\.ts or an environment file/,
-    );
-    assert.match(out, /for the worker to run/);
+    assert.match(out, /npm run cli ResizeWorker/);
     assert.match(out, /Serve local files/);
     assert.match(out, /never var\/ itself/);
     assert.match(
@@ -875,7 +870,7 @@ describe('scaffolded ResizeWorker command', () => {
     const flags = globalThis as { resizeSiteLoaded?: boolean };
     let loadedWhenWorkerStarted: boolean | undefined;
     setAppInstance({
-      // runResizeWorker reads the config first; worker.enabled is false, so it returns there.
+      // runResizeWorker reads the config first, and stops: no Resizer is registered here.
       getConfig: () => {
         loadedWhenWorkerStarted = flags.resizeSiteLoaded;
         return { ...defaultResizeConfig, mediaModelName: 'File' };
@@ -887,7 +882,9 @@ describe('scaffolded ResizeWorker command', () => {
       const { default: Command } = await import(
         pathToFileURL(join(root, COMMAND)).href
       );
-      assert.equal(await new Command({}, {}, {}).run(), false);
+      await assert.rejects(new Command({}, {}, {}).run(), {
+        code: 'RESIZE_NO_RESIZER',
+      });
       assert.equal(loadedWhenWorkerStarted, true);
     } finally {
       delete flags.resizeSiteLoaded;

@@ -234,7 +234,7 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
   }
   if (!isRecord(value)) {
     throw invalidConfig(
-      `\`worker\` in ${where} must be an object: { enabled, sharpConcurrency, sharpCache, stopGraceMs }`,
+      `\`worker\` in ${where} must be an object: { sharpConcurrency, sharpCache, stopGraceMs }`,
     );
   }
   // A misspelled key would otherwise leave its setting at the default without a word.
@@ -251,9 +251,6 @@ function resolveWorker(value: unknown, where: string): FrameworkWorkerConfig {
     if (value[key] !== undefined) {
       worker[key] = value[key];
     }
-  }
-  if (typeof worker.enabled !== 'boolean') {
-    throw invalidConfig(`\`worker.enabled\` in ${where} must be a boolean`);
   }
   if (!isPositiveSafeInteger(worker.sharpConcurrency)) {
     throw invalidConfig(

@@ -15,7 +15,6 @@ import {
 } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import type { FrameworkWorkerConfig } from '../types.d.ts';
-import { defaultWorkerOptions } from './defaults.ts';
 import { FrameworkResizer } from './resizer.ts';
 import { runResizeWorker } from './worker.ts';
 
@@ -23,29 +22,22 @@ const profiles = {
   thumb: { mode: 'inside' as const, width: 8, formats: ['webp'] },
 };
 
-const DISABLED =
-  'resize worker disabled — this process consumes no tasks; set worker: { enabled: true } in src/config/resize.ts (or its resize.<NODE_ENV>.ts override) to run it';
-
-const installApp = (
-  enabled: boolean,
-  worker: Partial<FrameworkWorkerConfig> = {},
-) => {
-  const warns: string[] = [];
+const installApp = (worker?: Partial<FrameworkWorkerConfig>) => {
   const errors: string[] = [];
   setAppInstance({
     getConfig: () => ({
       ...defaultResizeConfig,
       mediaModelName: 'File',
-      worker: { ...defaultWorkerOptions, enabled, ...worker },
+      ...(worker ? { worker } : {}),
     }),
     getModel: () => undefined,
     logger: {
       info() {},
-      warn: (m: string) => warns.push(m),
+      warn() {},
       error: (m: string) => errors.push(m),
     },
   } as never);
-  return { warns, errors };
+  return { errors };
 };
 
 const stubStorage = {
@@ -62,16 +54,10 @@ describe('runResizeWorker', () => {
     resetAppInstance();
   });
 
-  test('returns false without starting when worker.enabled is false, and says so at warn', async () => {
-    const { warns } = installApp(false);
-    assert.equal(await runResizeWorker(), false);
-    assert.deepEqual(warns, [DISABLED]);
-  });
-
   test('runResizeWorker resolves true after a run', {
     timeout: 10_000,
   }, async () => {
-    installApp(true);
+    installApp();
     const { tasks } = observedQueue(sigtermOnceClaimed(['default']));
     new FrameworkResizer({
       profiles,
@@ -84,7 +70,7 @@ describe('runResizeWorker', () => {
   });
 
   test('runResizeWorker resolves false for inline-only wiring', async () => {
-    const { errors } = installApp(true);
+    const { errors } = installApp();
     new FrameworkResizer({
       profiles,
       storage: stubStorage,
@@ -97,47 +83,33 @@ describe('runResizeWorker', () => {
   });
 
   test('the worker reads worker from resize.ts, whatever file its Resizers read', async () => {
-    const warns: string[] = [];
     const asked: string[] = [];
     setAppInstance({
       getConfig: (name: string) => {
         asked.push(name);
         return name === 'resize'
-          ? { worker: { enabled: false } }
-          : // Never read: a Resizer's own file holds no worker section.
-            makeResizeConfig({ worker: { enabled: true } });
+          ? { worker: { sharpConcurrency: 0 } }
+          : makeResizeConfig();
       },
       getModel: () => undefined,
-      logger: { info() {}, warn: (m: string) => warns.push(m), error() {} },
+      logger: { info() {}, warn() {}, error() {} },
     } as never);
     new FrameworkResizer({
       profiles,
       name: 'listings',
       configName: 'resizeListings',
     });
-    assert.equal(await runResizeWorker(), false);
+    await assert.rejects(runResizeWorker(), {
+      code: 'RESIZE_CONFIG_INVALID',
+      message: /`worker\.sharpConcurrency` in src\/config\/resize\.ts/,
+    });
     assert.deepEqual(asked, ['resize']);
-    assert.deepEqual(warns, [DISABLED]);
-  });
-
-  test('a disabled worker logs that it is disabled, even beside a queue driver no Resizer registers', async () => {
-    const warns: string[] = [];
-    setAppInstance({
-      getConfig: () => ({
-        worker: { enabled: false },
-        queues: { default: { driver: 'redis' } },
-      }),
-      getModel: () => undefined,
-      logger: { info() {}, warn: (m: string) => warns.push(m), error() {} },
-    } as never);
-    assert.equal(await runResizeWorker(), false);
-    assert.deepEqual(warns, [DISABLED]);
   });
 
   test('runResizeWorker passes a queue list to runWorker', {
     timeout: 10_000,
   }, async () => {
-    installApp(true);
+    installApp();
     const queues = ['default', 'bulk'];
     const { tasks, claimedQueues } = observedQueue(sigtermOnceClaimed(queues));
     new FrameworkResizer({
@@ -154,7 +126,7 @@ describe('runResizeWorker', () => {
   test('runResizeWorker passes worker.stopGraceMs: a claim that never answers ends the run at the deadline', {
     timeout: 10_000,
   }, async () => {
-    installApp(true, { stopGraceMs: 100 });
+    installApp({ stopGraceMs: 100 });
     const tasks = new MemoryTaskQueue({ timing: { idlePollMs: 1 } });
     tasks.claim = () => {
       process.emit('SIGTERM');
@@ -173,7 +145,7 @@ describe('runResizeWorker', () => {
   });
 
   test('names the command fix when the worker process built no Resizer', async () => {
-    installApp(true);
+    installApp();
     await assert.rejects(
       runResizeWorker(),
       (err: Error & { code?: string }) => {

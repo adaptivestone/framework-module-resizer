@@ -1247,7 +1247,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
-      worker: { enabled: 'yes' } as never,
+      worker: { sharpConcurrency: 0 },
     }),
   });
   const red = await sharp({

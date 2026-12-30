@@ -294,8 +294,7 @@ ${NEXT_COMMON}
      ${configWritten ? QUEUE_WRITTEN : QUEUE_KEPT}
   5. Import src/resizer.ts and call await resizer.verify() after server.init(). The worker imports it too.
      Read resizer.url(file, 'card'); await resizer.ensure(String(file.id), 'card') requests generation.
-  6. Set worker.enabled for the worker to run (worker: { enabled: true } in src/config/resize.ts or an environment file),
-     then: npm run cli ResizeWorker`;
+  6. Run the worker as its own process: npm run cli ResizeWorker`;
 
 const USAGE = `resize-scaffold — vendor the resize module's integration files into a host project.
 
@@ -306,7 +305,7 @@ Emits (into process.cwd(), or --out <dir>):
   src/resizer.ts            construction site — new FrameworkResizer({ profiles })
   src/models/ResizeTask.ts  thin shim: class ResizeTask extends ResizeTaskModel {}
   src/commands/ResizeWorker.ts  imports src/resizer.ts and re-exports the module's worker command
-  src/config/resize.ts      media model, local storage, \`queues\` and \`worker\` (worker.enabled)
+  src/config/resize.ts      media model, local storage and \`queues\`
   .gitignore                adds /var/ in the run that writes the config (append-only)
 
 Options:

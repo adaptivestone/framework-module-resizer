@@ -51,7 +51,7 @@ const { queues: _queues, ...ownFile } = file;
 
 export const processFile = {
   ...file,
-  worker: { enabled: true },
+  worker: { sharpConcurrency: 2 },
   coordination: { cooldownMs: 1000 },
 } satisfies FrameworkResizeConfig;
 

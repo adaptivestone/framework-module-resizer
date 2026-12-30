@@ -13,7 +13,7 @@
 // through logNeverThrow, so a logger that throws never stops it.
 // The work itself is the Resizer's Processor (src/processor.ts).
 // Framework hosts start it through `runResizeWorker()` (src/framework/worker.ts), which adds the
-// `worker.enabled` switch, process signals and the app logger.
+// process signals and the app logger.
 // `prepareServing()` checks and builds the wiring before `runWorker()` starts its loops.
 import { inspect } from 'node:util';
 import sharp from 'sharp';

@@ -307,13 +307,12 @@ import ResizeTaskModel from '@adaptivestone/framework-module-resize/framework/Re
 class ResizeTask extends ResizeTaskModel {}
 void ResizeTask;
 
-// The scaffolded config with its worker switched on must stay a complete config.
+// The scaffolded config must stay a complete config.
 const hostConfig = {
   mediaModelName: 'File',
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   queue: 'default',
   queues: { default: { driver: 'database' } },
-  worker: { ...defaultWorkerOptions, enabled: true },
 } satisfies FrameworkResizeConfig;
 // A second Resizer's own file: its queue is a name defined in resize.ts.
 const listingsConfig = {
@@ -331,11 +330,11 @@ const productionConfig = {
 // A resize.ts with only the process-wide sections (no default Resizer).
 const processOnlyConfig = {
   queues: { bulk: { driver: 'database' } },
-  worker: { ...defaultWorkerOptions, enabled: true },
+  worker: { ...defaultWorkerOptions, sharpConcurrency: 2 },
 } satisfies Partial<FrameworkResizeConfig>;
-// An environment file that only switches the worker on: the other keys take their defaults.
+// An environment file with one worker key: the other keys take their defaults.
 const workerOnlyConfig = {
-  worker: { enabled: true },
+  worker: { stopGraceMs: 5000 },
 } satisfies Partial<FrameworkResizeConfig>;
 const bulkQueue: QueueConfig = { driver: 'database', leaseMs: 120_000 };
 // The scaffolded construction site (never called here: it would register a Resizer).
