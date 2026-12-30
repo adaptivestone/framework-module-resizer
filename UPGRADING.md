@@ -73,9 +73,23 @@ never called. The module waits for hooks, so keep them short:
 resizer.hook('onPreviewGenerated', onPreview);
 ```
 
-**If your code checks error codes**, remove `RESIZE_ENQUEUE_VARIANT_CONFLICT`,
-`RESIZE_ENQUEUE_CONFIRM_FAILED` and `RESIZE_CONFIG_REMOVED_KEY`. The metric `resize.preview.stale` is
-gone too.
+**If you pass `engine`, `decoders` or `metrics`**, remove the option. Each is refused with
+`RESIZE_CONFIG_INVALID`.
+
+- `engine`: Sharp resizes and encodes. Change pixels in a pipeline step.
+  Previews of an engine whose `id` was not `sharp` are made again.
+- `decoders`: convert HEIC, PDF and similar files before the upload, and replace the originals that
+  are already stored in such a format. A step can type its source as
+  `Parameters<BeforeStep>[1]['source']`.
+- `metrics`: feed your backend from the [hooks](./README.md#hooks). To silence the log lines, pass a
+  `logger` whose `info` does nothing.
+
+**If your `queues` use both drivers**, choose one, and let the old workers finish the tasks of the
+other. With SQS, give every entry the same `region` and `endpoint`.
+
+**If your code checks error codes**, search it for the removed ones in the
+[changelog](./CHANGELOG.md#090). A missing AWS package is now `RESIZE_PEER_MISSING`, not
+`ERR_MODULE_NOT_FOUND`.
 
 **If you render animations** (`animated: true`), check the memory of each process that renders. It
 holds the frames at the size of the original, even for a small preview: up to 200 MB of raw pixels
@@ -86,6 +100,12 @@ animations are accepted. `limits.previewMemoryBytes` refuses a preview that need
 
 **If you wrote your own driver or schema**
 
+- `drivers` accepts only `storage`. Pass the other parts themselves: `tasks`, `media` and `locks`.
+- A function that builds a driver, and the `fromConfig` of a storage driver, must return the driver,
+  not a promise. Connect on the first call, and check the connection in the driver's `verify()`.
+- `RoutingTaskQueue`, `carrierOf` and `routeOf` are removed. One task queue serves every name:
+  `MongoTaskQueue` takes the names in `queues` and the timing from `getTiming(queue)`, and
+  `SqsTaskQueue` takes a URL or `{ queueUrl, deadLetterQueueUrl, waitTimeSeconds }` for each name.
 - Task queue: `findActive` is no longer called, and its type `EnqueueReceipt` is gone. A queue with
   `gatesByTask` must return the active task's variants from `add()`:
   `{ status: 'in-flight', taskId, previews }`. Without both, variants that are already queued are
@@ -96,6 +116,9 @@ animations are accepted. `limits.previewMemoryBytes` refuses a preview that need
 - MongoDB preview schema: declare `actualWidth` and `actualHeight`, if you have them, as numbers.
 - A pipeline or an S3 option given by a class getter is now read. If that adds a pipeline `version`,
   its previews are made again.
+
+**Optional.** `read()`, `url()` and `resizer.storage` need no `await resizer.ready()` before them any
+more. Keep `await resizer.verify()` at boot.
 
 **Optional.** New previews are sampled a little differently, because every profile of a pipeline now
 shares one size of the source. Stored ones stay. To remake them, change the pipeline's `version`. A
@@ -123,9 +146,9 @@ large profile can make the small ones of its pipeline slower: give it a pipeline
 4. Change `const rows = await resizer.ensure(…)` to `const { results } = await resizer.ensure(…)`, and
    `readAndQueue(…).demand` to `.results`. `ok` also means "accepted by the queue". `ready` means
    that every preview is stored.
-5. Update imports: driver contracts, storage types and metrics from `…/drivers.js`, raster helpers
-   and hook types from `…/pipeline.js`, error subclasses from `…/errors.js`, and
-   `resetResizerForTests` from `…/testing.js`. `ResizeError` stays in the main entry.
+5. Update imports: driver contracts and storage types from `…/drivers.js`, raster helpers and hook
+   types from `…/pipeline.js`, error subclasses from `…/errors.js`, and `resetResizerForTests` from
+   `…/testing.js`. `ResizeError` stays in the main entry.
 6. Replace a copied (`--eject`) task model with a subclass, and keep its file name:
 
 ```ts
@@ -240,7 +263,7 @@ Before `npm i`:
 | `leaseMs`, `idlePollMs`, `taskTimeoutMs` or `summaryIntervalMs` above 2147483647 | a lower value |
 | `limits.processingTimeoutSeconds` above 3600 | a lower value |
 | an empty `rootDir` or `privateRootDir` | `'.'` is the same folder |
-| `engine` or `decoders` in a config | pass them as options, in code |
+| `engine` or `decoders` in a config | nothing: both are removed in 0.9.0 |
 | a format this Sharp build cannot write, or `JPG` for `jpeg` | remove or rename it |
 
 After it:
@@ -259,7 +282,6 @@ async (r) => sharpToRaster(rasterToSharp(r).composite([{ input: logo, gravity: '
 - Damaged originals fail. Catch `ResizeError` in upload routes, or set `upload.verify: 'decode'`.
 - A hand-written schema with strict preview rows needs `sizeKey`, `format` and `contentType`
   (`String`) and `storageRef` (`Mixed`).
-- A host decoder needs `publicOriginals: true` to allow public originals.
 - Do not deploy the worker command with `worker.enabled: false`: it now exits 1.
 - Alert on `error` lines or on `is dead`. A failed variant is only a `warn`.
 - Add `/var/` to `.gitignore` if you use the scaffold's local storage: private originals are in

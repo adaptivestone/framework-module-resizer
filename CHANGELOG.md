@@ -20,18 +20,38 @@ never published: its changes are part of this release.
   Before, a misspelled key was ignored, so an upgrade can fail at boot.
 - The old names of removed settings have no message of their own any more. In a storage or queue
   section they are ignored, also `publicUrl` and `lockTtlMs`.
-- The codes `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_ENQUEUE_VARIANT_CONFLICT` and
-  `RESIZE_ENQUEUE_CONFIRM_FAILED` are removed.
-- The worker's `--config` flag, refused since 0.3.0, no longer exists.
-- Custom queues: `findActive` and its type `EnqueueReceipt` are removed from the `TaskQueue`
-  contract. When `add()` answers `in-flight`, its `taskId` and `previews` say which variants the
-  active task holds. A stopping worker no longer aborts a waiting `claim()`, so keep the wait short.
-- Custom media stores: the worker no longer reads rows back to check that the store kept them. Only
-  `MongoMediaStore` throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
-- An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
+- All `queues` use one driver, `'database'` or `'sqs'`, and every SQS entry has the same `region` and
+  `endpoint`. Before, each queue could have its own.
+- The options `engine`, `decoders` and `metrics` are removed, with `resizer.metrics` and their types.
+  Sharp reads and writes every image. The log lines stay, and the hooks can feed a metrics backend.
 - SQS: `leaseMs` and `retryBackoffMs.max` above 12 hours are refused.
+- A missing AWS package is `RESIZE_PEER_MISSING` from `verify()` and from the first call that needs
+  it. Before, the import of `…/drivers/s3.js` or `…/drivers/sqs.js` failed.
+- The worker's `--config` flag, refused since 0.3.0, no longer exists.
+- `resizer.hasPipeline()` is removed.
+- These codes are removed: `RESIZE_CONFIG_REMOVED_KEY`, `RESIZE_DECODER_INVALID`,
+  `RESIZE_DECODER_MISSING`, `RESIZE_DRIVER_CONFLICT`, `RESIZE_ENGINE_INVALID`,
+  `RESIZE_ENQUEUE_CONFIRM_FAILED`, `RESIZE_ENQUEUE_VARIANT_CONFLICT`, `RESIZE_METRICS_INVALID`,
+  `RESIZE_NOT_READY`, `RESIZE_ORIGINAL_PUBLIC_REFUSED`, `RESIZE_QUEUE_ROUTES_INVALID` and
+  `RESIZE_SVG_PUBLIC_PREVIEW`.
+
+**Breaking changes for your own drivers and pipelines**
+
+- `drivers` names storage drivers only. Pass a queue of your own as `tasks`, and a media store as
+  `media`.
+- `RoutingTaskQueue`, `carrierOf` and `TaskQueue.routeOf` are removed, with their types. One task
+  queue serves every queue name.
+- A function that builds a driver must be synchronous, and so must the `fromConfig` of a storage
+  driver. A promise is `RESIZE_DRIVER_INVALID`.
+- Task queues: `findActive` and its type `EnqueueReceipt` are removed from the contract. When
+  `add()` answers `in-flight`, its `taskId` and `previews` say which variants the active task holds.
+  A stopping worker no longer aborts a waiting `claim()`, so keep the wait short. `release()` is
+  called only when a worker stops: a task of a Resizer that the worker does not know now fails, and
+  is tried again after its backoff.
+- Media stores: the worker no longer reads rows back to check that the store kept them. Only
+  `MongoMediaStore` throws `RESIZE_MEDIA_ROW_NOT_KEPT` now, and it can be retried.
 - `verify()` refuses a custom preview schema whose `actualWidth` or `actualHeight` is not a number.
-- The metric `resize.preview.stale` is removed. Nothing emitted it.
+- An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
 
 **Features**
 
@@ -43,6 +63,11 @@ never published: its changes are part of this release.
 - `limits.sourcePixels` counts one frame at upload, as it already did in `adoptOriginal()`.
 - Fewer MongoDB queries: one less for a worker task that stores all its previews, for an inline
   replace with `cleanup` off, and for a read during a cooldown.
+- `read()`, `url()` and `resizer.storage` work without `await resizer.ready()` before them.
+- The option `storage` of `FrameworkResizer` and `createResizer()` can be a function, which is called
+  on first use.
+- A storage can have a `verify()`, which `resizer.verify()` calls.
+- `SqsTaskQueue` takes a URL or `{ queueUrl, deadLetterQueueUrl, waitTimeSeconds }` for each queue.
 - A custom queue may add `checkTiming(queue, timing)` to refuse timing it cannot serve.
 
 **Fixes**
