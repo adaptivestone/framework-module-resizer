@@ -558,9 +558,9 @@ interface RenderPendingResult {
   generated: Preview[];
   // Those removed rows themselves, for onPreviewReplaced, which fires after the cleanup.
   removed: Preview[];
-  // What the cleanup may delete after a fresh read: the refs of the rendered rows when the store
-  // refused the write. Empty when the persist did not run; a persist that failed throws instead.
-  candidates: StorageRef[];
+  // The rendered rows when the store refused the write: the cleanup may delete their files after a
+  // fresh read. Empty when the persist did not run; a persist that failed throws instead.
+  refused: Preview[];
   // What each failed variant failed with, by identity, in the order they failed.
   failures: Map<string, unknown>;
   // The identities whose failure says no retry can help (`retryable: false`).
@@ -648,7 +648,7 @@ export class Processor {
       mode: 'inline',
     });
     const fresh =
-      this.#cleanup && hasDelete(storage) && pending.candidates.length > 0
+      this.#cleanup && hasDelete(storage) && pending.refused.length > 0
         ? await Promise.try(() => mediaStore.loadMedia(mediaId)).catch(
             (err: unknown) => {
               logNeverThrow(
@@ -963,14 +963,14 @@ export class Processor {
 
   /**
    * After the fresh read that follows a persist (`fresh`: the media, null when it is gone, undefined
-   * when the read failed): delete the candidates that no row and not the original names
-   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows. No delete starts once `detached` (the task's stop
-   * deadline; inline ensure has none) has aborted.
+   * when the read failed): delete the refused files that no row and not the original names
+   * (src/cleanup.ts), then fire onPreviewReplaced over the removed and the refused rows. No delete
+   * starts once `detached` (the task's stop deadline; inline ensure has none) has aborted.
    */
   async #afterPersist(
     mediaId: string,
     who: string,
-    pending: Pick<RenderPendingResult, 'candidates' | 'removed'>,
+    pending: Pick<RenderPendingResult, 'refused' | 'removed'>,
     fresh: MediaLike | null | undefined,
     detached?: AbortSignal,
   ): Promise<void> {
@@ -981,7 +981,7 @@ export class Processor {
       enabled: this.#cleanup,
       who,
       mediaId,
-      candidates: pending.candidates,
+      candidates: pending.refused.flatMap(readableRef),
       fresh,
       detached,
     });
@@ -1005,8 +1005,8 @@ export class Processor {
         );
       }
     }
-    for (const row of pending.removed) {
-      await hooks.runObservers('onPreviewReplaced', row);
+    for (const row of [...pending.removed, ...pending.refused]) {
+      await hooks.runObservers('onPreviewReplaced', row, { mediaId });
     }
   }
 
@@ -1042,7 +1042,7 @@ export class Processor {
 
     let generated: Preview[] = [];
     let removed: Preview[] = [];
-    let candidates: StorageRef[] = [];
+    let refused: Preview[] = [];
     let commitStatus: RenderPendingResult['commitStatus'] = 'committed';
     let measuredFresh: ReadonlyMap<string, Preview> | undefined;
     const failures = new Map<string, unknown>();
@@ -1052,7 +1052,7 @@ export class Processor {
       measuredFresh,
       generated,
       removed: [],
-      candidates: [],
+      refused: [],
       failures,
       finalFailures,
     });
@@ -1601,12 +1601,12 @@ export class Processor {
       // A committed write stored every row; a refused one stored none. The original's own file is
       // never a candidate, whatever ref a storage returns for a preview.
       if (commitStatus !== 'committed') {
-        candidates = rendered.flatMap(({ row }) =>
-          held.has(describeRef(row)) ? [] : readableRef(row),
+        refused = rendered.flatMap(({ row }) =>
+          held.has(describeRef(row)) ? [] : row,
         );
       }
       for (const preview of generated) {
-        await hooks.runObservers('onPreviewGenerated', preview);
+        await hooks.runObservers('onPreviewGenerated', preview, { mediaId });
       }
     }
 
@@ -1615,7 +1615,7 @@ export class Processor {
       commitStatus,
       measuredFresh,
       removed,
-      candidates,
+      refused,
       failures,
       finalFailures,
       originDims: mediaDims,

@@ -52,9 +52,9 @@ describe('taps', () => {
     // The seeded array is copied: changing it later does not add a tap.
     seeded.push(tap('late'));
     bus.add('onPreviewGenerated', tap('c'));
-    await bus.runObservers('onPreviewGenerated', preview);
+    await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
     assert.deepEqual(calls, ['a', 'b', 'c']);
-    await bus.runObservers('onPreviewReplaced', preview);
+    await bus.runObservers('onPreviewReplaced', preview, { mediaId: 'm' });
     assert.deepEqual(calls, ['a', 'b', 'c', 'single']);
   });
 });

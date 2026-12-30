@@ -669,6 +669,77 @@ test('an inline call logs why it could not load the media again after a refusal'
   assert.deepEqual(logged, [['resize: media.loadMedia failed', down]]);
 });
 
+for (const [what, mode, meanwhile] of [
+  [
+    'another writer stored one of them first',
+    'inline',
+    ({ build }: Awaited<ReturnType<typeof profileWorld>>) =>
+      build().then((other) => other.ensure('m', 'article', { mode: 'inline' })),
+  ],
+  [
+    'another writer stored one of them first',
+    'queue',
+    ({ build }: Awaited<ReturnType<typeof profileWorld>>) =>
+      build().then((other) => other.ensure('m', 'article', { mode: 'inline' })),
+  ],
+  [
+    'the document was deleted',
+    'inline',
+    async ({ docs }: Awaited<ReturnType<typeof profileWorld>>) =>
+      docs.delete('m'),
+  ],
+] as const) {
+  test(`the preview hooks name the media and every file no row names when ${what} (${mode})`, async () => {
+    const queue = new MemoryTaskQueue();
+    let before: (() => Promise<unknown>) | undefined;
+    const world = await profileWorld({
+      body,
+      profiles,
+      queue,
+      wrapMedia: (store) => ({
+        ...copies(store),
+        async commit(request) {
+          const run = before;
+          before = undefined;
+          await run?.();
+          return store.commit(request);
+        },
+      }),
+    });
+    const { images, docs, doc, files } = world;
+    const calls: [name: string, mediaId: string, ref: string][] = [];
+    for (const name of ['onPreviewGenerated', 'onPreviewReplaced'] as const) {
+      images.hook(name, (row, { mediaId }) =>
+        calls.push([name, mediaId, refKey(row.storageRef)]),
+      );
+    }
+    before = () => meanwhile(world);
+    const { results } = await images.ensure('m', ['article', 'thumb'], {
+      mode,
+    });
+    if (mode === 'queue') {
+      const task = await queue.claim('default', 60000);
+      assert.ok(task);
+      const worker = processorOf(images);
+      await assert.rejects(worker.processTask(task));
+      await worker.processTask(task);
+    }
+    const refs = (name: string) =>
+      calls.filter((call) => call[0] === name).map((call) => call[2]);
+    assert.ok(calls.every(([, mediaId]) => mediaId === 'm'));
+    assert.equal(refs('onPreviewReplaced').length, 3);
+    const rows = docs.has('m') ? (doc.previews ?? []) : [];
+    const named = [doc.original, ...rows].map((row) => refKey(row?.storageRef));
+    assert.deepEqual(
+      [...named, ...refs('onPreviewReplaced')].sort(),
+      [...files.keys()].sort(),
+    );
+    // The other writer's preview is its own event.
+    assert.equal(refs('onPreviewGenerated').length, rows.length && 2);
+    assert.equal(results.length, 3);
+  });
+}
+
 test('a merged task keeps local recipes in either order and reports unmatched demand after writing', async () => {
   for (const order of ['first', 'last', 'unmatched']) {
     const queue = new MemoryTaskQueue();

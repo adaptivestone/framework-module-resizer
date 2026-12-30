@@ -225,8 +225,8 @@ Pass `hooks: { onTaskDeadLettered: fn }`, or call `resizer.hook('onTaskDeadLette
 
 | Hook | When |
 |---|---|
-| `onPreviewGenerated(preview)` | A preview is stored, also inline |
-| `onPreviewReplaced(removed)` | A write replaced an old preview, also inline. With `cleanup: true` do not delete the file here |
+| `onPreviewGenerated(preview, { mediaId })` | A preview is stored, also inline |
+| `onPreviewReplaced(removed, { mediaId })` | A preview file is no longer used, also inline: a write replaced it, or the document changed before a new one could be recorded. With `cleanup: true` do not delete the file here |
 | `afterTaskComplete(task)` | A task completed |
 | `onTaskFailed(task, error)` | An attempt failed and will be retried |
 | `onTaskDeadLettered(task, error)` | A task is dead: no more attempts |

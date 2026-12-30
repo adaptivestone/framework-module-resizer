@@ -230,9 +230,10 @@ export const photo: Pipeline = {
 };
 ```
 
-**React to events** with `hooks:` at construction or `resizer.hook(name, fn)`: `onPreviewGenerated`,
-`onPreviewReplaced`, `afterTaskComplete`, `onTaskFailed`, `onTaskDeadLettered`. The module waits for
-them, so keep them short.
+**React to events** with `hooks:` at construction or `resizer.hook(name, fn)`:
+`onPreviewGenerated(preview, { mediaId })`, `onPreviewReplaced(removed, { mediaId })`,
+`afterTaskComplete(task)`, `onTaskFailed(task, error)`, `onTaskDeadLettered(task, error)`. The module
+waits for them, so keep them short.
 
 ## Rules (breaking them causes incidents)
 
