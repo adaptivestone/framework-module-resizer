@@ -45,7 +45,12 @@ function makeFakeSqsClient(
   opts: {
     messageId?: string;
     message?: FakeMessage;
-    outputs?: Partial<Record<CommandName, (Record<string, unknown> | Error)[]>>;
+    outputs?: Partial<
+      Record<
+        CommandName,
+        (Record<string, unknown> | Error | Promise<Record<string, unknown>>)[]
+      >
+    >;
   } = {},
 ) {
   const commands: FakeCommand[] = [];
@@ -925,8 +930,36 @@ describe('Consumer with SqsTaskQueue', () => {
       attempts: 1,
     });
   });
+  test('a stopping worker waits for its long poll and gives back the message it brings', async () => {
+    const poll = Promise.withResolvers<Record<string, unknown>>();
+    const { client, receiveOptions, changeVis, deletes } = makeFakeSqsClient({
+      outputs: { ReceiveMessageCommand: [poll.promise] },
+    });
+    const ctrl = new AbortController();
+    const loop = consume(
+      new SqsTaskQueue({ queueUrl: 'q', client, timing: fastTiming }),
+      {
+        signal: ctrl.signal,
+        queue: 'default',
+        handle: async () => assert.fail('a stopping worker runs no new task'),
+      },
+    );
+    await waitForReal(() => receiveOptions.length === 1);
+
+    ctrl.abort();
+    await sleep(20);
+    // SQS can hand a message to a poll that nobody waits for, and hide it for a whole lease.
+    assert.notEqual(receiveOptions[0].abortSignal?.aborted, true);
+    poll.resolve({ Messages: [message({ ReceiptHandle: 'late' })] });
+    await loop;
+
+    assert.deepEqual(changeVis, [
+      { QueueUrl: 'q', ReceiptHandle: 'late', VisibilityTimeout: 0 },
+    ]);
+    assert.deepEqual(deletes, []);
+  });
   test('aborting the signal stops polling and resolves Consumer.run', async (t) => {
-    const { client, receiveParams, receiveOptions } = makeFakeSqsClient();
+    const { client, receiveParams } = makeFakeSqsClient();
     const tasks = new SqsTaskQueue({
       queueUrl: 'q',
       client,
@@ -948,7 +981,6 @@ describe('Consumer with SqsTaskQueue', () => {
     const polls = receiveParams.length;
     await sleep(5);
     assert.equal(receiveParams.length, polls);
-    assert.equal(receiveOptions[0].abortSignal?.aborted, true);
   });
   test('the core heartbeat renews visibility at half the lease while processing', async (t) => {
     const { client, changeVis, deletes } = makeFakeSqsClient({

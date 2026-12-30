@@ -322,13 +322,10 @@ export class Consumer {
         // wait.
         const claimStarted = performance.now();
         try {
+          // Not cut by the stop itself: SQS can hand a task to a poll that nobody waits for, and
+          // hide it for a whole lease.
           const claimed = await this.#untilCut('claiming a task', (ioSignal) =>
-            tasks.claim(
-              queue,
-              leaseMs,
-              AbortSignal.any([signal, ioSignal]),
-              claimOptions,
-            ),
+            tasks.claim(queue, leaseMs, ioSignal, claimOptions),
           );
           if (claimed === TIMED_OUT) {
             break;

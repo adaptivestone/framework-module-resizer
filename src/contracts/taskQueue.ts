@@ -160,7 +160,9 @@ export abstract class TaskQueue {
    * This is how a worker receives tasks; how the queue finds them is its own business. It may
    * return at once (the core then waits until idlePollMs has passed since the call) or wait for a
    * task first — a long poll, LISTEN/NOTIFY, a change stream. A waiting claim must:
-   * - return (null) or throw promptly once `signal` aborts;
+   * - end after a few seconds, because a stopping worker waits for it and gives back its task;
+   * - return (null) or throw promptly once `signal` aborts (the stop deadline, or
+   *   `operationTimeoutMs`);
    * - claim only when called, never ahead: a prefetched task's lease would run out with no
    *   heartbeat for it;
    * - treat a notification as a hint to try the atomic claim, not as ownership: several workers

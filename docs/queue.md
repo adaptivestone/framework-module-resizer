@@ -32,7 +32,7 @@ The module does the worker loop, the retries, the timeouts and the logs. A task 
 `renew`, `complete` and `fail` return `false`, and change nothing, when `task.token` is not the current one.
 
 - Store the task that `add()` gets completely, with `previews`, `gateOwner` and `gateKey`, and return all of it from `claim()`.
-- `claim()` may wait for a task (long poll), but must return or throw soon after `signal` aborts. Never claim ahead: nothing renews the lease of a task that was fetched early.
+- `claim()` may wait a few seconds for a task (long poll). A stopping worker waits for it, and gives back the task that it brings. It must return or throw soon after `signal` aborts. Never claim ahead: nothing renews the lease of a task that was fetched early.
 - An aborted or failed call does not prove that a write did not happen.
 
 `add()` returns one of these:
