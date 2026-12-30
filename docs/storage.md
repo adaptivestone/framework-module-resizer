@@ -90,7 +90,7 @@ Then, in the same write, it replaces the rows with these identities, stores `bac
 
 Store each row complete and unchanged. The module does not read rows back to check this.
 
-`invalidatePreviews({ mediaId, resizer, pipeline?, cleanup?, revoke? })` raises the counter by 1, also when there are no rows. It removes the rows of the pipeline, or of the whole Resizer without `pipeline`. It returns `status` (`committed` or `gone`), `removed` and the new `generations`. With `revoke: true` it also sets `notBefore` of the entries that are already in `resizeCleanup` for the same scope.
+`invalidatePreviews({ mediaId, resizer, pipeline?, cleanup?, revoke? })` raises the counter by 1, also when there are no rows. It removes the rows of the pipeline, or of the whole Resizer without `pipeline`. It returns `status` (`committed` or `gone`) and `removed`. With `revoke: true` it also sets `notBefore` of the entries that are already in `resizeCleanup` for the same scope.
 
 The names of the counters in `resizeGenerations` are fixed, because `read()` uses them too: the hex form of `["<resizer>"]` for the whole Resizer and of `["<resizer>","<pipeline>"]` for one pipeline.
 
@@ -149,14 +149,15 @@ export class SqlMediaStore extends MediaStore {
 
   invalidatePreviews({ mediaId, resizer, pipeline, cleanup, revoke }: MediaInvalidation) {
     return updateLocked(mediaId, (media) => {
-      if (!media) return { status: 'gone' as const, removed: [], generations: {} };
+      if (!media) return { status: 'gone' as const, removed: [] };
       const inScope = (row: { resizer?: string; pipeline?: string }) =>
         row.resizer === resizer && (pipeline === undefined || row.pipeline === pipeline);
       const removed = media.previews.filter(inScope);
       const key = pipeline === undefined ? counter(resizer) : counter(resizer, pipeline);
-      const generations = { ...media.resizeGenerations };
-      generations[key] = (generations[key] ?? 0) + 1;
-      media.resizeGenerations = generations;
+      media.resizeGenerations = {
+        ...media.resizeGenerations,
+        [key]: (media.resizeGenerations?.[key] ?? 0) + 1,
+      };
       media.previews = media.previews.filter((row) => !inScope(row));
       if (cleanup) {
         if (revoke) {
@@ -164,7 +165,7 @@ export class SqlMediaStore extends MediaStore {
         }
         retire(media, resizer, removed, cleanup.notBefore);
       }
-      return { status: 'committed' as const, removed, generations };
+      return { status: 'committed' as const, removed };
     });
   }
 
