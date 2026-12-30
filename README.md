@@ -347,7 +347,7 @@ The image settings. All are optional. An unknown key is refused, except inside `
 | `limits.failOn` | `'error'` | How strict decoding is: `'none'`, `'truncated'`, `'error'` or `'warning'` (strictest) |
 | `concurrency` | `4` | Previews made in parallel per task. Keep `concurrency` × `worker.sharpConcurrency` near the number of CPU cores |
 | `cleanup` | `false` | Record replaced preview files for deletion, see [Deleting files](#deleting-files) |
-| `cleanupRetentionMs` | `86400000` (24 h) | How long a replaced file stays. `0` or more |
+| `cleanupRetentionMs` | `86400000` (24 h) | With `cleanup: true`: how long a replaced file stays. `0` or more |
 
 The default `encode.formats`:
 

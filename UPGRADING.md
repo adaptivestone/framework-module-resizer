@@ -13,23 +13,26 @@ For every upgrade:
 ## From 0.8.1 to 0.9.0
 
 This includes the changes of 0.8.2, which was never published. Stored previews, indexes and the
-built-in models stay as they are.
+built-in models stay as they are. Both versions can use one database and one queue during the deploy,
+and you can go back to 0.8.1 without a change to the data.
 
 **Check in every app**
 
 1. **Cleanup is off by default.** If you relied on it (you call `drainCleanup()` or set
-   `cleanupRetentionMs`), add `cleanup: true` to the image config. Without it the module does not
+   `cleanupRetentionMs`), add `cleanup: true` to the image config in the same deploy: nothing warns
+   you at boot, and files replaced in between are never recorded. Without it the module does not
    record replaced files, so they stay in storage, and so does a file it uploaded for a preview that
-   was not recorded (the original changed during the render, for example). Then `revoke()` deletes only the files of the
-   stored previews, not files that were replaced earlier. Entries already in `resizeCleanup` can
-   still be deleted with `drainCleanup()`. Leave cleanup off when two documents or two databases
-   can name the same preview file. See [Deleting files](./README.md#deleting-files).
+   was not recorded (the original changed during the render, for example). Then `revoke()` deletes
+   only the files of the stored previews, not files that were replaced earlier. Entries already in
+   `resizeCleanup` can still be deleted with `drainCleanup()`. Leave cleanup off when two documents
+   or two databases can name the same preview file. See
+   [Deleting files](./README.md#deleting-files).
 2. **Remove unknown keys from the image config.** A misspelled or old key was ignored, and now
-   stops the app with `RESIZE_CONFIG_INVALID`. This holds at every depth, except inside
-   `encode.formats`. The message lists the valid keys. The top level accepts `upload`, `animated`,
-   `encode`, `limits`, `concurrency`, `cleanup` and `cleanupRetentionMs`.
-   The other sections (`mediaModelName`, `storage`, `database`, `queue`, `queues`, `worker` and
-   `coordination`) stay.
+   stops the app with `RESIZE_CONFIG_INVALID`. The error comes from `verify()` and at worker start. It
+   holds at every depth, except inside `encode.formats`. The message lists the valid keys. The top
+   level accepts `upload`, `animated`, `encode`, `limits`, `concurrency`, `cleanup` and
+   `cleanupRetentionMs`. The other sections (`mediaModelName`, `storage`, `database`, `queue`,
+   `queues`, `worker` and `coordination`) stay.
    Unknown keys in `storage` and in an entry of `queues` are ignored, so check those yourself. If a
    key worked in an old version, look in [Removed keys](#removed-keys).
 3. **Check pipeline objects.** They accept only `beforeSteps`, `steps`, `version` and `serveStale`.
@@ -51,7 +54,8 @@ const picture = { id: String(file.id), sizes }; // was formatPictureUrls(view, {
 ```
 
 **If you listen to `resize:<hook>` on the app event bus**, or pass the `events` option, register a
-hook. The module waits for hooks, so keep them short:
+hook. Search your code for `resize:on`: an old listener fails nowhere, it is only never called. The
+module waits for hooks, so keep them short:
 
 ```ts
 // before: app.events.on('resize:onPreviewGenerated', onPreview);
