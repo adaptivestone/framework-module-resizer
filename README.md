@@ -422,7 +422,7 @@ An entry of `queues`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `driver` | required | `'database'`: the `ResizeTask` model. `'sqs'`: an SQS queue |
+| `driver` | required | `'database'`: the `ResizeTask` model, for media whose `_id` is an ObjectId. `'sqs'`: an SQS queue |
 | `queueUrl` | required for SQS | Each entry needs its own SQS queue |
 | `deadLetterQueueUrl` | | SQS. Without it a dead task is logged and deleted |
 | `waitTimeSeconds` | `10` | SQS long poll, 0 to 20 |

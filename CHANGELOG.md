@@ -40,6 +40,8 @@ never published: its changes are part of this release.
 
 **Fixes**
 
+- An inline `ensure()` keeps its other previews when another writer stores one of them first. Before,
+  it reported all of them as `superseded` and stored none.
 - A preview has the same pixels whether it is rendered alone, in a batch, or beside cached ones.
 - A profile that enlarges an SVG no longer changes, slows or fails the smaller ones, unless the
   pipeline has `beforeSteps`. Enlarged text and shapes keep their proportions.
