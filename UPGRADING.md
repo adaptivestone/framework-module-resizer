@@ -36,8 +36,18 @@ sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
    `storage`, `database`, `queue`, `queues`, `worker` and `coordination`) stay.
    Unknown keys in `storage` and in an entry of `queues` are ignored, so check those yourself. If a
    key worked in an old version, look in [Removed keys](#removed-keys).
-3. **Check pipeline objects.** They accept only `beforeSteps`, `steps`, `version` and `serveStale`.
-   A misspelled key, such as `beforeStep`, now fails at construction.
+3. **Check pipeline objects.** They accept only `beforeSteps`, `steps` and `version`. A misspelled
+   key, such as `beforeStep`, now fails at construction.
+4. **Delete `worker.enabled`.** The key is refused in the API and in the worker. To run a worker,
+   start `npm run cli ResizeWorker`. Where `enabled: false` kept a worker idle, do not start it.
+5. **Delete `stale` from profiles and `serveStale` from pipelines.** `read()` has no status `stale`
+   any more, so remove your checks for it. With `stale: 'same-source-and-pipeline'` the old preview
+   was served after a change of quality. Now it is `missing` until `ensure()` has made the new one.
+6. **Uploads are decoded once.** `uploadOriginal()` refuses a damaged file with
+   `RESIZE_ORIGINAL_DAMAGED`. The API process pays for the decode: an AVIF of 12 megapixels needs
+   about 300 MB for a moment. Set `upload: { verify: 'none' }` to read only the header, as before.
+7. **SVG uploads are off by default.** To accept them, list the formats:
+   `upload: { formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'] }`.
 
 **If you use `formatPictureUrls()`**, it is removed, with the type `PictureUrls`. This gives the same
 JSON:
@@ -47,7 +57,7 @@ type Picture = { url: string; contentType: string; width?: number; height?: numb
 
 const sizes: Record<string, Record<string, Picture>> = {};
 for (const entry of resizer.read(file, ['card', 'gallery'])) {
-  if (entry.status !== 'ready' && entry.status !== 'stale') continue;
+  if (entry.status !== 'ready') continue;
   const { profile, format, url, contentType, width, height } = entry;
   sizes[profile] = { ...sizes[profile], [format]: { url, contentType, width, height } };
 }

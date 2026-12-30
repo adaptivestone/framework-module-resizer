@@ -8,6 +8,11 @@ never published: its changes are part of this release.
 - `cleanup` is `false` by default. If you call `drainCleanup()` or set `cleanupRetentionMs`, set
   `cleanup: true`. Before, retired files were only recorded on the media document, and nothing
   deleted them until the host drained them.
+- `worker.enabled` is removed, and the key is refused. The `ResizeWorker` command always runs.
+- `upload.verify` is `'decode'` by default, so a damaged file is refused at upload.
+- `upload.formats` has no `'svg'` by default. List it to accept SVG.
+- `stale` on a profile, `serveStale` on a pipeline and the status `stale` of `read()` are removed. A
+  preview is `ready`, `missing` or `unavailable`.
 - `formatPictureUrls()` and the `PictureUrls` type are removed. Build your response from `read()`.
 - The `events` option is removed, and hooks no longer appear on the app event bus as
   `resize:<hook>`. Use `hooks:` or `resizer.hook(name, fn)`.
@@ -30,6 +35,8 @@ never published: its changes are part of this release.
 
 **Features**
 
+- The hooks `onPreviewGenerated` and `onPreviewReplaced` get `{ mediaId }` as their second argument.
+  `onPreviewReplaced` also names a file that was uploaded for a preview which could not be recorded.
 - `limits.previewMemoryBytes` refuses a preview that would hold too much raw pixel memory, with
   `RESIZE_SOURCE_TOO_LARGE`. The lighter previews are still made. It is not set by default.
 - SVG originals sized in `mm`, `cm`, `in`, `pt` or `pc` are accepted.
