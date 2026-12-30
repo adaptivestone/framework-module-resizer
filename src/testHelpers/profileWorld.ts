@@ -1,7 +1,6 @@
 // Real profile-only integration harness: named recipes, revisioned originals and atomic media writes.
 import defaultResizeConfig from '../config/resize.ts';
 import type { MediaStore } from '../contracts/media.ts';
-import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { Pipeline } from '../contracts/pipeline.ts';
 import type { TaskQueue } from '../contracts/taskQueue.ts';
 import { createResizer } from '../factory/createResizer.ts';
@@ -44,7 +43,6 @@ export async function profileWorld(
     pipelines?: Record<string, Pipeline>;
     queue?: TaskQueue;
     logger?: ResizeLogger;
-    metrics?: ResizeMetrics;
     wrapMedia?: (store: ReturnType<typeof docMedia>) => MediaStore;
   } = {},
 ) {
@@ -66,7 +64,6 @@ export async function profileWorld(
       logger: opts.logger ?? silentLogger,
       pipelines: changes.pipelines ?? opts.pipelines,
       tasks: opts.queue,
-      metrics: opts.metrics,
     });
   const images = await build();
   const doc: MediaLike = { id: 'm', previews: [] };

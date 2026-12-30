@@ -1,11 +1,8 @@
 // Stores an original as uploaded. The decoder measures it (format, size, frames) to check the upload
 // rules, and decodes it once unless `upload.verify` is 'none'; the bytes go to storage unchanged.
 // It also measures an object already in storage, and always decodes it once, so a host can put what
-// it holds on the module without uploading it again. It needs only the storage and the image config;
-// it creates no media, queues no work and logs nothing. Each upload and each adoption is timed on the
-// metrics sink, whatever its outcome.
+// it holds on the module without uploading it again. It creates no media and queues no work.
 import type { SourceInfo } from './contracts/decoder.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { decoder } from './decoders/sharp.ts';
 import {
@@ -19,7 +16,7 @@ import { asBuffer, isByteArray, isBytes } from './helpers/bytes.ts';
 import { isModuleError, messageText, notRetryable } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
 import { engineDetail } from './helpers/sharpError.ts';
-import { errorCodeLabel, NoopMetrics } from './metrics.ts';
+import type { Metrics } from './metrics.ts';
 import { locatorJson } from './signatures.ts';
 import type {
   AdoptOriginalOpts,
@@ -285,46 +282,30 @@ function acceptRules(accept: unknown, config: ResizeConfig): AcceptRules {
 export interface UploaderDeps {
   storage: ResizeStorage;
   config: ResizeConfig;
-  // Where each upload is recorded (a Resizer passes its bound sink); default: nothing is recorded.
-  metrics?: ResizeMetrics;
+  metrics: Metrics;
 }
-
-const noMetrics = new NoopMetrics();
 
 export class Uploader {
   readonly #storage: ResizeStorage;
   readonly #config: ResizeConfig;
-  readonly #metrics: ResizeMetrics;
+  readonly #metrics: Metrics;
 
   constructor(deps: UploaderDeps) {
     this.#storage = deps.storage;
     this.#config = deps.config;
-    this.#metrics = deps.metrics ?? noMetrics;
+    this.#metrics = deps.metrics;
   }
 
-  /**
-   * Store an untouched, byte-sniffed original. Does not create media or queue work. The upload is
-   * timed from here to its return or its throw: a stored one with its format and bytes, a rejected
-   * one with its code.
-   */
+  /** Store an untouched, byte-sniffed original. Does not create media or queue work. */
   async upload(opts: UploadOriginalOpts): Promise<Required<Original>> {
-    const started = performance.now();
     let original: Required<Original>;
     try {
       original = await this.#store(opts);
     } catch (err) {
-      this.#metrics.timing('resize.upload', performance.now() - started, {
-        outcome: 'rejected',
-        ...errorCodeLabel(err),
-      });
+      this.#metrics.uploadRejected();
       throw err;
     }
-    const format = { format: original.format };
-    this.#metrics.timing('resize.upload', performance.now() - started, {
-      outcome: 'stored',
-      ...format,
-    });
-    this.#metrics.count('resize.upload.bytes', original.size, format);
+    this.#metrics.uploadStored(original.size);
     return original;
   }
 
@@ -443,37 +424,14 @@ export class Uploader {
 
   /**
    * Measure and decode an object already in storage, and return the `Original` an upload of it would
-   * return. It stores nothing. The adoption is timed from here to its return or its throw: an
-   * adopted one with its format, a rejected one with its code.
+   * return. It stores nothing. `upload.maxBytes` and `upload.formats` are not applied: they are the
+   * policy for what clients send, and this object is already held. What a worker could never render
+   * is refused, which is why the decode always runs. Everything from here on uses the ref's JSON
+   * form, which is what a save stores: an `undefined` value in the given ref would otherwise be
+   * stored as null by a bare `$set`, which the shipped drivers refuse for good, and the driver now
+   * refuses what it would refuse on every delivery.
    */
   async adopt(opts: AdoptOriginalOpts): Promise<Required<Original>> {
-    const started = performance.now();
-    let original: Required<Original>;
-    try {
-      original = await this.#adopt(opts);
-    } catch (err) {
-      this.#metrics.timing('resize.adopt', performance.now() - started, {
-        outcome: 'rejected',
-        ...errorCodeLabel(err),
-      });
-      throw err;
-    }
-    this.#metrics.timing('resize.adopt', performance.now() - started, {
-      outcome: 'adopted',
-      format: original.format,
-    });
-    return original;
-  }
-
-  /**
-   * The adoption itself, each step before any later cost. `upload.maxBytes` and `upload.formats` are
-   * not applied: they are the policy for what clients send, and this object is already held. What a
-   * worker could never render is refused, which is why the decode always runs. Everything from here
-   * on uses the ref's JSON form, which is what a save stores: an `undefined` value in the given ref
-   * would otherwise be stored as null by a bare `$set`, which the shipped drivers refuse for good,
-   * and the driver now refuses what it would refuse on every delivery.
-   */
-  async #adopt(opts: AdoptOriginalOpts): Promise<Required<Original>> {
     const given = opts?.storageRef;
     if (given === null || given === undefined) {
       throw new ResizeOriginalError(

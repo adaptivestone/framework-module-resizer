@@ -8,8 +8,8 @@ import defaultResizeConfig, {
   defaultCoordination,
   defaultQueueOptions,
 } from './config/resize.ts';
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import { defaultWorkerOptions } from './framework/defaults.ts';
+import { RESIZE_ERROR_CODES } from './testHelpers/errorCodes.ts';
 import { errorTableRows } from './testHelpers/errorTable.ts';
 
 const PACKAGE = '@adaptivestone/framework-module-resize';

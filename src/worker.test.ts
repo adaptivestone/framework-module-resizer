@@ -20,7 +20,6 @@ import {
   MemoryTaskQueue,
   PlainTaskQueue,
   ReleasingTaskQueue,
-  recordingMetrics,
 } from './testHelpers/fakes.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import { workUntil } from './testHelpers/work.ts';
@@ -530,19 +529,26 @@ test('task observers expose attempts without the lease token', async () => {
   assert.deepEqual(completed, [2]);
 });
 
-test('worker metrics record the task outcome and flush each sink once', async () => {
+test('the worker logs the task outcome, and the summary of its Resizers before it returns', async () => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const metrics = recordingMetrics();
-  const s = await world({ tasks, metrics });
+  const info: string[] = [];
+  const s = await world({
+    tasks,
+    logger: { ...logger, info: (line) => info.push(line) },
+  });
   await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' });
   await rendered(s.resizer, tasks);
-  assert.ok(
-    metrics.calls.some(
-      (call) =>
-        call.name === 'resize.task' && call.labels.outcome === 'completed',
-    ),
+  const [bytes] = (s.media.previews ?? []).map((row) => row.bytes);
+  assert.equal(info.length, 2);
+  assert.match(
+    info[0],
+    /^resize: task \S+ of media m1 completed in \d+ ms \(Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 1\)$/,
   );
-  assert.equal(metrics.flushes, 1);
+  assert.match(
+    info[1],
+    /^resize: Resizer 'default' over \d+ s: variants 1 \(\d+ bytes\), claims 1 \(average wait \d+ ms\)$/,
+  );
+  assert.ok(info[1].includes(`variants 1 (${bytes} bytes)`), info[1]);
 });
 
 test('a throwing observer or host logger cannot undo a committed profile', async () => {

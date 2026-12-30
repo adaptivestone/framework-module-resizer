@@ -25,6 +25,7 @@ import {
 } from './errors.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import { gateKey } from './lockKeys.ts';
+import { Metrics } from './metrics.ts';
 import { consume } from './testHelpers/consume.ts';
 import {
   type ClockLocks,
@@ -32,7 +33,7 @@ import {
   MemoryTaskQueue,
   PlainTaskQueue,
   ReleasingTaskQueue,
-  recordingMetrics,
+  recordedMetrics,
 } from './testHelpers/fakes.ts';
 import { timingOf } from './timing.ts';
 
@@ -352,9 +353,9 @@ describe('Consumer', () => {
       await delay(30);
       return fail(...args);
     };
-    const rec = recordingMetrics();
+    const { metrics, lines } = recordedMetrics();
     const seen = await run(tasks, async () => {}, status(tasks, 'dead'), {
-      metricsOf: () => rec,
+      metricsOf: () => metrics,
     });
     assert.equal(seen.started, 0);
     const [{ event, error }] = seen.events;
@@ -367,15 +368,12 @@ describe('Consumer', () => {
       /^resize worker: task \S+ of media \S+ is dead \(attempt 4 of 3, code RESIZE_TASK_MAX_ATTEMPTS, delivered more often than maxAttempts\) — new tasks for its media and pipeline wait \d+ ms: .*exceeded maxAttempts/,
     );
     assert.deepEqual(seen.warns, []);
-    const outcomes = rec.calls.filter(({ name }) => name === 'resize.task');
-    assert.equal(outcomes.length, 1);
-    assert.ok(outcomes[0].value >= 25, `recorded ${outcomes[0].value} ms`);
-    assert.deepEqual(outcomes[0].labels, {
-      queue: 'default',
-      pipeline: 'default',
-      outcome: 'dead',
-      code: 'RESIZE_TASK_MAX_ATTEMPTS',
-    });
+    assert.equal(lines.length, 1);
+    const [, ms] =
+      /^resize: task task-1 of media m1 dead in (\d+) ms \(Resizer 'default', queue 'default', pipeline 'default', attempt 4, variants 1, code RESIZE_TASK_MAX_ATTEMPTS\)$/.exec(
+        lines[0],
+      ) ?? [];
+    assert.ok(Number(ms) >= 25, lines[0]);
   });
 
   test('a hung task times out, its signal aborts, and it is retried', async () => {
@@ -866,55 +864,35 @@ describe('the dead-letter cooldown on a task queue with gatesByTask', () => {
 });
 
 describe('Consumer metrics', () => {
-  // The calls of one metric, as [value, labels, context].
-  const callsOf = (sink: ReturnType<typeof recordingMetrics>, name: string) =>
-    sink.calls
-      .filter((call) => call.name === name)
-      .map((call) => [call.value, call.labels, call.context] as const);
-  const context = { taskId: 'task-1', mediaId: 'm1', attempts: 1, variants: 1 };
-
-  /** The metrics of one task that completes with `result`. */
+  /** What the metrics write for one task that completes with `result`: its line, and the summary. */
   const completedWith = async (result: unknown, tasks?: MemoryTaskQueue) => {
     const queue = tasks ?? (await queued(MemoryTaskQueue));
-    const rec = recordingMetrics();
+    const { metrics, lines } = recordedMetrics();
     await run(queue, async () => result, status(queue, 'completed'), {
-      metricsOf: () => rec,
+      metricsOf: () => metrics,
     });
-    return rec;
+    metrics.flush();
+    assert.equal(lines.length, 2);
+    return lines;
   };
 
   test('a claimed task records its wait, and its completion the run with what it rendered', async () => {
-    const rec = await completedWith({ requested: 1, rendered: 0 });
-    assert.deepEqual(
-      rec.calls.map((call) => [
-        call.kind,
-        call.name,
-        call.labels,
-        call.context,
-      ]),
-      [
-        ['timing', 'resize.claim', { queue: 'default' }, { taskId: 'task-1' }],
-        [
-          'timing',
-          'resize.task',
-          { queue: 'default', pipeline: 'default', outcome: 'completed' },
-          { ...context, rendered: 0 },
-        ],
-      ],
+    const [line, summary] = await completedWith({ requested: 1, rendered: 0 });
+    assert.match(
+      line,
+      /^resize: task task-1 of media m1 completed in \d+ ms \(Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 0 of 1\)$/,
     );
-    for (const call of rec.calls) {
-      assert.ok(Number.isFinite(call.value) && call.value >= 0, call.name);
-    }
+    assert.match(summary, / s: claims 1 \(average wait \d+ ms\)$/);
   });
 
-  test('a handler that resolves no number carries no rendered', async () => {
+  test('a handler that resolves no number of rendered variants leaves it out', async () => {
     for (const result of [undefined, null, { rendered: '5' }, 5]) {
-      const [[, , got]] = callsOf(await completedWith(result), 'resize.task');
-      assert.deepEqual(got, context);
+      const [line] = await completedWith(result);
+      assert.match(line, /, variants 1\)$/);
     }
   });
 
-  test('the queue label is the consumed queue; a payload naming another queue goes to the context', async () => {
+  test('the line names the consumed queue, not the one a payload names', async () => {
     const tasks = await queued(MemoryTaskQueue);
     // A replayed or malformed message (an SQS body is the producer's) names a queue of its own.
     const claim = tasks.claim.bind(tasks);
@@ -922,38 +900,32 @@ describe('Consumer metrics', () => {
       const task = await claim(...args);
       return task && { ...task, queue: 'elsewhere' };
     };
-    const rec = await completedWith(undefined, tasks);
-    assert.deepEqual(callsOf(rec, 'resize.claim')[0][1], { queue: 'default' });
-    const [[, labels, got]] = callsOf(rec, 'resize.task');
-    assert.equal(labels.queue, 'default');
-    assert.deepEqual(got, { ...context, payloadQueue: 'elsewhere' });
+    const [line] = await completedWith(undefined, tasks);
+    assert.match(line, / queue 'default',/);
   });
 
   test('a retried task records failed, its last attempt dead, each with the code of a module error only', async () => {
     for (const [error, code] of [
       [
         new ResizeMediaError('x', { code: 'RESIZE_SOURCE_DECODE_FAILED' }),
-        { code: 'RESIZE_SOURCE_DECODE_FAILED' },
+        ', code RESIZE_SOURCE_DECODE_FAILED',
       ],
-      [new Error('sharp exploded'), {}],
+      [new Error('sharp exploded'), ''],
     ] as const) {
       const tasks = await queued(MemoryTaskQueue, { maxAttempts: 2 });
-      const rec = recordingMetrics();
+      const { metrics, lines } = recordedMetrics();
       await run(tasks, rejects(error), status(tasks, 'dead'), {
-        metricsOf: () => rec,
+        metricsOf: () => metrics,
       });
-      const labels = { queue: 'default', pipeline: 'default', ...code };
       assert.deepEqual(
-        callsOf(rec, 'resize.task').map((call) => call.slice(1)),
+        lines.map((line) => line.replace(/ in \d+ ms/, '')),
         [
-          [{ ...labels, outcome: 'failed' }, context],
-          [
-            { ...labels, outcome: 'dead' },
-            { ...context, attempts: 2 },
-          ],
+          `resize: task task-1 of media m1 failed (Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 1${code})`,
+          `resize: task task-1 of media m1 dead (Resizer 'default', queue 'default', pipeline 'default', attempt 2, variants 1${code})`,
         ],
       );
-      assert.equal(callsOf(rec, 'resize.claim').length, 2);
+      metrics.flush();
+      assert.match(lines[2], /: claims 2 \(/);
     }
   });
 
@@ -968,11 +940,10 @@ describe('Consumer metrics', () => {
       }
       return claims === 2 ? null : claim(...args);
     };
-    const [[waited]] = callsOf(
-      await completedWith(undefined, tasks),
-      'resize.claim',
-    );
-    assert.ok(waited >= 60, `waited ${waited} ms`);
+    const [, summary] = await completedWith(undefined, tasks);
+    const [, waited] =
+      /: claims 1 \(average wait (\d+) ms\)$/.exec(summary) ?? [];
+    assert.ok(Number(waited) >= 60, summary);
   });
 });
 
@@ -1175,7 +1146,10 @@ describe('what the worker logs', () => {
             }
           },
           status(tasks, 'completed', 1),
-          { logger: brokenLogger, metricsOf: () => recordingMetrics() },
+          {
+            logger: brokenLogger,
+            metricsOf: () => new Metrics('default', brokenLogger),
+          },
         );
         assert.notEqual(tasks.rows[0].status, 'processing');
         assert.ok(messages.length > 0);
@@ -1346,12 +1320,12 @@ describe('side by side', { concurrency: true }, () => {
     test('a shutdown mid-task gives the task back unprocessed: no event, no outcome, the attempt not counted', async () => {
       const tasks = await queued(ReleasingTaskQueue);
       tasks.rows[0].attempts = 2; // this delivery is the last one allowed
-      const rec = recordingMetrics();
+      const { metrics, lines } = recordedMetrics();
       const seen = await run(
         tasks,
         untilAborted(new Error('variants skipped')),
         started,
-        { metricsOf: () => rec },
+        { metricsOf: () => metrics },
       );
       assert.deepEqual(seen.events, []);
       assert.deepEqual(tasks.releaseCalls, ['task-1']);
@@ -1364,11 +1338,10 @@ describe('side by side', { concurrency: true }, () => {
         /is back in the queue \(stopped with: .*variants skipped\)$/,
       );
       assert.deepEqual(seen.errors, []);
-      // The claim is recorded (the sink is wired); the give-back records no outcome.
-      assert.deepEqual(
-        rec.calls.map(({ name }) => name),
-        ['resize.claim'],
-      );
+      // Only the claim is recorded: the give-back is no outcome.
+      metrics.flush();
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /: claims 1 \(/);
     });
 
     test('a non-retryable error during shutdown is still dead-lettered, not given back', async () => {

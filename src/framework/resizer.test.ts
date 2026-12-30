@@ -1,22 +1,23 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { afterEach, describe, mock, test } from 'node:test';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { afterEach, describe, test } from 'node:test';
 import {
   resetAppInstance,
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import sharp from 'sharp';
 import defaultResizeConfig from '../config/resize.ts';
-import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
 import { LocalFsStorage } from '../drivers/fs.ts';
 import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import { S3Storage } from '../drivers/s3.ts';
 import { SqsTaskQueue } from '../drivers/sqs.ts';
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
-import { LogMetrics, NoopMetrics } from '../metrics.ts';
-import { resetResizerForTests, taskCoordinationOf } from '../resizer.ts';
+import {
+  metricsOf,
+  resetResizerForTests,
+  taskCoordinationOf,
+} from '../resizer.ts';
 import {
   docMedia,
   fakeMedia,
@@ -24,6 +25,7 @@ import {
   memoryLocks,
   memoryStorageDriver,
   PlainTaskQueue,
+  recordedMetrics,
 } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import { timingOf } from '../timing.ts';
@@ -113,34 +115,6 @@ test('fills config, logger and the media store from the app; an inline-only Resi
   assert.deepEqual(asked, ['File']);
 });
 
-test('the default sink of a FrameworkResizer writes no debug lines', () => {
-  const { logger } = installApp();
-  const debug: unknown[] = [];
-  logger.debug = (msg: unknown) => {
-    debug.push(msg);
-  };
-  const r = new FrameworkResizer({ storage });
-  assert.ok(r.metrics instanceof LogMetrics);
-  r.metrics.count('x', 1);
-  assert.deepEqual(debug, []);
-  // Asked for, they go through the app logger.
-  resetResizerForTests();
-  const verbose = new FrameworkResizer({
-    storage,
-    metrics: new LogMetrics(r.logger, { debug: true }),
-  });
-  verbose.metrics.count('x', 1);
-  assert.equal(debug.length, 1);
-  assert.ok(String(debug[0]).startsWith('resize metric x 1'), String(debug[0]));
-  // The host's sink wins.
-  resetResizerForTests();
-  const sink = new NoopMetrics();
-  assert.equal(
-    new FrameworkResizer({ storage, profiles, metrics: sink }).metrics,
-    sink,
-  );
-});
-
 describe('flushAtShutdown', () => {
   // An app whose event bus is a real EventEmitter. As in the framework, a listener added first
   // closes the logger on `shutdown`: a line written after it runs is lost.
@@ -169,96 +143,51 @@ describe('flushAtShutdown', () => {
     return { events, order };
   }
 
-  const withSink = (over: Partial<ResizeMetrics> = {}) => ({
-    flushed: 0,
-    count() {},
-    timing() {},
-    flush() {
-      this.flushed += 1;
-    },
-    ...over,
-  });
-
-  test('flushAtShutdown writes the open window on the shutdown event', () => {
+  test('the open window is written on the shutdown event, before the logger closes', async () => {
     const { events, order } = installBus();
-    const r = new FrameworkResizer({ storage });
-    flushAtShutdown(r.metrics);
-    r.metrics.count('resize.read', 1, { outcome: 'ready' });
+    const r = new FrameworkResizer({ storage, profiles });
+    await r.ready();
+    r.read(withOriginal(), ['card']);
     events.emit('shutdown');
     assert.equal(order.length, 2);
-    assert.match(order[0], /over \d+ s: reads 1 \(ready 1\)/);
+    assert.match(order[0], /^resize: Resizer 'default' over \d+ s: reads 1 \(/);
     assert.equal(order[1], 'logger closed');
   });
 
   test('a second shutdown writes nothing', () => {
     const { events } = installBus();
-    const sink = withSink();
-    flushAtShutdown(sink);
+    const { metrics, lines } = recordedMetrics();
+    flushAtShutdown(metrics);
+    metrics.read('ready');
     events.emit('shutdown');
+    metrics.read('ready');
     events.emit('shutdown');
-    assert.equal(sink.flushed, 1);
-  });
-
-  test('a flush that throws or rejects does not escape', async () => {
-    const { events } = installBus();
-    const after = withSink();
-    const unhandled = mock.fn();
-    process.on('unhandledRejection', unhandled);
-    try {
-      flushAtShutdown(
-        withSink({
-          flush() {
-            throw new Error('flush down');
-          },
-        }),
-      );
-      flushAtShutdown(
-        withSink({
-          flush: async () => Promise.reject(new Error('flush down')),
-        }),
-      );
-      flushAtShutdown(after);
-      assert.doesNotThrow(() => events.emit('shutdown'));
-      await nextTurn();
-      assert.equal(after.flushed, 1);
-      assert.equal(unhandled.mock.callCount(), 0);
-    } finally {
-      process.removeListener('unhandledRejection', unhandled);
-    }
+    assert.equal(lines.length, 1);
+    metrics.flush();
   });
 
   test('a bus without prependOnceListener is ignored', () => {
     installApp();
-    assert.doesNotThrow(() => flushAtShutdown(withSink()));
+    flushAtShutdown(recordedMetrics().metrics);
   });
 
-  test('a sink shared by two Resizers is flushed once', async () => {
-    const { events } = installBus();
-    const sink = withSink();
-    const a = new FrameworkResizer({ storage, profiles, metrics: sink });
-    const b = new FrameworkResizer({ name: 'b', storage, metrics: sink });
-    await a.ready();
-    await b.ready();
-    events.emit('shutdown');
-    assert.equal(sink.flushed, 1);
-  });
-
-  test('twenty sinks add one listener: no MaxListenersExceededWarning', () => {
+  test('twenty Resizers add one listener: no MaxListenersExceededWarning', () => {
     const { events } = installBus();
     const warnings: Error[] = [];
     const onWarning = (warning: Error) => warnings.push(warning);
     process.on('warning', onWarning);
     const before = events.listenerCount('shutdown');
     try {
-      const sinks = Array.from({ length: 20 }, () => withSink());
-      for (const sink of sinks) {
-        flushAtShutdown(sink);
+      const all = Array.from({ length: 20 }, () => recordedMetrics());
+      for (const { metrics } of all) {
+        metrics.read('ready');
+        flushAtShutdown(metrics);
       }
       assert.equal(events.listenerCount('shutdown'), before + 1);
       events.emit('shutdown');
       assert.deepEqual(
-        sinks.map((sink) => sink.flushed),
-        sinks.map(() => 1),
+        all.map(({ lines }) => lines.length),
+        all.map(() => 1),
       );
       assert.deepEqual(warnings, []);
     } finally {
@@ -266,16 +195,14 @@ describe('flushAtShutdown', () => {
     }
   });
 
-  test('a sink registered after a shutdown gets a new listener', () => {
+  test('a Resizer registered after a shutdown gets a new listener', () => {
     const { events } = installBus();
-    const first = withSink();
-    flushAtShutdown(first);
-    events.emit('shutdown');
-    const second = withSink();
-    flushAtShutdown(second);
-    events.emit('shutdown');
-    assert.equal(first.flushed, 1);
-    assert.equal(second.flushed, 1);
+    for (const { metrics, lines } of [recordedMetrics(), recordedMetrics()]) {
+      flushAtShutdown(metrics);
+      metrics.read('ready');
+      events.emit('shutdown');
+      assert.equal(lines.length, 1);
+    }
   });
 
   test('a first call with no events on the app still works', async () => {
@@ -296,18 +223,9 @@ describe('flushAtShutdown', () => {
       config: makeResizeConfig(),
       tasks: false,
       logger: { info() {}, warn() {}, error() {} },
-      metrics: withSink(),
     });
     await r.ready();
     assert.equal(r.tasks, undefined);
-  });
-
-  test('resizer.metrics stays the object the host passed', async () => {
-    installBus();
-    const sink = withSink();
-    const r = new FrameworkResizer({ storage, profiles, metrics: sink });
-    await r.ready();
-    assert.equal(r.metrics, sink);
   });
 
   test('the first ensure() and the first readAndQueue() both register the flush', async () => {
@@ -317,23 +235,24 @@ describe('flushAtShutdown', () => {
     ]) {
       resetResizerForTests();
       resetAppInstance();
-      const { events } = installBus();
-      const sink = withSink();
+      const { events, order } = installBus();
       const before = events.listenerCount('shutdown');
-      const r = new FrameworkResizer({ storage, profiles, metrics: sink });
+      const r = new FrameworkResizer({ storage, profiles });
       // Nothing is registered until the first call, so importing src/resizer.ts stays free.
       assert.equal(events.listenerCount('shutdown'), before);
       await call(r);
       assert.equal(events.listenerCount('shutdown'), before + 1);
+      metricsOf(r).read('ready');
       events.emit('shutdown');
-      assert.equal(sink.flushed, 1);
+      assert.equal(order.length, 2);
+      assert.match(order[0], / s: reads \d \(/);
     }
   });
 });
 
 test('FrameworkResizer refuses a removed option', () => {
   installApp();
-  for (const option of ['engine', 'decoders']) {
+  for (const option of ['engine', 'decoders', 'metrics']) {
     assert.throws(
       () => new FrameworkResizer({ storage, [option]: {} }),
       configError(
@@ -342,20 +261,6 @@ test('FrameworkResizer refuses a removed option', () => {
       ),
     );
   }
-});
-
-test('a FrameworkResizer rejects metrics: null as new Resizer does; only undefined means the default', () => {
-  installApp();
-  assert.throws(
-    () => new FrameworkResizer({ storage, metrics: null as never }),
-    (e: unknown) =>
-      e instanceof ResizeSetupError &&
-      e.code === 'RESIZE_METRICS_INVALID' &&
-      e.retryable === false,
-  );
-  // The name stays free, and an undefined option is the default.
-  const r = new FrameworkResizer({ storage, metrics: undefined });
-  assert.ok(r.metrics instanceof LogMetrics);
 });
 
 test('storage comes from the config file: local', async () => {

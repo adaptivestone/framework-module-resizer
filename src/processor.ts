@@ -17,7 +17,6 @@ import type {
 } from './contracts/decoder.ts';
 import type { HookName } from './contracts/hooks.ts';
 import type { MediaStore } from './contracts/media.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { LeasedTask, TaskEvent } from './contracts/taskQueue.ts';
 import { decoder } from './decoders/sharp.ts';
@@ -40,7 +39,7 @@ import { randomHex } from './helpers/random.ts';
 import { rasterProblem } from './helpers/raster.ts';
 import type { HookBus } from './hooks.ts';
 import { requireMediaId } from './images.ts';
-import { errorCodeLabel, NoopMetrics } from './metrics.ts';
+import type { Metrics } from './metrics.ts';
 import type { PipelineRegistry } from './pipelines.ts';
 import {
   type CompiledVariant,
@@ -501,8 +500,7 @@ interface RenderPendingArgs {
   signal?: AbortSignal;
   stop?: AbortSignal; // the worker's stop: the steps' `meta.signal`
   detached?: AbortSignal; // aborts at the stop deadline
-  mode: 'task' | 'inline'; // how the variants are recorded on the metrics sink
-  taskId?: string; // the queued task's id, in task mode
+  mode: 'task' | 'inline'; // whose log lines: the worker's or ensure()'s
 }
 
 interface RenderPendingResult {
@@ -550,14 +548,11 @@ export interface ProcessorDeps {
   config: ResizeConfig;
   logger: ResizeLogger;
   name: string; // the Resizer's name: part of every preview identity
-  // Where each variant is recorded (a Resizer passes its bound sink); default: nothing is recorded.
-  metrics?: ResizeMetrics;
+  metrics: Metrics;
   // Whether the files a write leaves unreferenced are deleted, on a storage with delete() (the
   // Resizer's resolved `cleanup`); default false.
   cleanup?: boolean;
 }
-
-const noMetrics = new NoopMetrics();
 
 /**
  * Renders the previews of one Resizer: inline for a caller, or for one queued task. Also fires
@@ -566,7 +561,6 @@ const noMetrics = new NoopMetrics();
 export class Processor {
   readonly #deps: ProcessorDeps;
   readonly #recorder: PreviewRecorder;
-  readonly #metrics: ResizeMetrics;
   // The resolved `cleanup`: whether the files a write leaves unreferenced are deleted.
   readonly #cleanup: boolean;
   // Whether a media store that dropped the dimension backfill was warned about.
@@ -574,7 +568,6 @@ export class Processor {
 
   constructor(deps: ProcessorDeps) {
     this.#deps = deps;
-    this.#metrics = deps.metrics ?? noMetrics;
     this.#cleanup = deps.cleanup ?? false;
     this.#recorder = new PreviewRecorder({
       media: deps.media,
@@ -739,7 +732,6 @@ export class Processor {
       stop: opts.stop,
       detached: opts.detached,
       mode: 'task',
-      taskId: task.taskId,
     }).catch(async (err: unknown) => {
       // A final failure says nothing about an original that replaced the one it came from: the next
       // delivery renders the new one. Only a final failure pays for this read, and a reload that
@@ -973,10 +965,17 @@ export class Processor {
       stop,
       detached,
       mode,
-      taskId,
     } = args;
-    const { catalog, config, hooks, logger, name, pipelines, storage } =
-      this.#deps;
+    const {
+      catalog,
+      config,
+      hooks,
+      logger,
+      metrics,
+      name,
+      pipelines,
+      storage,
+    } = this.#deps;
     const { limits } = config;
     // An inline failure is the caller's, and no worker is involved: its lines must not claim one.
     const who = mode === 'inline' ? 'resize ensure' : 'resize worker';
@@ -1032,38 +1031,15 @@ export class Processor {
     const notFresh = requested.filter(
       (v) => !freshAtLoad.has(catalog.identity(scope, v)),
     );
-    // One variant on the metrics sink: its time, its outcome, and the bytes it uploaded.
-    const metrics = this.#metrics;
-    const recordVariant = (
-      identity: string,
-      format: string,
-      ms: number,
-      outcome: 'stored' | 'failed',
-      extra: { code?: string; bytes?: number } = {},
-    ): void => {
-      metrics.timing(
-        'resize.variant',
+    const recordFailed = (plan: VariantPlan, ms: number, error?: unknown) =>
+      metrics.variantFailed({
+        identity: plan.identity,
+        mediaId,
+        pipeline: pipelineName,
+        format: plan.variant.format,
         ms,
-        {
-          pipeline: pipelineName,
-          format,
-          mode,
-          outcome,
-          ...(extra.code === undefined ? {} : { code: extra.code }),
-        },
-        {
-          mediaId,
-          identity,
-          ...(taskId === undefined ? {} : { taskId }),
-        },
-      );
-      if (extra.bytes !== undefined) {
-        metrics.count('resize.variant.bytes', extra.bytes, {
-          pipeline: pipelineName,
-          format,
-        });
-      }
-    };
+        error,
+      });
     // Only compiled catalog variants reach this method; startup verifies their encoders.
     let pending = notFresh;
     // Everything requested is already fresh or cannot be encoded: no download.
@@ -1190,13 +1166,7 @@ export class Processor {
       if (notRetryable(failure)) {
         finalFailures.add(plan.identity);
       }
-      recordVariant(
-        plan.identity,
-        plan.variant.format,
-        performance.now() - started,
-        'failed',
-        errorCodeLabel(failure),
-      );
+      recordFailed(plan, performance.now() - started, failure);
     };
     /** Fails each pending variant that needs more raw pixels than the limit, and plans the rest. */
     const refuseOverLimit = (
@@ -1509,13 +1479,7 @@ export class Processor {
       });
       if (recorded.failure) {
         for (const { plan } of rendered) {
-          recordVariant(
-            plan.identity,
-            plan.variant.format,
-            durations.get(plan) ?? 0,
-            'failed',
-            errorCodeLabel(recorded.failure.error),
-          );
+          recordFailed(plan, durations.get(plan) ?? 0, recorded.failure.error);
         }
         throw recorded.failure.error;
       }
@@ -1525,13 +1489,11 @@ export class Processor {
         generated.map((row) => catalog.identity(scope, row)),
       );
       for (const { plan, row } of rendered) {
-        recordVariant(
-          plan.identity,
-          plan.variant.format,
-          durations.get(plan) ?? 0,
-          kept.has(plan.identity) ? 'stored' : 'failed',
-          kept.has(plan.identity) ? { bytes: row.bytes } : {},
-        );
+        if (kept.has(plan.identity)) {
+          metrics.variantStored(row.bytes ?? 0);
+        } else {
+          recordFailed(plan, durations.get(plan) ?? 0);
+        }
       }
       const held = new Set([...generated, original].map(describeRef));
       removed = recorded.removed.filter((row) => !held.has(describeRef(row)));

@@ -7,7 +7,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import { localImports, sourceFiles } from './testHelpers/imports.ts';
 
 const CORE_FILES = sourceFiles().filter(
@@ -104,45 +103,10 @@ test('lock settings are validated only in the core', () => {
     sourceFiles().filter(
       (f) =>
         f !== 'coordination.ts' &&
-        f !== 'errorCodes.ts' &&
         /RESIZE_CONFIG_COORDINATION_INVALID/.test(read(f)),
     ),
     [],
   );
-});
-
-// The metrics sink labels a failure only with a code the module itself raises (anything else is
-// 'other'), so the list of codes must follow the sources: a new code joins it, and a code no
-// source raises any more leaves it. The second scan skips errorCodes.ts, which holds every entry.
-test('every error code a shipped file uses is in RESIZE_ERROR_CODES, and every entry is used', () => {
-  // Comments are stripped first. Limits: a `//` in a string not after `:` cuts the rest of its
-  // line, and a `/*` in a string hides the code up to the next `*/`.
-  const codesIn = (files: string[]): Set<string> => {
-    const codes = new Set<string>();
-    for (const f of files) {
-      const code = read(f)
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/(^|[^:])\/\/.*$/gm, '$1');
-      for (const match of code.matchAll(/'(RESIZE_[A-Z0-9_]+)'/g)) {
-        codes.add(match[1]);
-      }
-    }
-    return codes;
-  };
-  const files = sourceFiles();
-  assert.ok(files.includes('errorCodes.ts'), 'sanity check: the list is seen');
-  assert.deepEqual(
-    [...codesIn(files)].filter((code) => !RESIZE_ERROR_CODES.has(code)),
-    [],
-    'codes missing from RESIZE_ERROR_CODES',
-  );
-  const used = codesIn(files.filter((f) => f !== 'errorCodes.ts'));
-  assert.deepEqual(
-    [...RESIZE_ERROR_CODES].filter((code) => !used.has(code)),
-    [],
-    'RESIZE_ERROR_CODES entries no shipped file uses',
-  );
-  assert.ok(RESIZE_ERROR_CODES.has('RESIZE_METRICS_INVALID'));
 });
 
 // The Processor renders through the decoder and the plan: no source kind gets a branch.
@@ -198,7 +162,7 @@ test('the module-state scan sees typed collections, var and let', () => {
 
 // Per-process state lives in the core's process registry, which resetResizerForTests() clears: the
 // framework adapter keeps none of its own, except the caches of validated config files, keyed by
-// the config objects, and the sinks to flush at shutdown, keyed by the app's event bus. Each is
+// the config objects, and the metrics to flush at shutdown, keyed by the app's event bus. Each is
 // keyed by what it describes, so it cannot outlive it.
 test('the framework adapter keeps no module-level state except the caches keyed by the config objects and the flush list keyed by the app event bus', () => {
   const allowed = new Set([

@@ -3,8 +3,8 @@ import { readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { describe, test } from 'node:test';
 // The real export surface — if AGENTS.md names something this entry doesn't export, fail.
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import * as mainEntry from './index.ts';
+import { RESIZE_ERROR_CODES } from './testHelpers/errorCodes.ts';
 
 const AGENTS_URL = new URL('../AGENTS.md', import.meta.url);
 const PKG_URL = new URL('../package.json', import.meta.url);

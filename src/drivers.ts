@@ -16,11 +16,6 @@ export {
   type MediaWriteExpectation,
 } from './contracts/media.ts';
 export {
-  type MetricContext,
-  type MetricLabels,
-  ResizeMetrics,
-} from './contracts/metrics.ts';
-export {
   ResizeStorage,
   type StorageDownloadOptions,
   type StorageUploadArgs,
@@ -37,11 +32,6 @@ export {
   type TaskEventHandler,
   TaskQueue,
 } from './contracts/taskQueue.ts';
-export {
-  LogMetrics,
-  type LogMetricsOptions,
-  NoopMetrics,
-} from './metrics.ts';
 export type {
   CoordinationOptions,
   DatabaseQueueConfig,

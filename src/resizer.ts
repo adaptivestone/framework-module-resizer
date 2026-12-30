@@ -12,7 +12,6 @@ import { defaultCoordination } from './config/resize.ts';
 import type { HookName, HookSignatures, HookTaps } from './contracts/hooks.ts';
 import type { LockStore } from './contracts/locks.ts';
 import type { MediaStore } from './contracts/media.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { TaskQueue } from './contracts/taskQueue.ts';
@@ -31,7 +30,7 @@ import {
 import { logNeverThrow } from './helpers/log.ts';
 import { HookBus } from './hooks.ts';
 import { previewScope, requireMediaId } from './images.ts';
-import { boundMetrics, isMetrics, LogMetrics } from './metrics.ts';
+import { Metrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { describeRef } from './previewRecorder.ts';
 import { Processor } from './processor.ts';
@@ -78,9 +77,6 @@ export interface ResizerOptions {
   // on first use (the framework adapter reads its config file lazily). Nested keys are optional.
   config?: ResizeConfigInput | (() => ResizeConfigInput);
   logger?: ResizeLogger; // default: console
-  // Where reads, uploads, variants and task outcomes are reported; default: new LogMetrics(logger),
-  // one summary line per window and one line per task outcome. new NoopMetrics() turns it off.
-  metrics?: ResizeMetrics;
   storage: ResizeStorage | LazyPart<ResizeStorage>; // REQUIRED: files (originals, previews)
   media: MediaStore | LazyPart<MediaStore>; // REQUIRED: media documents and their previews
   // Locks for queued work, e.g. mongoParts(…).locks. Required beside a task queue without
@@ -117,8 +113,7 @@ const registry = new Registry<Resizer>();
 /** The processor of queued tasks and inline renders. */
 export let processorOf: (resizer: Resizer) => Processor;
 
-/** The guarded metrics sink: labelled with the Resizer, its labels bounded, never throwing. */
-export let metricsOf: (resizer: Resizer) => ReturnType<typeof boundMetrics>;
+export let metricsOf: (resizer: Resizer) => Metrics;
 
 /**
  * The validated `cooldownMs` and `gateTtlMs` (the defaults without a task queue it can use) and the
@@ -229,10 +224,7 @@ export class Resizer<Name extends string = string> {
   readonly #config: () => ResizeConfigInput;
   #resolvedConfig: ResizeConfig | undefined;
   readonly logger: ResizeLogger;
-  // The host's metrics sink (or the default LogMetrics), and the guarded view of it that labels
-  // every call with this Resizer and never throws.
-  readonly #metrics: ResizeMetrics;
-  readonly #boundMetrics: ReturnType<typeof boundMetrics>;
+  readonly #metrics: Metrics;
   // The drivers as given, and the ones built so far: a part given as a function is built on its
   // first use, and a build that throws runs again on the next.
   readonly #sources: Pick<ResizerOptions, keyof Parts>;
@@ -253,7 +245,7 @@ export class Resizer<Name extends string = string> {
 
   static {
     processorOf = (resizer) => resizer.#services().processor;
-    metricsOf = (resizer) => resizer.#boundMetrics;
+    metricsOf = (resizer) => resizer.#metrics;
     taskCoordinationOf = (resizer) => {
       resizer.#services();
       return {
@@ -292,7 +284,7 @@ export class Resizer<Name extends string = string> {
       });
     }
     // The same for a removed option.
-    for (const option of ['engine', 'decoders']) {
+    for (const option of ['engine', 'decoders', 'metrics']) {
       if (Object.hasOwn(opts, option)) {
         throw new ResizeConfigError(
           `resize: the \`${option}\` option was removed — see UPGRADING.md`,
@@ -311,13 +303,6 @@ export class Resizer<Name extends string = string> {
     if (!opts.media) {
       throw mediaRequired();
     }
-    // Checked by shape, not class: a sink from a duplicate package copy or a plain object works.
-    if (opts.metrics !== undefined && !isMetrics(opts.metrics)) {
-      throw new ResizeSetupError(
-        'resize: `metrics` must have count() and timing() functions — e.g. new LogMetrics(logger) or new NoopMetrics()',
-        { code: 'RESIZE_METRICS_INVALID', retryable: false },
-      );
-    }
     if (opts.cleanup !== undefined && typeof opts.cleanup !== 'boolean') {
       throw new ResizeConfigError('resize: `cleanup` must be true or false', {
         code: 'RESIZE_CONFIG_INVALID',
@@ -335,14 +320,7 @@ export class Resizer<Name extends string = string> {
     }
     this.logger = opts.logger ?? console;
     this.name = name;
-    this.#metrics = opts.metrics ?? new LogMetrics(this.logger);
-    // A pipeline name the host never registered is unbounded: it is labelled 'unregistered'.
-    this.#boundMetrics = boundMetrics(this.#metrics, {
-      resizer: name,
-      logger: this.logger,
-      pipelineLabel: (pipeline) =>
-        this.hasPipeline(pipeline) ? pipeline : 'unregistered',
-    });
+    this.#metrics = new Metrics(name, this.logger);
     // erasableSyntaxOnly: no parameter properties — assign fields explicitly.
     this.#sources = {
       storage: opts.storage,
@@ -427,11 +405,6 @@ export class Resizer<Name extends string = string> {
     return this.#queueName;
   }
 
-  /** The metrics sink: the `metrics` option as given, or the default LogMetrics on `logger`. */
-  get metrics(): ResizeMetrics {
-    return this.#metrics;
-  }
-
   /**
    * Build the parts and the services now, as the first call of any method does. In this order: the
    * image config is read and validated; the queue name is read and validated; a Resizer with a
@@ -475,7 +448,7 @@ export class Resizer<Name extends string = string> {
       const uploader = new Uploader({
         storage,
         config,
-        metrics: this.#boundMetrics,
+        metrics: this.#metrics,
       });
       const processor = new Processor({
         catalog,
@@ -486,7 +459,7 @@ export class Resizer<Name extends string = string> {
         config,
         logger: this.logger,
         name: this.name,
-        metrics: this.#boundMetrics,
+        metrics: this.#metrics,
         cleanup: this.#cleanup(),
       });
       const operations = new ProfileOperations({
@@ -496,7 +469,7 @@ export class Resizer<Name extends string = string> {
         logger: this.logger,
         media,
         storage,
-        metrics: this.#boundMetrics,
+        metrics: this.#metrics,
         queueName,
         dispatcher: () => {
           if (this.#queueFailure) {

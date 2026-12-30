@@ -13,8 +13,7 @@
 //   locks (SQS); none beside the database queue, which keeps the gate in its task rows, and none
 //   for an inline-only Resizer;
 // - coordination: `coordination` in src/config/resize.ts, which the core validates;
-// - logger: the app's;
-// - metrics: a LogMetrics on that logger, whose open window is written on the app's `shutdown`.
+// - logger: the app's. The open window of the metrics is written on the app's `shutdown`.
 // Options win over the config files. Every part is built on first use: nothing is read from the
 // app before, and an AWS package (an optional peer) is imported by the first call that needs it.
 
@@ -27,8 +26,7 @@ import {
   configuredOptions,
   type ConfigSource as FactorySource,
 } from '../factory/createResizer.ts';
-import { LogMetrics } from '../metrics.ts';
-import { Resizer, type ResizerOptions } from '../resizer.ts';
+import { metricsOf, Resizer, type ResizerOptions } from '../resizer.ts';
 import type {
   CoordinationOptions,
   FrameworkResizeConfig,
@@ -112,12 +110,6 @@ export class FrameworkResizer<
       ...rest,
       drivers,
       logger: logger ?? appLogger,
-      // Only an option left out takes the default: any other value, null included, goes to the
-      // core's check.
-      metrics:
-        rest.metrics === undefined
-          ? new LogMetrics(logger ?? appLogger)
-          : rest.metrics,
       // One task queue per process, built with the app logger, never one Resizer's.
       shareQueues: SHARED_QUEUES,
       queueLogger: appLogger,
@@ -127,7 +119,7 @@ export class FrameworkResizer<
 
   protected override onServicesBuilt(): void {
     try {
-      flushAtShutdown(this.metrics);
+      flushAtShutdown(metricsOf(this));
     } catch {
       // No app yet, or a fake one: nothing to listen on, and a first call must not fail for it.
     }

@@ -30,7 +30,7 @@ import {
 } from './errors.ts';
 import { FrameworkResizer } from './framework/resizer.ts';
 import { resetResizerForTests } from './resizer.ts';
-import { MemoryTaskQueue, recordingMetrics } from './testHelpers/fakes.ts';
+import { MemoryTaskQueue, recordedMetrics } from './testHelpers/fakes.ts';
 import {
   makeImageConfig,
   makeResizeConfig,
@@ -120,7 +120,7 @@ interface World {
 function world({ config = {}, storage: over }: World = {}) {
   const uploads: StorageUploadArgs[] = [];
   const files = new Map<string, Buffer>();
-  const metrics = recordingMetrics();
+  const { metrics, lines } = recordedMetrics();
   const uploader = new Uploader({
     storage: {
       download: async (ref) => files.get((ref as { key: string }).key) as never,
@@ -140,7 +140,7 @@ function world({ config = {}, storage: over }: World = {}) {
     metrics,
     config: makeImageConfig(config),
   });
-  return { uploader, uploads, files, metrics };
+  return { uploader, uploads, files, metrics, lines };
 }
 
 interface Refusal {
@@ -193,7 +193,11 @@ async function localFs(t: TestContext) {
   });
   const storage = new LocalFsStorage({ rootDir, publicBaseUrl: '/media' });
   const uploader = (config: DeepPartial<ResizeConfig> = {}) =>
-    new Uploader({ storage, config: makeImageConfig(config) });
+    new Uploader({
+      storage,
+      config: makeImageConfig(config),
+      metrics: recordedMetrics().metrics,
+    });
   return { rootDir, privateDir, uploader };
 }
 
@@ -1322,49 +1326,18 @@ describe('adoptOriginal', () => {
   });
 });
 
-test('each upload and each adoption is timed with its outcome; only an upload counts bytes', async () => {
-  const started = performance.now();
-  const { uploader, metrics } = world();
+test('an upload is counted as stored, with its bytes, or as rejected; an adoption is not counted', async () => {
+  const { uploader, metrics, lines } = world();
   const { storageRef } = await uploader.upload({ body: png });
   await assert.rejects(uploader.upload({ body: Buffer.alloc(0) }));
   await uploader.adopt({ storageRef });
   await assert.rejects(uploader.adopt({} as AdoptOriginalOpts));
-  // A rejection that is no module error is recorded without a code.
-  const hostile = new Error('hostile');
-  await assert.rejects(
-    uploader.adopt({
-      get storageRef(): never {
-        throw hostile;
-      },
-    }),
-    same(hostile),
+  metrics.flush();
+  assert.equal(lines.length, 1);
+  assert.ok(
+    lines[0].endsWith(` s: uploads 2 (${png.length} bytes, rejected 1)`),
+    lines[0],
   );
-  assert.deepEqual(
-    metrics.calls.map(({ kind, name, labels }) => [kind, name, labels]),
-    [
-      ['timing', 'resize.upload', { outcome: 'stored', format: 'png' }],
-      ['count', 'resize.upload.bytes', { format: 'png' }],
-      [
-        'timing',
-        'resize.upload',
-        { outcome: 'rejected', code: 'RESIZE_ORIGINAL_EMPTY' },
-      ],
-      ['timing', 'resize.adopt', { outcome: 'adopted', format: 'png' }],
-      [
-        'timing',
-        'resize.adopt',
-        { outcome: 'rejected', code: 'RESIZE_ORIGINAL_STORAGE_REF_INVALID' },
-      ],
-      ['timing', 'resize.adopt', { outcome: 'rejected' }],
-    ],
-  );
-  const elapsed = performance.now() - started;
-  for (const { kind, value } of metrics.calls) {
-    assert.ok(
-      kind === 'count' ? value === png.length : value >= 0 && value <= elapsed,
-      `${kind} ${value}`,
-    );
-  }
 });
 
 test('the default settings refuse a cut file and an SVG', async () => {

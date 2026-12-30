@@ -1,10 +1,9 @@
-// Worker startup wiring, including its checks, task routing, metrics and diagnostic messages.
+// Worker startup wiring, including its checks, task routing and diagnostic messages.
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import sharp from 'sharp';
 import type { LeasedTask } from './contracts/taskQueue.ts';
 import { ResizeSetupError } from './errors.ts';
-import { NoopMetrics } from './metrics.ts';
 import {
   Resizer,
   type ResizerOptions,
@@ -19,7 +18,7 @@ import {
 } from './testHelpers/fakes.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import type { ResizeLogger } from './types.d.ts';
-import { flushMetrics, prepareServing, runWorker } from './worker.ts';
+import { prepareServing, runWorker } from './worker.ts';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -30,7 +29,6 @@ const make = (options: Partial<ResizerOptions>): Resizer =>
     storage: memoryStorage().storage,
     media: fakeMedia(),
     locks: memoryLocks(),
-    metrics: new NoopMetrics(),
     logger: silentLogger,
     ...options,
   });
@@ -154,41 +152,6 @@ test('prepareServing tunes Sharp last: a start check that fails leaves it as it 
     logger: silentLogger,
   });
   assert.equal(sharp.concurrency(), before + 1);
-});
-
-test('flushMetrics waits at most the bound it is given', async () => {
-  const hung = make({
-    tasks: new PlainTaskQueue(),
-    metrics: {
-      count() {},
-      timing() {},
-      flush: () => new Promise<void>(() => {}),
-    },
-  });
-  await hung.ready();
-  const started = performance.now();
-  await flushMetrics([hung], 50);
-  assert.ok(performance.now() - started < 1000);
-});
-
-test('flushMetrics never waits past its own 5 s bound, whatever it is given', async (t) => {
-  const hung = make({
-    tasks: new PlainTaskQueue(),
-    metrics: {
-      count() {},
-      timing() {},
-      flush: () => new Promise<void>(() => {}),
-    },
-  });
-  await hung.ready();
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let settled = false;
-  void flushMetrics([hung], 60_000).then(() => {
-    settled = true;
-  });
-  t.mock.timers.tick(5_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(settled, true);
 });
 
 test('worker startup refuses a profile format that Sharp cannot write', async () => {

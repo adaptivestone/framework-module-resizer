@@ -13,10 +13,8 @@ import {
   type ResizeError,
   ResizeSetupError,
 } from '../errors.ts';
-import { LogMetrics } from '../metrics.ts';
 import {
   getResizer,
-  metricsOf,
   Resizer,
   resetResizerForTests,
   sharedPart,
@@ -30,7 +28,6 @@ import {
   memoryStorage,
   memoryStorageDriver,
   PlainTaskQueue,
-  recordingMetrics,
   silentLogger,
 } from '../testHelpers/fakes.ts';
 import { workUntil } from '../testHelpers/work.ts';
@@ -166,7 +163,7 @@ test('a config object and one call: a storage driver registered by name and the 
 });
 
 test('a removed option is refused, not ignored', () => {
-  for (const option of ['engine', 'decoders']) {
+  for (const option of ['engine', 'decoders', 'metrics']) {
     assert.throws(
       () =>
         buildLazyResizer(
@@ -787,29 +784,6 @@ test('options win over the config: storage, media, tasks: false, queueName', asy
   await given.ready();
   assert.strictEqual(given.tasks, tasks);
   assert.equal(fake.built.at(-1)?.taskQueueCalls.length, 0);
-});
-
-test('a metrics option reaches the Resizer; without one it is a LogMetrics on its logger', () => {
-  const memory = memoryStorageDriver();
-  const config = { storage: { driver: 'memory' } } as const;
-  const sink = recordingMetrics();
-  const metered = buildLazyResizer(config, {
-    name: 'metered',
-    drivers: { storage: { memory } },
-    media: fakeMedia(),
-    metrics: sink,
-    logger: silentLogger,
-  });
-  assert.strictEqual(metered.metrics, sink);
-  metricsOf(metered).count('resize.read', 1);
-  assert.deepEqual(sink.calls[0].labels, { resizer: 'metered' });
-
-  const plain = buildLazyResizer(config, {
-    drivers: { storage: { memory } },
-    media: fakeMedia(),
-    logger: silentLogger,
-  });
-  assert.ok(plain.metrics instanceof LogMetrics);
 });
 
 test('configuredOptions: media (and locks beside a task queue in code) are readable at once; shareQueues keeps the task queue in the registry', async () => {

@@ -11,8 +11,8 @@ import { processorOf } from './resizer.ts';
 import {
   type docMedia,
   MemoryTaskQueue,
-  recordingMetrics,
   refKey,
+  silentLogger,
 } from './testHelpers/fakes.ts';
 import {
   createdRows,
@@ -212,10 +212,10 @@ test('an invalid preview locator fails its variant without committing it', async
 });
 
 test('a malformed committed response is a final store-contract error', async () => {
-  const metrics = recordingMetrics();
+  const info: string[] = [];
   const world = await profileWorld({
     body,
-    metrics,
+    logger: { ...silentLogger, info: (line) => info.push(line) },
     wrapMedia: (store) => ({
       ...store,
       commit: async () => ({ status: 'committed', stored: [], removed: [] }),
@@ -231,10 +231,10 @@ test('a malformed committed response is a final store-contract error', async () 
     'RESIZE_MEDIA_COMMIT_RESULT_INVALID',
   );
   assert.equal(result.status === 'failed' && result.retryable, false);
-  assert.equal(
-    metrics.calls.find((call) => call.name === 'resize.variant')?.labels
-      .outcome,
-    'failed',
+  assert.equal(info.length, 1);
+  assert.match(
+    info[0],
+    /^resize: variant .+ of media m failed in \d+ ms \(Resizer 'default', pipeline 'default', format 'webp', code RESIZE_MEDIA_COMMIT_RESULT_INVALID\)$/,
   );
   assert.equal(
     world.deleted.length,

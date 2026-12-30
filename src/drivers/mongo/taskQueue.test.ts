@@ -25,7 +25,7 @@ import { consume } from '../../testHelpers/consume.ts';
 import {
   docMedia,
   fakeMedia,
-  recordingMetrics,
+  recordedMetrics,
 } from '../../testHelpers/fakes.ts';
 import { makeImageConfig } from '../../testHelpers/resizeConfig.ts';
 import { timingOf } from '../../timing.ts';
@@ -2660,7 +2660,7 @@ describe('Consumer with MongoTaskQueue', () => {
         requested: 1,
         retryable: reason !== 'not retryable',
       });
-      const metrics = recordingMetrics();
+      const { metrics, lines } = recordedMetrics();
       const reports: {
         event: string;
         status: unknown;
@@ -2724,9 +2724,7 @@ describe('Consumer with MongoTaskQueue', () => {
       );
       assert.equal(deliveries[1].previews.length, 2);
       assert.deepEqual(
-        metrics.calls
-          .filter((call) => call.name === 'resize.task')
-          .map((call) => call.labels.outcome),
+        lines.map((line) => / (\w+) in \d+ ms /.exec(line)?.[1]),
         ['failed', 'completed'],
       );
       assert.equal(errors.length, 0);

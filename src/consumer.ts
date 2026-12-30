@@ -4,14 +4,13 @@
 // maxAttempts, non-retryable errors), the dead-letter cooldown, the gate lock of a queue without
 // gatesByTask, task events, and the metrics of claims and task outcomes. Backends only implement
 // the atomic TaskQueue operations. The host logger is called only through logNeverThrow, so a
-// logger that throws never stops the loop. A task's failure is logged here, whatever the metrics
-// sink is. A thrown value may be host code, so it is read only through the guarded helpers of
-// helpers/log.ts: it cannot stop the loop, and the module's own line is always one line. The stack
-// of an unexpected error follows that line as the logger prints it, so later lines are not ours. A
-// task observer is host code too: the loop waits for it up to a bound (OBSERVER_STOP_GRACE_MS).
+// logger that throws never stops the loop. A thrown value may be host code, so it is read only
+// through the guarded helpers of helpers/log.ts: it cannot stop the loop, and the module's own line
+// is always one line. The stack of an unexpected error follows that line as the logger prints it, so
+// later lines are not ours. A task observer is host code too: the loop waits for it up to a bound
+// (OBSERVER_STOP_GRACE_MS).
 import { defaultCoordination } from './config/resize.ts';
 import type { LockStore } from './contracts/locks.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type {
   ClaimedTask,
   ClaimOptions,
@@ -31,7 +30,7 @@ import {
 } from './helpers/log.ts';
 import { MAX_TIMER_MS, sleep } from './helpers/sleep.ts';
 import { gateKey } from './lockKeys.ts';
-import { errorCodeLabel } from './metrics.ts';
+import type { Metrics } from './metrics.ts';
 import { queueIo } from './queueIo.ts';
 import type { QueueTiming } from './timing.ts';
 import type { QueueTimingOptions, ResizeLogger } from './types.d.ts';
@@ -96,9 +95,9 @@ export interface ConsumerDeps {
   // for, and the lock store that holds its gate lock on a queue without gatesByTask. Undefined, or
   // absent: the default cooldown and no gate lock.
   coordinationOf?: (task: LeasedTask) => TaskCoordination | undefined;
-  // Optional, must not throw: the metrics sink of the task's Resizer, where its claim wait and its
-  // outcome are recorded. Undefined, or absent: nothing is recorded for the task.
-  metricsOf?: (task: LeasedTask) => ResizeMetrics | undefined;
+  // Optional, must not throw: the metrics of the task's Resizer. Undefined, or absent: nothing is
+  // recorded for the task.
+  metricsOf?: (task: LeasedTask) => Metrics | undefined;
   // Optional: the stop deadline, in ms after run()'s signal aborts. Every wait after the stop ends
   // by then, apart from a task's observers (OBSERVER_STOP_GRACE_MS): a queue call not answered is
   // left to its lease, and a handler still running is detached. Unset: no deadline.
@@ -113,13 +112,6 @@ interface ClaimStart {
   start: number;
   stop: AbortSignal;
 }
-
-// The `outcome` label of a task event on the metrics sink.
-const OUTCOMES: Record<TaskEvent, string> = {
-  completed: 'completed',
-  failed: 'failed',
-  deadLettered: 'dead',
-};
 
 // The gate lock of a task on a queue without gatesByTask. Such a queue cannot tell that a task of
 // the same Resizer, media, pipeline and queue is already active, so the Dispatcher takes a lock in
@@ -354,12 +346,7 @@ export class Consumer {
           continue;
         }
         const claimedAt = performance.now();
-        metricsOf?.(toLeasedTask(task))?.timing(
-          'resize.claim',
-          claimedAt - waitStart,
-          { queue },
-          { taskId: task.taskId },
-        );
+        metricsOf?.(toLeasedTask(task))?.claimed(claimedAt - waitStart);
         const coordination = coordinationOf?.(toLeasedTask(task));
         // A database starts the lease before its claim reply arrives. A broker may have spent
         // most of that time long polling, so the start of the call is only a lower bound. In
@@ -832,10 +819,10 @@ export class Consumer {
   }
 
   /**
-   * A task's outcome, once the queue took it: recorded on its Resizer's metrics sink, labelled
-   * with the queue this loop consumes and timed from its claim, then sent to the observers. The
-   * queue a payload names is the producer's (an SQS body), so a different one is context only.
-   * `rendered` is what the handler resolved on a completed task; only that outcome passes it.
+   * A task's outcome, once the queue took it: recorded in its Resizer's metrics, with the queue
+   * this loop consumes (a payload can name another one) and the time since its claim, then sent to
+   * the observers. `rendered` is what the handler resolved on a completed task; only that outcome
+   * passes it.
    */
   async #report(
     event: TaskEvent,
@@ -844,24 +831,12 @@ export class Consumer {
     claim: ClaimStart,
     rendered?: unknown,
   ): Promise<void> {
-    this.#deps.metricsOf?.(toLeasedTask(task))?.timing(
-      'resize.task',
-      performance.now() - claim.start,
-      {
-        queue: claim.queue,
-        pipeline: task.pipeline,
-        outcome: OUTCOMES[event],
-        ...errorCodeLabel(error),
-      },
-      {
-        taskId: task.taskId,
-        mediaId: task.mediaId,
-        attempts: task.attempts,
-        variants: task.previews.length,
-        ...(typeof rendered === 'number' ? { rendered } : {}),
-        ...(task.queue === claim.queue ? {} : { payloadQueue: task.queue }),
-      },
-    );
+    this.#deps.metricsOf?.(toLeasedTask(task))?.taskEnded(event, task, {
+      queue: claim.queue,
+      ms: performance.now() - claim.start,
+      error,
+      rendered,
+    });
     const { events, logger, timing } = this.#deps;
     const waitStart = performance.now();
     const observers = Promise.try(() =>

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import sharp from 'sharp';
 import type { MediaLike, MediaStore } from './drivers.ts';
 import { createResizer, type ProfileCatalog } from './index.ts';
-import { processorOf } from './resizer.ts';
+import { metricsOf, processorOf } from './resizer.ts';
 import {
   docMedia,
   MemoryTaskQueue,
@@ -263,6 +263,26 @@ test('a changed quality, pipeline version or source makes stored previews missin
   file.original.sourceRevision = 'new-bytes-at-the-same-address';
   assert.equal(other.read(file, ['article'])[0].status, 'missing');
   assert.equal(images.read(file, ['article'])[0].status, 'missing');
+});
+
+test('a read counts once, by its worst entry', async () => {
+  const lines: string[] = [];
+  const log = { ...logger, info: (line?: string) => lines.push(String(line)) };
+  const { images, file, build } = await world(undefined, log);
+  await images.ensure('a', 'article', { mode: 'inline' });
+  metricsOf(images).flush();
+  images.read(file, 'article');
+  images.read(file, []);
+  images.read(file, ['article', 'avatar']); // one is missing
+  images.read({ id: 'a' }, 'article'); // unavailable: no original
+  metricsOf(images).flush();
+  const other = await build(70);
+  other.read(file, 'article'); // stale
+  metricsOf(other).flush();
+  assert.deepEqual(
+    lines.slice(1).map((line) => / s: (.*)$/.exec(line)?.[1]),
+    ['reads 4 (ready 2, suppressed 1, failed 1)', 'reads 1 (suppressed 1)'],
+  );
 });
 
 test('a projection missing counters after invalidation queues the live generation once', async () => {

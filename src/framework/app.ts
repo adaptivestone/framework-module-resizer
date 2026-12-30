@@ -3,8 +3,8 @@
 // never does, so the core runs without @adaptivestone/framework.
 import type { EventEmitter } from 'node:events';
 import { appInstance } from '@adaptivestone/framework/helpers/appInstance.js';
-import type { ResizeMetrics } from '../contracts/metrics.ts';
 import { ResizeSetupError } from '../errors.ts';
+import type { Metrics } from '../metrics.ts';
 import type { ResizeLogger } from '../types.d.ts';
 
 /** The slice of the framework app the adapter and the framework drivers use. */
@@ -42,42 +42,30 @@ export const appLogger: ResizeLogger = {
   info: (msg, ...rest) => getApp().logger.info(msg, ...rest),
   warn: (msg, ...rest) => getApp().logger.warn(msg, ...rest),
   error: (msg, ...rest) => getApp().logger.error(msg, ...rest),
-  // Always present, so a `new LogMetrics(logger, { debug: true })` on this logger can write debug
-  // lines; an app logger without a debug function drops them.
-  debug: (msg: string, ...rest: unknown[]) => {
-    const { logger } = getApp();
-    if (typeof logger.debug === 'function') {
-      logger.debug(msg, ...rest);
-    }
-  },
 };
 
 // Keyed by the app's event bus, so it cannot outlive it. One listener per bus, whatever the number
-// of sinks: more than ten listeners print MaxListenersExceededWarning.
-const flushing = new WeakMap<object, Set<ResizeMetrics>>();
+// of Resizers: more than ten listeners print MaxListenersExceededWarning.
+const flushing = new WeakMap<object, Metrics[]>();
 
-/** Write the sink's open window on the framework's `shutdown`, before its logger closes. */
-export function flushAtShutdown(sink: ResizeMetrics): void {
+/** Write the open window on the framework's `shutdown`, before its logger closes. */
+export function flushAtShutdown(metrics: Metrics): void {
   const events = getApp().events;
   if (typeof events?.prependOnceListener !== 'function') {
     return;
   }
   const known = flushing.get(events);
   if (known) {
-    known.add(sink);
+    known.push(metrics);
     return;
   }
-  const sinks = new Set([sink]);
-  flushing.set(events, sinks);
+  const all = [metrics];
+  flushing.set(events, all);
   // First in line: the framework's logger closes on the same event, and drops any line after that.
   events.prependOnceListener('shutdown', () => {
     flushing.delete(events);
-    for (const each of sinks) {
-      try {
-        void Promise.resolve(each.flush?.()).catch(() => {});
-      } catch {
-        // A host's sink must not break the host's shutdown.
-      }
+    for (const each of all) {
+      each.flush();
     }
   });
 }

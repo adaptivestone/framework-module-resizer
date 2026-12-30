@@ -16,7 +16,6 @@ import type { ResizeStorage } from './contracts/storage.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import { S3Storage } from './drivers/s3.ts';
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import {
   ResizeConfigError,
   ResizeError,
@@ -29,9 +28,11 @@ import {
 import { writeExpectation } from './helpers/mediaRevision.ts';
 import { importDriver } from './helpers/peers.ts';
 import { requireMediaId } from './images.ts';
+import { Metrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { processorOf, Resizer, resetResizerForTests } from './resizer.ts';
+import { RESIZE_ERROR_CODES } from './testHelpers/errorCodes.ts';
 import { errorTableRows } from './testHelpers/errorTable.ts';
 import {
   asS3Client,
@@ -75,6 +76,7 @@ const uploader = ({
   new Uploader({
     storage: storage as ResizeStorage,
     config: makeImageConfig(config),
+    metrics: new Metrics('default', silentLogger),
   });
 const upload = (
   body: unknown,
@@ -639,7 +641,6 @@ const NOT_READ = [
   'RESIZE_FS_PRIVATE_ROOT_PUBLIC',
   'RESIZE_LOCKS_REQUIRED',
   'RESIZE_MEDIA_REQUIRED',
-  'RESIZE_METRICS_INVALID',
   'RESIZE_MEDIA_COMMIT_MISSING',
   'RESIZE_MONGO_INDEX_MISSING',
   'RESIZE_MONGO_LOCK_MODEL_OUTDATED',

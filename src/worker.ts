@@ -7,9 +7,8 @@
 // another Resizer's task.
 // Each task runs with the Resizer named in it and that Resizer's coordination (the cooldown of a
 // dead-letter, and the lock store of the gate lock on a task queue without gatesByTask), and its
-// events go to that Resizer's observers; its claim wait and outcome go to that Resizer's metrics
-// sink, and each served sink is flushed once when the worker stops. The host logger is called only
-// through logNeverThrow, so a logger that throws never stops it.
+// events go to that Resizer's observers; its claim wait and outcome go to that Resizer's metrics.
+// The host logger is called only through logNeverThrow, so a logger that throws never stops it.
 // The work itself is the Resizer's Processor (src/processor.ts).
 // Framework hosts start it through `runResizeWorker()` (src/framework/worker.ts), which adds the
 // process signals and the app logger.
@@ -176,54 +175,6 @@ export function shownValue(value: unknown): string {
     return inspect(value, { customInspect: false });
   } catch {
     return `a value of type ${typeof value}`;
-  }
-}
-
-// The longest the stop waits for one metrics sink's flush(): a sink that hangs must not keep the
-// worker from returning.
-const METRICS_FLUSH_TIMEOUT_MS = 5_000;
-
-/**
- * Flush the metrics of `resizers` once per distinct sink (Resizers given one sink share it), each
- * waited for until it settles or `waitMs` has passed, at most METRICS_FLUSH_TIMEOUT_MS. Never
- * rejects: the bound sink logs a failing flush.
- */
-export async function flushMetrics(
-  resizers: readonly Resizer[],
-  waitMs = METRICS_FLUSH_TIMEOUT_MS,
-): Promise<void> {
-  const wait = Math.min(Math.max(0, waitMs), METRICS_FLUSH_TIMEOUT_MS);
-  const seen = new Set<object>();
-  const flushes: Promise<void>[] = [];
-  for (const resizer of resizers) {
-    if (seen.has(resizer.metrics)) {
-      continue;
-    }
-    seen.add(resizer.metrics);
-    flushes.push(
-      withinFlushTimeout(Promise.resolve(metricsOf(resizer).flush()), wait),
-    );
-  }
-  await Promise.all(flushes);
-}
-
-/**
- * `flush`, or `waitMs`, whichever comes first. The stop awaits this wait, so its timer stays ref'd,
- * as the Consumer's awaited waits do: the process lives until the flush settles or the bound ends,
- * and the timer is cleared as soon as the flush settles.
- */
-async function withinFlushTimeout(
-  flush: Promise<void>,
-  waitMs: number,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, waitMs);
-  });
-  try {
-    await Promise.race([flush, late]);
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -535,9 +486,10 @@ export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
     );
   } finally {
     opts.signal.removeEventListener('abort', onAbort);
-    // What the sinks still hold (LogMetrics: the open summary window) is written before the worker
-    // returns, as a process often exits right after.
-    await flushMetrics(resizers);
+    // Before the worker returns: a process often exits right after.
+    for (const resizer of resizers) {
+      metricsOf(resizer).flush();
+    }
   }
   if (firstFailure) {
     throw firstFailure.error;

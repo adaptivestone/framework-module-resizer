@@ -1,12 +1,12 @@
 import type { Catalog, CompiledProfile } from './catalog.ts';
 import type { MediaStore } from './contracts/media.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { type Dispatcher, noQueueResult } from './dispatcher.ts';
 import { ResizeSetupError } from './errors.ts';
 import { isModuleError, logNeverThrow } from './helpers/log.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { requireMediaId } from './images.ts';
+import type { Metrics } from './metrics.ts';
 import type { CompiledVariant } from './plan.ts';
 import type { Processor } from './processor.ts';
 import type {
@@ -44,7 +44,7 @@ interface Services {
   storage: ResizeStorage;
   media: MediaStore;
   name: string;
-  metrics: ResizeMetrics;
+  metrics: Metrics;
   logger: ResizeLogger;
   queueName: string;
   dispatcher: () => Dispatcher | undefined;
@@ -181,21 +181,13 @@ export class ProfileOperations {
         return { ...key, status: 'unavailable', reason: 'url' };
       }
     });
-    const counts = { ready: 0, missing: 0, unavailable: 0 };
-    for (const entry of result) {
-      counts[entry.status]++;
-    }
-    metrics.count(
-      'resize.read',
-      1,
-      {
-        outcome: counts.unavailable
-          ? 'failed'
-          : counts.missing
-            ? 'suppressed'
-            : 'ready',
-      },
-      counts,
+    const statuses = new Set(result.map(({ status }) => status));
+    metrics.read(
+      statuses.has('unavailable')
+        ? 'failed'
+        : statuses.has('missing')
+          ? 'suppressed'
+          : 'ready',
     );
     return result;
   }

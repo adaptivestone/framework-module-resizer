@@ -291,7 +291,7 @@ const CHECK_TYPES = `import {
   type MediaInput, type ResizerConfig,
 } from '@adaptivestone/framework-module-resize';
 import {
-  type DriverRegistry, LockStore, type ResizeStorage, MediaStore, NoopMetrics,
+  type DriverRegistry, LockStore, type ResizeStorage, MediaStore,
   type QueueConfig, type StorageDriver, type StorageRef, type TaskQueue,
 } from '@adaptivestone/framework-module-resize/drivers.js';
 import {
@@ -500,10 +500,6 @@ const core = () =>
 // Removing a media's previews of one pipeline resolves with the storage refs for the host to delete.
 const invalidateOpts: InvalidateOpts = { mediaId:'m1', pipeline: 'watermark' };
 const invalidated = (): Promise<StorageRef[]> => core().invalidate(invalidateOpts);
-// NoopMetrics takes the ResizeMetrics arguments, and still takes none.
-new NoopMetrics().count();
-new NoopMetrics().timing();
-new NoopMetrics().count('resize.read', 1, { outcome: 'ready' });
 void [
   media,
   core,

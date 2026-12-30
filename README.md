@@ -503,7 +503,6 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_MEDIA_REVISION_MISSING` | `false` | `original.sourceRevision` is missing → save the whole object from `uploadOriginal()` |
 | `RESIZE_MEDIA_ROW_NOT_KEPT` | `true` | `MongoMediaStore.commit()` was called with a row without `identity`, or without the observed previews → pass on the arguments unchanged if you wrap the store |
 | `RESIZE_MEDIA_STILL_EXISTS` | `true` | `deleteMedia()` found the document in the database; nothing was deleted → delete the document first |
-| `RESIZE_METRICS_INVALID` | — | `metrics` lacks `count()` or `timing()`, or `summaryIntervalMs` is not a positive integer → fix the option |
 | `RESIZE_MONGO_INDEX_MISSING` | — | The `ResizeTask` collection lacks its unique index `{ resizer: 1, fileId: 1, pipeline: 1, queue: 1 }` with `partialFilterExpression: { active: true }` → run `ResizeTask.createIndexes()` in a migration |
 | `RESIZE_MONGO_LOCK_MODEL_OUTDATED` | — | The lock model has no `owner` field → add `owner: { type: String }` |
 | `RESIZE_MONGO_MEDIA_MODEL_OUTDATED` | — | The media schema lacks fields → spread `resizeMediaSchemaFragment`. A hand-written schema needs all the [media fields](./docs/storage.md#media-fields) |
@@ -829,37 +828,16 @@ export const resizer = constructOnce();
 Each Resizer logs one `info` line per minute in which something happened, and one line per task attempt and per failed preview:
 
 ```text
-resize: Resizer 'default' over 60 s: reads 1200 (ready 1150, suppressed 38, failed 12), uploads 25 (31457280 bytes), variants 75 (5242880 bytes), claims 12 (average wait 840 ms)
+resize: Resizer 'default' over 60 s: reads 1200 (ready 1150, suppressed 38, failed 12), uploads 25 (31457280 bytes, rejected 2), variants 75 (5242880 bytes), claims 12 (average wait 840 ms)
+resize: task 6931a0 of media 6931b7 completed in 412 ms (Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 3)
+resize: variant default:default:@card:webp of media 6931b7 failed in 35 ms (Resizer 'default', pipeline 'default', format 'webp', code RESIZE_SOURCE_TOO_LARGE)
 ```
 
-`suppressed` reads had a missing preview, `failed` reads an unavailable one. To turn the lines off pass `metrics: new NoopMetrics()`. To change them pass `metrics: new LogMetrics(logger, { summaryIntervalMs: 300000, debug: true })`. Both classes are in `…/drivers.js`. A short script can call `await resizer.metrics.flush?.()` before it ends.
+- `reads`: `suppressed` reads had a missing preview, `failed` reads an unavailable one.
+- `variants`: the previews stored.
+- `claims`: the tasks the worker took, and how long it had waited for each.
 
-### Your own metrics sink
-
-To feed Prometheus or StatsD, pass as `metrics` an object with these methods:
-
-```ts
-import type { ResizeMetrics } from '@adaptivestone/framework-module-resize/drivers.js';
-
-export const metrics: ResizeMetrics = {
-  count(name, value, labels, context) {}, // add `value` to a counter
-  timing(name, ms, labels, context) {}, // record a duration
-  async flush() {}, // optional; a stopping worker waits for it, at most 5 s
-};
-```
-
-`labels` have few different values, so a metrics backend can group by them. Every call has the label `resizer`. `context` has ids: use it only in logs. The module does not wait for `count()` and `timing()`, and an error in them breaks nothing.
-
-| Event | Kind | Labels |
-|---|---|---|
-| `resize.read` | count | `outcome`: `ready`, `suppressed`, `failed` |
-| `resize.upload` | timing | `outcome`: `stored`, `rejected`; `format`, `code` |
-| `resize.upload.bytes` | count | `format` |
-| `resize.adopt` | timing | `outcome`: `adopted`, `rejected`; `format`, `code` |
-| `resize.variant` | timing | `outcome`: `stored`, `failed`; `pipeline`, `format`, `mode`, `code` |
-| `resize.variant.bytes` | count | `pipeline`, `format` |
-| `resize.task` | timing | `outcome`: `completed`, `failed`, `dead`; `queue`, `pipeline`, `code` |
-| `resize.claim` | timing: how long the worker waited for a task | `queue` |
+The last summary is written when the worker stops or the framework app shuts down. To feed Prometheus or StatsD, use the [hooks](#hooks).
 
 ## Package exports
 
@@ -868,7 +846,7 @@ Most apps need only the main entry and `…/framework.js`.
 | Import | Purpose and public names |
 |---|---|
 | `@adaptivestone/framework-module-resize` | Application API<br>`ResizeError`, `Resizer`, `createResizer`, `getResizer`, `hasOriginal`, `runWorker`, `CreateResizerOptions`, `ResizerConfig`, `ResizerOptions`, `RunWorkerOptions`, `AdoptOriginalOpts`, `EnsureOptions`, `InvalidateOpts`, `MediaInput`, `Original`, `Preview`, `PreviewReport`, `ProfileCatalog`, `ProfileRead`, `ProfileResult`, `ResizeConfigInput`, `ResizeProfile`, `UploadOriginalOpts` |
-| `…/drivers.js` | Extension contracts and metrics<br>`LockStore`, `LogMetrics`, `MediaStore`, `NoopMetrics`, `ResizeMetrics`, `ResizeStorage`, `TaskQueue`, `DriverContext`, `DriverRegistry`, `StorageDriver`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `MetricContext`, `MetricLabels`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `LogMetricsOptions`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
+| `…/drivers.js` | Extension contracts<br>`LockStore`, `MediaStore`, `ResizeStorage`, `TaskQueue`, `DriverContext`, `DriverRegistry`, `StorageDriver`, `LockOperationOptions`, `MediaCommit`, `MediaCommitResult`, `MediaInvalidation`, `MediaInvalidationResult`, `MediaWriteExpectation`, `StorageDownloadOptions`, `StorageUploadArgs`, `ClaimedTask`, `ClaimOptions`, `FailOptions`, `LeasedTask`, `NewTask`, `QueueOperationOptions`, `TaskAddResult`, `TaskEvent`, `TaskEventHandler`, `CoordinationOptions`, `DatabaseQueueConfig`, `DeferredDelete`, `FrameworkWorkerConfig`, `LocalStorageConfig`, `LoadedMedia`, `MediaLike`, `MissingPreview`, `MongoDatabaseConfig`, `OriginalFormat`, `PreviewFormat`, `PreviewScope`, `QueueConfig`, `QueueTimingOptions`, `ResizeConfig`, `ResizeFailOn`, `ResizeLimits`, `ResizeLogger`, `S3StorageConfig`, `SqsQueueConfig`, `StorageConfig`, `StorageRef` |
 | `…/pipeline.js` | Image transforms and hooks<br>`rasterToSharp`, `sharpToRaster`, `Raster`, `RasterInfo`, `HookName`, `HookSignatures`, `HookTaps`, `BeforeStep`, `Pipeline`, `VariantStep`, `ProfileGeometry`, `ProfileVariant` |
 | `…/errors.js` | Error classes<br>`ResizeConfigError`, `ResizeError`, `ResizeGenerateError`, `ResizeMediaError`, `ResizeNoOriginalError`, `ResizeOriginalError`, `ResizeSecurityError`, `ResizeSetupError`, `ResizeStorageError`, `ResizeErrorOptions` |
 | `…/testing.js` | Registry isolation in tests<br>`resetResizerForTests` |

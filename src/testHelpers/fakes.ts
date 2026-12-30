@@ -8,7 +8,7 @@
 // wraps one so a test can stop an idle worker once its work is handled. fakeDatabaseParts are
 // database parts whose task queue is a MemoryTaskQueue; memoryStorage keeps files in a map;
 // memoryStorageDriver is the storage driver a test registers by name;
-// silentLogger drops every message; recordingMetrics keeps every metrics call; refKey reads the
+// silentLogger drops every message; recordedMetrics keeps the lines of a Metrics; refKey reads the
 // key of a fake storage ref; asS3Client types a recording fake as the S3 SDK client.
 import type { S3Client } from '@aws-sdk/client-s3';
 import type { DatabaseParts, StorageDriver } from '../contracts/drivers.ts';
@@ -19,11 +19,6 @@ import type {
   MediaInvalidation,
   MediaStore,
 } from '../contracts/media.ts';
-import type {
-  MetricContext,
-  MetricLabels,
-  ResizeMetrics,
-} from '../contracts/metrics.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
 import {
   type ClaimedTask,
@@ -38,6 +33,7 @@ import { storedDims } from '../freshness.ts';
 import { generationKeys } from '../helpers/mediaRevision.ts';
 import { randomHex } from '../helpers/random.ts';
 import { canonicalizeVariants } from '../images.ts';
+import { Metrics } from '../metrics.ts';
 import type {
   MediaLike,
   Preview,
@@ -71,45 +67,13 @@ export const silentLogger: ResizeLogger = {
   error() {},
 };
 
-/** One call a recordingMetrics() sink received; labels and context default to {}. */
-export interface MetricCall {
-  kind: 'count' | 'timing';
-  name: string;
-  value: number;
-  labels: MetricLabels;
-  context: MetricContext;
-}
-
-/** A metrics sink that keeps every call in `calls` and counts its flush() calls in `flushes`. */
-export function recordingMetrics(): ResizeMetrics & {
-  calls: MetricCall[];
-  flushes: number;
-} {
-  const calls: MetricCall[] = [];
-  const sink = {
-    calls,
-    flushes: 0,
-    count: (
-      name: string,
-      value: number,
-      labels: MetricLabels = {},
-      context: MetricContext = {},
-    ) => {
-      calls.push({ kind: 'count', name, value, labels, context });
-    },
-    timing: (
-      name: string,
-      value: number,
-      labels: MetricLabels = {},
-      context: MetricContext = {},
-    ) => {
-      calls.push({ kind: 'timing', name, value, labels, context });
-    },
-    flush: () => {
-      sink.flushes += 1;
-    },
+/** A Resizer's metrics that write their lines to `lines`. */
+export function recordedMetrics(): { metrics: Metrics; lines: string[] } {
+  const lines: string[] = [];
+  const info = (line: string) => {
+    lines.push(line);
   };
-  return sink;
+  return { metrics: new Metrics('default', { ...silentLogger, info }), lines };
 }
 
 /** In-memory locks (no expiry). Owners are honoured: only the holder extends or releases a lock. */
