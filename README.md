@@ -670,7 +670,7 @@ const tasks = new SqsTaskQueue({
 - The Resizer also needs `locks`. A framework app uses the framework's `Lock` model.
 - The module itself sends dead tasks to `deadLetterQueueUrl`. If the queue also has a redrive policy, set its `maxReceiveCount` above `maxAttempts`.
 - The API needs `sqs:SendMessage`. The worker needs `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility` and `sqs:DeleteMessage`, and `sqs:SendMessage` on the dead-letter queue.
-- Use a separate SQS queue for each environment and for each group of workers. A worker gives back a task of a Resizer that it does not know, and the task is dead after `maxAttempts` deliveries, which takes only seconds.
+- Use a separate SQS queue for each environment and for each group of workers. A worker fails a task of a Resizer that it does not know, and the task is dead after `maxAttempts` deliveries.
 - `verify()` checks that the AWS package is installed.
 
 ### Drivers by name

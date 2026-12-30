@@ -293,8 +293,6 @@ export async function prepareServing(
   // name, constructed in this process or not, is not served.
   const ownerOf = (task: LeasedTask) =>
     resizers.find((r) => r.name === task.resizer);
-  const notServed = (task: LeasedTask) =>
-    `Resizer '${task.resizer}' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)`;
   // Every claim names these, so a task queue that filters claims hands out only their tasks.
   const served: readonly string[] = [...names];
   // The coordination of the task's Resizer: the cooldown of its dead-letter, and the lock store of
@@ -318,44 +316,21 @@ export async function prepareServing(
       return undefined;
     }
   };
-  // Events go to the observers of the task's Resizer. A task of a Resizer not served has events
-  // only when a task queue hands it out and cannot give it back, so it fails: they are logged and
-  // dropped. A dead-letter's cooldown is already set: the Consumer sets it before the event fires.
+  // Events go to the observers of the task's Resizer: none for a Resizer not served. A dead-letter's
+  // cooldown is already set: the Consumer sets it before the event fires.
   const events: TaskEventHandler = async (event, task, error) => {
     const owner = ownerOf(task);
-    if (!owner) {
-      logNeverThrow(
-        logger,
-        `resize worker: ${event} for task ${task.taskId} dropped — ${notServed(task)}`,
-      );
-      return;
+    if (owner) {
+      await processorOf(owner).notify(event, task, error);
     }
-    await processorOf(owner).notify(event, task, error);
   };
 
   // What the Consumer of one task queue for one consumed name is built from. A task of a Resizer
-  // not served is never run here. A task queue that filters claims does not hand one out. One that
-  // does not, with `release`, gives it back for a worker that serves it (`accepts`), even when
-  // other task queue objects over the same tasks hid it from the startup check. Otherwise it fails
-  // with RESIZE_NO_RESIZER, so it retries and then dead-letters. Each such Resizer is logged once
-  // per task queue, not per task or name.
-  const reportedOn = new Map<TaskQueue, Set<string>>();
+  // not served is never run here. A task queue that filters claims does not hand one out; from any
+  // other it fails with RESIZE_NO_RESIZER and is tried again after its backoff, maybe by a worker
+  // that serves it, even when other task queue objects over the same tasks hid it from the startup
+  // check.
   const depsOf = (queue: string, tasks: TaskQueue): ConsumerDeps => {
-    const givesBack =
-      typeof tasks.release === 'function' && !tasks.claimFilters;
-    const fate = givesBack
-      ? 'its tasks are given back to the queue for a worker that serves it'
-      : tasks.claimFilters
-        ? 'this task queue handed its task out although it filters claims, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)'
-        : 'this task queue cannot give tasks back, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)';
-    const reported = reportedOn.get(tasks) ?? new Set<string>();
-    reportedOn.set(tasks, reported);
-    const report = (task: LeasedTask) => {
-      if (!reported.has(task.resizer)) {
-        reported.add(task.resizer);
-        logNeverThrow(logger, `resize worker: ${notServed(task)} — ${fate}`);
-      }
-    };
     return {
       tasks,
       // Checked at start by verifyQueueOf, so this reads the cached value.
@@ -367,22 +342,13 @@ export async function prepareServing(
         const owner = ownerOf(task);
         return owner ? metricsOf(owner) : undefined;
       },
-      accepts: givesBack
-        ? (task) => {
-            if (ownerOf(task)) {
-              return true;
-            }
-            report(task);
-            return false;
-          }
-        : undefined,
       handle: async (task, taskOpts) => {
         const owner = ownerOf(task);
         if (!owner) {
-          report(task);
-          throw new ResizeSetupError(`resize worker: ${notServed(task)}`, {
-            code: 'RESIZE_NO_RESIZER',
-          });
+          throw new ResizeSetupError(
+            `resize worker: Resizer '${task.resizer}' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)`,
+            { code: 'RESIZE_NO_RESIZER' },
+          );
         }
         return runTask(owner, task, taskOpts);
       },
@@ -411,10 +377,9 @@ export interface RunWorkerOptions {
   // The Resizers to serve; default: every Resizer registered when the worker starts. Tasks and
   // events are routed by name among these only: a task of any other Resizer is never run here. A
   // task queue that filters claims never hands this worker another Resizer's task. On one that
-  // does not, such a task goes back to the queue for a worker that serves it, or, without
-  // `release`, fails with RESIZE_NO_RESIZER (it retries, then dead-letters) and its events are
-  // logged and dropped; and a Resizer registered at start that shares such a task queue must be
-  // listed too (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
+  // does not, such a task fails with RESIZE_NO_RESIZER (it retries, then dead-letters); and a
+  // Resizer registered at start that shares such a task queue must be listed too
+  // (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
   resizers?: Resizer[];
   // Default none (no deadline); 0 to 2147483647 — bounds a stop: this many ms after `signal` aborts,
   // a task still running is detached and no queue or lock call is waited for, so 0 detaches a

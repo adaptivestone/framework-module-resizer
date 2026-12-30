@@ -354,11 +354,9 @@ test('a queue that filters claims leaves an unlisted Resizer unclaimed', async (
   assert.equal(b.uploads(), 0);
 });
 
-for (const releases of [false, true]) {
-  test(`an unserved Resizer on an unfiltered queue is ${releases ? 'given back' : 'failed with backoff'}`, async () => {
-    const tasks = releases
-      ? new ReleasingTaskQueue({ timing: fast })
-      : new PlainTaskQueue({ timing: { ...fast, maxAttempts: 1 } });
+for (const Queue of [PlainTaskQueue, ReleasingTaskQueue]) {
+  test(`the task of an unserved Resizer on an unfiltered ${Queue.name} fails and leaves the others alone`, async () => {
+    const tasks = new Queue({ timing: { ...fast, maxAttempts: 1 } });
     const s = await world({ tasks });
     // A foreign deployment's task is rejected before any media or profile is read.
     await tasks.add({
@@ -376,12 +374,8 @@ for (const releases of [false, true]) {
       { logger, resizers: [s.resizer] },
       () => own.status === 'completed',
     );
-    assert.equal(foreign.status, releases ? 'pending' : 'dead');
-    if (releases) {
-      assert.equal(foreign.attempts, 0);
-    } else {
-      assert.match(foreign.error ?? '', /not served/);
-    }
+    assert.equal(foreign.status, 'dead');
+    assert.match(foreign.error ?? '', /not served/);
     assert.equal(s.uploads(), 1);
   });
 }

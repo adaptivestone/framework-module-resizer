@@ -45,9 +45,9 @@ const other: LeasedTask = {
 
 afterEach(resetResizerForTests);
 
-test('a task of another Resizer is given back, even at maxAttempts 1', async (t) => {
+test('a task of another Resizer waits for its backoff, also on a queue that can give it back', async (t) => {
   const tasks = new ReleasingTaskQueue({
-    timing: { maxAttempts: 1, idlePollMs: 1 },
+    timing: { idlePollMs: 1, retryBackoffMs: { base: 60_000, max: 60_000 } },
   });
   const resizer = make({ tasks });
   await tasks.add({
@@ -60,7 +60,7 @@ test('a task of another Resizer is given back, even at maxAttempts 1', async (t)
   const stop = new AbortController();
   const [row] = tasks.rows;
   const watch = setInterval(() => {
-    if (tasks.releaseCalls.length >= 3 || row.status === 'dead') {
+    if (row.error || tasks.releaseCalls.length > 0) {
       stop.abort();
     }
   }, 1);
@@ -70,17 +70,14 @@ test('a task of another Resizer is given back, even at maxAttempts 1', async (t)
     resizers: [resizer],
     logger: silentLogger,
   });
-  assert.notEqual(row.status, 'dead');
-  assert.ok(tasks.releaseCalls.length >= 3, `${tasks.releaseCalls.length}`);
-});
-
-test('a worker keeps accepts on a queue that can give back', async () => {
-  const tasks = new ReleasingTaskQueue();
-  const serving = await prepareServing({
-    resizers: [make({ tasks })],
-    logger: silentLogger,
-  });
-  assert.equal(serving?.depsOf('default', tasks).accepts?.(other), false);
+  assert.deepEqual(tasks.releaseCalls, []);
+  assert.equal(row.status, 'pending');
+  assert.equal(row.attempts, 1);
+  assert.ok(row.availableAt > Date.now() + 30_000);
+  assert.equal(
+    row.error,
+    "ResizeSetupError: resize worker: Resizer 'other' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)",
+  );
 });
 
 test('prepareServing names the lanes and the served Resizers, and finds the owner of a task', async () => {
@@ -184,17 +181,6 @@ interface Wording {
   run: (opts: { logger: ResizeLogger }) => Promise<unknown>;
   worker: string[];
 }
-const notServedTask = async ({ logger }: { logger: ResizeLogger }) => {
-  const tasks = new PlainTaskQueue();
-  const serving = await prepareServing({
-    resizers: [make({ tasks })],
-    logger,
-  });
-  assert.ok(serving);
-  return serving.depsOf('default', tasks);
-};
-const NOT_SERVED_BY_WORKER =
-  "Resizer 'other' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)";
 const WORDINGS: Wording[] = [
   {
     what: 'an empty queue list',
@@ -284,24 +270,6 @@ const WORDINGS: Wording[] = [
       "resize worker: the task queue of Resizer(s) 'other' failed to load, so whether it is one this worker consumes for queue 'default' could not be determined — fix that task queue (the load error is the cause)",
     ],
   },
-  {
-    what: 'a task of a Resizer not served',
-    run: async (opts) =>
-      (await notServedTask(opts)).handle(other, {
-        signal: new AbortController().signal,
-      }),
-    worker: [
-      `resize worker: ${NOT_SERVED_BY_WORKER} — this task queue cannot give tasks back, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)`,
-      `resize worker: ${NOT_SERVED_BY_WORKER}`,
-    ],
-  },
-  {
-    what: 'an event of a Resizer not served',
-    run: async (opts) => (await notServedTask(opts)).events?.('failed', other),
-    worker: [
-      `resize worker: failed for task t dropped — ${NOT_SERVED_BY_WORKER}`,
-    ],
-  },
 ];
 
 for (const { what, run, worker } of WORDINGS) {
@@ -316,19 +284,3 @@ for (const { what, run, worker } of WORDINGS) {
     assert.deepEqual(lines, worker);
   });
 }
-
-test('a worker that can give a task back still says so, in its own words', async () => {
-  const lines: string[] = [];
-  const line = (message: string) => {
-    lines.push(message);
-  };
-  const tasks = new ReleasingTaskQueue();
-  const serving = await prepareServing({
-    resizers: [make({ tasks })],
-    logger: { info: line, warn: line, error: line },
-  });
-  serving?.depsOf('default', tasks).accepts?.(other);
-  assert.deepEqual(lines, [
-    `resize worker: ${NOT_SERVED_BY_WORKER} — its tasks are given back to the queue for a worker that serves it`,
-  ]);
-});

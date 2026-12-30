@@ -68,12 +68,6 @@ function deadReason(error: unknown, forceDead: boolean | undefined): string {
 export interface ConsumerDeps {
   tasks: TaskQueue;
   timing: QueueTiming; // the consumed queue name's complete timing (timingOf)
-  // Optional, must not throw: whether this worker runs `task` (default: every task). A task it
-  // does not accept is never handled: it goes back unprocessed for another worker (holding its
-  // gate lock, when coordinationOf gives one, as a task given back does), before the maxAttempts
-  // check, so it is never dead-lettered here, and the loop waits idlePollMs before its next claim,
-  // so a queue that holds only such tasks is not claimed in a tight loop.
-  accepts?: (task: LeasedTask) => boolean;
   // Runs one task: resolving completes it, rejecting fails it. A numeric `rendered` on the result
   // goes on the task's completed outcome. `signal` aborts on a lost lease, a timeout or the
   // shutdown; `stop` is run()'s signal, the shutdown alone; `detached` aborts at the stop deadline
@@ -279,7 +273,6 @@ export class Consumer {
     const {
       tasks,
       timing,
-      accepts,
       resizers,
       coordinationOf,
       metricsOf,
@@ -366,20 +359,9 @@ export class Consumer {
         }
         if (signal.aborted) {
           if (performance.now() < leaseDeadline) {
-            await this.#giveBackAtShutdown(task, coordination);
+            await this.#giveBack(task, coordination);
           }
           break;
-        }
-        // Not a task this worker runs (see ConsumerDeps.accepts): back to the queue for another.
-        if (accepts && !accepts(toLeasedTask(task))) {
-          await this.#giveBack(
-            task,
-            coordination,
-            `resize worker: task ${task.taskId} was given back: this worker does not accept it`,
-          );
-          waitStart = performance.now();
-          await sleep(idlePollMs, signal);
-          continue;
         }
         // Delivered more often than allowed (its workers kept crashing mid-task): dead, not
         // retried.
@@ -801,7 +783,7 @@ export class Consumer {
         // the task's timeout is a give-back too: the timeout only ended the wait for a stopped task.
         // A non-retryable error still dead-letters: the task proved it can never succeed before the
         // shutdown stopped it.
-        await this.#giveBackAtShutdown(task, coordination, {
+        await this.#giveBack(task, coordination, {
           gateDeadline,
           run,
           handlerError,
@@ -1314,10 +1296,14 @@ export class Consumer {
     }
   }
 
-  // The worker's shutdown stopped the task before or while it ran. `opts.handlerError`: what its
-  // handler rejected with, for the log line. It is usually the shutdown itself (the remaining
-  // variants were skipped), not a failure, and the task is given back all the same.
-  async #giveBackAtShutdown(
+  // The worker's shutdown stopped the task before or while it ran, so it goes back with no event, no
+  // backoff and, where the queue can release it, without counting the delivery. A queue without
+  // `release` retries it at once through `fail`; the delivery then counts, but it is never
+  // dead-lettered here. Its gate lock (when it has one) is held for gateTtlMs, as a freshly queued
+  // task holds it, so a long deploy does not reopen the gate. `opts.handlerError`: what its handler
+  // rejected with, for the log line. It is usually the shutdown itself (the remaining variants were
+  // skipped), not a failure.
+  async #giveBack(
     task: ClaimedTask,
     coordination: TaskCoordination | undefined,
     opts: {
@@ -1325,32 +1311,6 @@ export class Consumer {
       run?: GateRun;
       handlerError?: unknown;
     } = {},
-  ): Promise<void> {
-    const failure =
-      opts.handlerError === undefined
-        ? ''
-        : ` (stopped with: ${causeText(opts.handlerError)})`;
-    await this.#giveBack(
-      task,
-      coordination,
-      `resize worker: task ${task.taskId} was stopped by a worker shutdown`,
-      `resize worker: shutdown — task ${task.taskId} is back in the queue${failure}`,
-      opts,
-    );
-  }
-
-  // The task was not processed, so it goes back with no event, no backoff and, where the queue
-  // can release it, without counting the delivery. A queue without `release` retries it at once
-  // through `fail`, which records `reason`; the delivery then counts, but it is never dead-lettered
-  // here. Its gate lock (when it has one) is held for gateTtlMs, as a freshly queued task holds
-  // it, so a long deploy does not reopen the gate. `done`, when given, is logged at info once the
-  // task is back.
-  async #giveBack(
-    task: ClaimedTask,
-    coordination: TaskCoordination | undefined,
-    reason: string,
-    done?: string,
-    opts: { gateDeadline?: number; run?: GateRun } = {},
   ): Promise<void> {
     const { tasks, logger } = this.#deps;
     // The hold comes first, while the task is not back yet. It only extends the lock, never takes
@@ -1378,17 +1338,30 @@ export class Consumer {
         (ioSignal) =>
           tasks.release
             ? tasks.release(task, { signal: ioSignal })
-            : tasks.fail(task, { retryAt: new Date() }, reason, {
-                signal: ioSignal,
-              }),
+            : tasks.fail(
+                task,
+                { retryAt: new Date() },
+                `resize worker: task ${task.taskId} was stopped by a worker shutdown`,
+                { signal: ioSignal },
+              ),
         opts.run?.lease,
       );
-      if (held === true && opts.run) {
+      if (held !== true) {
+        return;
+      }
+      if (opts.run) {
         opts.run.terminal = true;
       }
-      if (held !== TIMED_OUT && held && done) {
-        logNeverThrow(logger, done, undefined, 'info');
-      }
+      const failure =
+        opts.handlerError === undefined
+          ? ''
+          : ` (stopped with: ${causeText(opts.handlerError)})`;
+      logNeverThrow(
+        logger,
+        `resize worker: shutdown — task ${task.taskId} is back in the queue${failure}`,
+        undefined,
+        'info',
+      );
     } catch (err) {
       logNeverThrow(
         logger,

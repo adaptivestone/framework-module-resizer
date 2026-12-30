@@ -240,7 +240,6 @@ describe('Resizer constructor — driver wiring', () => {
       hooks: { onPreviewGenerated: (row) => ran.push(row.format) },
     });
     r.hook('onPreviewGenerated', (row) => ran.push(row.sizeKey));
-    assert.equal(r.hasPipeline('photo'), true);
     const [result] = (await r.ensure('m1', ['card'], { mode: 'inline' }))
       .results;
     assert.equal(result.status, 'created');

@@ -122,8 +122,8 @@ export let metricsOf: (resizer: Resizer) => Metrics;
 export let taskCoordinationOf: (resizer: Resizer) => TaskCoordination;
 
 /**
- * The checks of verify() that need no queue name. It reads no timing. A lock store already in
- * `verified` is skipped, and one that passes is added, so a shared one is checked once.
+ * The checks of verify() that need no queue name. It reads no timing. A storage or lock store
+ * already in `verified` is skipped, and one that passes is added, so a shared one is checked once.
  */
 export let verifyServicesOf: (
   resizer: Resizer,
@@ -698,11 +698,6 @@ export class Resizer<Name extends string = string> {
         { code: 'RESIZE_QUEUE_NOT_SERVED' },
       );
     }
-  }
-
-  /** True when `name` is registered. `default` always exists: unregistered, it has no steps. */
-  hasPipeline(name: string): boolean {
-    return this.#pipelines.has(name);
   }
 
   /**

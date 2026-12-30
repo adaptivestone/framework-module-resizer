@@ -78,8 +78,8 @@ export type TaskAddResult =
 export interface ClaimOptions {
   /**
    * The Resizers this worker serves. A queue with `claimFilters` must claim only their tasks; one
-   * that ignores the option may hand out any Resizer's task, which the worker then gives back
-   * (`release`) or fails with RESIZE_NO_RESIZER, and must not declare `claimFilters`.
+   * that ignores the option may hand out any Resizer's task, which the worker then fails with
+   * RESIZE_NO_RESIZER, and must not declare `claimFilters`.
    */
   resizers?: readonly string[];
 }
@@ -207,13 +207,11 @@ export abstract class TaskQueue {
   ): Promise<boolean>;
 
   /**
-   * Optional: give a claimed task back unprocessed (the worker is shutting down, or the task is of
-   * a Resizer it does not serve). It becomes claimable at once, and this delivery should not count
-   * as an attempt; a backend that cannot take a delivery back (SQS counts receives) may still
-   * count it. On a queue with `gatesByTask` the task stays active. `false` means the lease was
-   * already lost. Without it the core retries a stopped task at once through `fail`, so the
-   * delivery counts, and a task of a Resizer the worker does not serve fails with
-   * RESIZE_NO_RESIZER (it retries, then dead-letters).
+   * Optional: give a claimed task back unprocessed, when the worker is shutting down. It becomes
+   * claimable at once, and this delivery should not count as an attempt; a backend that cannot take
+   * a delivery back (SQS counts receives) may still count it. On a queue with `gatesByTask` the task
+   * stays active. `false` means the lease was already lost. Without it the core retries a stopped
+   * task at once through `fail`, so the delivery counts.
    */
   release?(task: ClaimedTask, opts?: QueueOperationOptions): Promise<boolean>;
 

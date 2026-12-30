@@ -532,61 +532,6 @@ describe('Consumer', () => {
   });
 });
 
-describe('a task the Consumer does not accept', () => {
-  const idlePollMs = 40;
-
-  /** Run the loop with `accepts` returning false until the second claim, idlePollMs later. */
-  async function declineOnce(tasks: AnyQueue) {
-    // This claim is one more than maxAttempts allows, yet the task is not dead-lettered here.
-    tasks.rows[0].attempts = fastTiming.maxAttempts;
-    const claimedAt: number[] = [];
-    const claim = tasks.claim.bind(tasks);
-    tasks.claim = async (...args: Parameters<MemoryTaskQueue['claim']>) => {
-      claimedAt.push(performance.now());
-      return claimedAt.length === 1 ? claim(...args) : null;
-    };
-    const asked: LeasedTask[] = [];
-    const seen = await run(
-      tasks,
-      async () => {},
-      () => claimedAt.length >= 2,
-      {
-        accepts: (task) => {
-          asked.push(task);
-          return false;
-        },
-      },
-    );
-    assert.equal(seen.started, 0, 'the handler never ran');
-    assert.deepEqual(seen.events, []);
-    const gapMs = claimedAt[1] - claimedAt[0];
-    // Half, since a timer may fire a little early. A loop that does not wait claims again at once.
-    assert.ok(gapMs >= idlePollMs / 2, `claimed again after ${gapMs} ms`);
-    return { ...seen, asked };
-  }
-
-  test('is released unprocessed, even past maxAttempts, with no event or log; the next claim waits idlePollMs', async () => {
-    const tasks = await queued(ReleasingTaskQueue, { idlePollMs });
-    const { calls, asked } = await declineOnce(tasks);
-    assert.deepEqual(tasks.releaseCalls, ['task-1']);
-    assert.equal(tasks.rows[0].status, 'pending');
-    assert.equal(tasks.rows[0].attempts, 3, 'the delivery is not counted');
-    assert.equal(tasks.rows[0].error, undefined);
-    assert.deepEqual(calls, { info: [], warn: [], error: [] });
-    assert.equal(asked.length, 1);
-    assert.equal('token' in asked[0], false, 'accepts sees no lease token');
-  });
-
-  test('on a queue without release it is retried at once through fail: the delivery counts', async () => {
-    const tasks = await queued(PlainTaskQueue, { idlePollMs });
-    await declineOnce(tasks);
-    assert.equal(tasks.rows[0].status, 'pending', 'never dead-lettered here');
-    assert.equal(tasks.rows[0].attempts, 4);
-    assert.ok(tasks.rows[0].availableAt <= Date.now(), 'no backoff');
-    assert.match(tasks.rows[0].error ?? '', /does not accept/);
-  });
-});
-
 const key = gateKey('default', 'default', 'm1', 'default');
 
 /**
@@ -1865,25 +1810,15 @@ describe('side by side', { concurrency: true }, () => {
     }
 
     // gateTtlMs, not the lease and heartbeat (45 s) a running task holds it for.
-    for (const [what, opts] of [
-      ['given back at shutdown', {}],
-      ['the worker does not accept', { accepts: () => false }],
-    ] as const) {
-      test(`a task ${what} holds it for gateTtlMs, as a freshly queued task does`, async () => {
-        const locks = clockLocks();
-        const tasks = await gated(locks, {}, 5000, ReleasingTaskQueue);
-        await run(
-          tasks,
-          stoppedByShutdown,
-          (seen) => started(seen) || tasks.releaseCalls.length > 0,
-          { ...opts, ...gatedBy(locks) },
-        );
-        assert.deepEqual(tasks.releaseCalls, ['task-1']);
-        assert.equal(locks.entry(key)?.owner, 'g1');
-        const left = heldFor(locks);
-        assert.ok(left > 595_000 && left <= 600_000, `held for ${left} ms`);
-      });
-    }
+    test('a task given back at shutdown holds it for gateTtlMs, as a freshly queued task does', async () => {
+      const locks = clockLocks();
+      const tasks = await gated(locks, {}, 5000, ReleasingTaskQueue);
+      await run(tasks, stoppedByShutdown, started, gatedBy(locks));
+      assert.deepEqual(tasks.releaseCalls, ['task-1']);
+      assert.equal(locks.entry(key)?.owner, 'g1');
+      const left = heldFor(locks);
+      assert.ok(left > 595_000 && left <= 600_000, `held for ${left} ms`);
+    });
 
     test('a slow lock store gets one heartbeat extend at a time, and the release follows the task', async () => {
       // Each extend takes longer than a heartbeat (400 ms), and less than the gate bound (800 ms).

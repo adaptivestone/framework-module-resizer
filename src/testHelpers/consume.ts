@@ -15,7 +15,6 @@ export async function consume(
     handle: ConsumerDeps['handle'];
     onEvent?: TaskEventHandler;
     logger?: ResizeLogger;
-    accepts?: ConsumerDeps['accepts'];
     resizers?: ConsumerDeps['resizers'];
     coordinationOf?: ConsumerDeps['coordinationOf'];
     metricsOf?: ConsumerDeps['metricsOf'];
@@ -26,7 +25,6 @@ export async function consume(
   await new Consumer({
     tasks,
     timing: timingOf(tasks, opts.queue),
-    accepts: opts.accepts,
     handle: opts.handle,
     events: opts.onEvent,
     logger: opts.logger ?? console,
