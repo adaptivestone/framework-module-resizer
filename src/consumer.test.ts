@@ -821,7 +821,7 @@ describe('Consumer metrics', () => {
       line,
       /^resize: task task-1 of media m1 completed in \d+ ms \(Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 0 of 1\)$/,
     );
-    assert.match(summary, / s: claims 1 \(average wait \d+ ms\)$/);
+    assert.match(summary, / s: claims 1 \(average idle time \d+ ms\)$/);
   });
 
   test('a handler that resolves no number of rendered variants leaves it out', async () => {
@@ -881,7 +881,7 @@ describe('Consumer metrics', () => {
     };
     const [, summary] = await completedWith(undefined, tasks);
     const [, waited] =
-      /: claims 1 \(average wait (\d+) ms\)$/.exec(summary) ?? [];
+      /: claims 1 \(average idle time (\d+) ms\)$/.exec(summary) ?? [];
     assert.ok(Number(waited) >= 60, summary);
   });
 });

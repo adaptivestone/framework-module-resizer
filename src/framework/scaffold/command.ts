@@ -157,6 +157,7 @@ async function checkFiles(root: string, inline: boolean): Promise<number> {
     {
       target: RESIZER,
       validate: (c) => RESIZER_MARKERS.some((marker) => c.includes(marker)),
+      hint: `must hold ${RESIZER_MARKERS.map((marker) => `\`${marker}\``).join(' or ')}, since the API and the worker import the Resizer from it`,
     },
   ];
   if (!inline) {
@@ -270,7 +271,7 @@ async function ignoreLocalStorage(root: string): Promise<void> {
 const NEXT_COMMON = `  1. src/config/resize.ts: set mediaModelName to your media model ('File' is a guess) and check storage.
   2. Spread resizeMediaSchemaFragment into that model.
   3. Local storage: the framework serves no static files, so serve var/media at publicBaseUrl
-     (guide: "Serve local files"). Serve only that folder, never var/ itself.
+     ("Local files" in the package's AGENTS.md). Serve only that folder, never var/ itself.
      Set RESIZE_PUBLIC_BASE_URL in every deployed environment: unset, previews get localhost URLs.`;
 
 const NEXT_INLINE = `

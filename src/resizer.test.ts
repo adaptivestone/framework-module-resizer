@@ -635,6 +635,31 @@ describe('ports', () => {
     assert.deepEqual(warnings, []);
   });
 
+  test('verify() warns when a retention is set and cleanup is not', async () => {
+    const warnings: unknown[] = [];
+    const logger = { ...silent, warn: (line: unknown) => warnings.push(line) };
+    const verified = async (config: object, cleanup?: boolean) => {
+      warnings.length = 0;
+      await new Resizer({
+        logger,
+        storage: memoryStorage({ withDelete: true }).storage,
+        media: fakeMedia(),
+        config,
+        cleanup,
+      }).verify();
+      resetResizerForTests();
+      return warnings.map(String);
+    };
+    const [line, ...others] = await verified({ cleanupRetentionMs: 1000 });
+    assert.match(line, /`cleanupRetentionMs` does nothing without `cleanup`/);
+    assert.deepEqual(others, []);
+    const retention = { cleanupRetentionMs: 1000 };
+    assert.deepEqual(await verified({ ...retention, cleanup: true }), []);
+    assert.deepEqual(await verified({ ...retention, cleanup: false }), []);
+    assert.deepEqual(await verified(retention, true), []);
+    assert.deepEqual(await verified({}), []);
+  });
+
   test('a cleanup that is not a boolean is RESIZE_CONFIG_INVALID, as an option and as a config key', () => {
     const invalidCleanup = (e: unknown) =>
       e instanceof ResizeConfigError &&

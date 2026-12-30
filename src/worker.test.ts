@@ -540,7 +540,7 @@ test('the worker logs the task outcome, and the summary of its Resizers before i
   );
   assert.match(
     info[1],
-    /^resize: Resizer 'default' over \d+ s: variants 1 \(\d+ bytes\), claims 1 \(average wait \d+ ms\)$/,
+    /^resize: Resizer 'default' over \d+ s: variants 1 \(\d+ bytes\), claims 1 \(average idle time \d+ ms\)$/,
   );
   assert.ok(info[1].includes(`variants 1 (${bytes} bytes)`), info[1]);
 });

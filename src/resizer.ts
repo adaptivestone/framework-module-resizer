@@ -627,14 +627,26 @@ export class Resizer<Name extends string = string> {
    * served. Framework hosts call it after `Server.init()` to fail at boot instead of at the first
    * upload or read; it is the one call that rejects for a task queue that cannot be used (the read
    * path degrades instead).
-   * The worker runs the same checks for the queue names it consumes. It also logs a warning when
-   * `upload.maxBytes` is above `limits.sourceBytes`: the stricter limit wins, since a task could
-   * never read a larger stored file, so the host's larger number silently does nothing. Once per
-   * Resizer, it warns when `cleanup` is on and the storage has no `delete(ref)`.
+   * The worker runs the same checks for the queue names it consumes. It also logs a warning for a
+   * setting that silently does nothing: `cleanupRetentionMs` while `cleanup` is not set, and an
+   * `upload.maxBytes` above `limits.sourceBytes` (the stricter limit wins, since a task could never
+   * read a larger stored file). Once per Resizer, it warns when `cleanup` is on and the storage has
+   * no `delete(ref)`.
    */
   async verify(): Promise<void> {
     await this.#verifyServices(undefined);
-    const { upload, limits } = this.config;
+    const { upload, limits, cleanup, cleanupRetentionMs } = this.config;
+    if (
+      cleanupRetentionMs !== undefined &&
+      (this.#cleanupOption ?? cleanup) === undefined
+    ) {
+      logNeverThrow(
+        this.logger,
+        'resize: `cleanupRetentionMs` does nothing without `cleanup`, so replaced files stay in storage — set cleanup: true to delete them, or cleanup: false to keep them',
+        undefined,
+        'warn',
+      );
+    }
     if (upload.maxBytes > limits.sourceBytes) {
       logNeverThrow(
         this.logger,

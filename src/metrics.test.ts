@@ -70,7 +70,7 @@ describe('the summary line', () => {
     metrics.read('failed');
     mock.timers.tick(60_000);
     assert.deepEqual(lines, [
-      "resize: Resizer 'default' over 60 s: reads 4 (ready 1, suppressed 1, failed 2), uploads 3 (150 bytes, rejected 1), variants 2 (300 bytes), claims 2 (average wait 20 ms)",
+      "resize: Resizer 'default' over 60 s: reads 4 (ready 1, suppressed 1, failed 2), uploads 3 (150 bytes, rejected 1), variants 2 (300 bytes), claims 2 (average idle time 20 ms)",
     ]);
   });
 

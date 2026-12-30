@@ -827,14 +827,14 @@ export const resizer = constructOnce();
 Each Resizer logs one `info` line per minute in which something happened, and one line per task attempt and per failed preview:
 
 ```text
-resize: Resizer 'default' over 60 s: reads 1200 (ready 1150, suppressed 38, failed 12), uploads 25 (31457280 bytes, rejected 2), variants 75 (5242880 bytes), claims 12 (average wait 840 ms)
+resize: Resizer 'default' over 60 s: reads 1200 (ready 1150, suppressed 38, failed 12), uploads 25 (31457280 bytes, rejected 2), variants 75 (5242880 bytes), claims 12 (average idle time 840 ms)
 resize: task 6931a0 of media 6931b7 completed in 412 ms (Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 3)
 resize: variant default:default:@card:webp of media 6931b7 failed in 35 ms (Resizer 'default', pipeline 'default', format 'webp', code RESIZE_SOURCE_TOO_LARGE)
 ```
 
 - `reads`: `suppressed` reads had a missing preview, `failed` reads an unavailable one.
 - `variants`: the previews stored.
-- `claims`: the tasks the worker took, and how long it had waited for each.
+- `claims`: the tasks the worker took, and how long it had no work before each. This is not how long the tasks waited.
 
 The last summary is written when the worker stops or the framework app shuts down. To feed Prometheus or StatsD, use the [hooks](#hooks).
 

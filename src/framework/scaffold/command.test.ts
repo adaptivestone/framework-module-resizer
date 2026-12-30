@@ -259,7 +259,10 @@ describe('runScaffold — --check', () => {
     await writeFile(join(root, RESIZER), 'export const resizer = {};\n');
     const { code, out } = await run(['--check']);
     assert.equal(code, 1);
-    assert.match(out, /drift\s+src\/resizer\.ts/);
+    assert.match(
+      out,
+      /drift\s+src\/resizer\.ts — must hold `new FrameworkResizer\(` or `new Resizer\(`/,
+    );
   });
 
   test('a core Resizer construction site is also supported', async () => {
@@ -795,7 +798,7 @@ describe('runScaffold — local storage', () => {
     assert.doesNotMatch(out, /was kept/);
     assert.match(out, /'sqs'/);
     assert.match(out, /npm run cli ResizeWorker/);
-    assert.match(out, /Serve local files/);
+    assert.match(out, /"Local files" in the package's AGENTS\.md/);
     assert.match(out, /never var\/ itself/);
     assert.match(
       out,

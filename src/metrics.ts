@@ -115,13 +115,13 @@ export class Metrics {
       uploads > 0 && `${sums.uploadBytes} bytes`,
       rejected > 0 && `rejected ${rejected}`,
     ];
-    const wait = Math.round(sums.claimWaitMs / claims);
+    const idle = Math.round(sums.claimWaitMs / claims);
     const sections = [
       allReads > 0 && `reads ${allReads} (${list(outcomes)})`,
       uploads + rejected > 0 &&
         `uploads ${uploads + rejected} (${list(stored)})`,
       variants > 0 && `variants ${variants} (${sums.variantBytes} bytes)`,
-      claims > 0 && `claims ${claims} (average wait ${wait} ms)`,
+      claims > 0 && `claims ${claims} (average idle time ${idle} ms)`,
     ];
     this.#write(
       `resize: Resizer '${this.#resizer}' over ${seconds} s: ${list(sections)}`,
