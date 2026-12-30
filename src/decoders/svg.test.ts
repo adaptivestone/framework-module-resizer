@@ -613,6 +613,27 @@ test('svgRasterSize renders whole pixels on both sides, at or above the requeste
   }
 });
 
+test('svgRasterSize draws little more than asked for, whatever the proportions', () => {
+  for (const [width, height, side, expected] of [
+    [3001, 2000, 3010, [3010, 2006]],
+    [2000, 3001, 3010, [2006, 3010]],
+    [101, 57, 360, [365, 206]],
+    // No size up to a quarter larger is whole on both sides.
+    [3001, 3000, 3600, [3600, 3599]],
+    [101, 100, 110, [110, 109]],
+  ] as const) {
+    const size = svgRasterSize(width, height, {
+      pixelBudget: 50_000_000,
+      largestScale: side / Math.max(width, height),
+    });
+    assert.deepEqual(
+      [size?.width, size?.height],
+      expected,
+      `${width}×${height} to ${side}`,
+    );
+  }
+});
+
 test('svgRasterSize stays within the pixel budget and the renderer side limit', () => {
   for (const [width, height, pixelBudget, largestScale] of [
     [10, 11, 150, 2],

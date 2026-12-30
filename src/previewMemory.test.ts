@@ -6,7 +6,7 @@ import type { EngineCallOptions, ResizeRequest } from './contracts/engine.ts';
 import type { Pipeline } from './contracts/pipeline.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
 import { SharpEngine } from './engines/sharp.ts';
-import type { ResizeError } from './errors.ts';
+import { type ResizeError, ResizeMediaError } from './errors.ts';
 import { rasterToSharp, sharpToRaster } from './pipeline.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
 import { processorOf } from './resizer.ts';
@@ -208,10 +208,10 @@ test('limits.previewMemoryBytes counts an SVG at the size it is drawn', async ()
     body: svg(400, 400),
     profiles: { p: { mode: 'inside', width: 20, formats: ['jpeg'] } },
   });
-  await assertNeeds(4 * (202 * 200 + 110 * 109), 'p', {
-    body: svg(101, 100),
+  await assertNeeds(4 * (102 * 68 + 100 * 67), 'p', {
+    body: svg(30, 20),
     profiles: {
-      p: { mode: 'inside', width: 110, upscale: true, formats: ['jpeg'] },
+      p: { mode: 'inside', width: 100, upscale: true, formats: ['jpeg'] },
     },
   });
 });
@@ -365,6 +365,54 @@ test('a failed decode takes only its own previews down, in any order of the requ
     assert.match(
       rows.moving.status === 'failed' ? rows.moving.reason : '',
       /^RESIZE_SOURCE_(DAMAGED|DECODE_FAILED)$/,
+    );
+  }
+});
+
+test('when every decode of a task fails, it is retried if one of them can succeed later', async () => {
+  for (const damaged of [1, FRAMES]) {
+    class Failing extends SharpDecoder {
+      override async render(
+        _bytes: Buffer,
+        _box: DecodeBox,
+        { frames }: RenderOptions,
+      ): Promise<Raster> {
+        throw frames === damaged
+          ? new ResizeMediaError('damaged', {
+              code: 'RESIZE_SOURCE_DAMAGED',
+              retryable: false,
+            })
+          : new ResizeMediaError('busy', {
+              code: 'RESIZE_SOURCE_DECODE_FAILED',
+            });
+      }
+    }
+    const queue = new MemoryTaskQueue();
+    const world = await profileWorld({
+      body: gif,
+      profiles,
+      queue,
+      decoders: [new Failing()],
+      config: {
+        animated: true,
+        limits: { previewMemoryBytes: MOVING_BYTES },
+      },
+    });
+    const names = ['moving', 'still'];
+    await world.images.ensure('m', names, { mode: 'queue' });
+    const task = await queue.claim('default', 60_000);
+    assert.ok(task);
+    await assert.rejects(processorOf(world.images).processTask(task), {
+      retryable: true,
+    });
+    // Each preview names its own failure.
+    const failures = [
+      ['failed', 'RESIZE_SOURCE_DAMAGED', false],
+      ['failed', 'RESIZE_SOURCE_DECODE_FAILED', true],
+    ];
+    assert.deepEqual(
+      await outcomes(world, names),
+      damaged === 1 ? failures.reverse() : failures,
     );
   }
 });

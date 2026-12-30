@@ -1356,7 +1356,7 @@ export class Processor {
       } catch (err) {
         // The memory limit splits the outputs by the request, so each decode fails for itself.
         if (
-          passes.length < 2 ||
+          (passes.length < 2 && failures.size === 0) ||
           memoryLimit === Number.POSITIVE_INFINITY ||
           signal?.aborted
         ) {
@@ -1366,6 +1366,9 @@ export class Processor {
           variantFailed(plan, err, started);
         }
         passes = passes.slice(1);
+        if (passes.length === 0) {
+          return await measuredOnly();
+        }
       }
     }
     if (passes.length < 2) {

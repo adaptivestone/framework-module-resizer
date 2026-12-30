@@ -67,8 +67,8 @@ export async function svgNaturalSize(
  * `largestScale` or a little above, or undefined when the capped raster has a zero-sized side.
  * Only a limit takes it below the natural size: a stroke that does not scale, say, would grow
  * thicker in the smaller drawing. librsvg covers a fractional edge pixel only partly, which leaves
- * a light line there. So the scale is rounded up until both sides are whole pixels, unless that is
- * over a limit. A fractional source has no such scale.
+ * a light line there. So a whole source is drawn up to a quarter larger when that makes both sides
+ * whole, unless that is over a limit.
  *
  * The density scales nothing that a resize can: it would also change what pt, mm and in mean inside
  * the drawing.
@@ -102,9 +102,18 @@ export function svgRasterSize(
     !isWhole && largestScale < 73 / 72 ? 1 : Math.max(1, largestScale);
   let whole = wanted;
   if (isWhole) {
-    const steps = greatestCommonDivisor(width, height);
+    const long = Math.max(width, height);
     // The epsilon keeps a float product such as 100 × 1.1 at 110, not 111.
-    whole = Math.ceil(wanted * steps - 1e-6) / steps;
+    const up = (n: number) => Math.ceil(n - 1e-6);
+    const first = up(long * wanted);
+    for (let side = first; side <= first * 1.25; side++) {
+      const other = (side * Math.min(width, height)) / long;
+      // An edge pixel covered to 31/32 looks full.
+      if (up(other) - other <= 1 / 32) {
+        whole = side / long;
+        break;
+      }
+    }
   }
   const scale = whole <= maxScale ? whole : Math.min(wanted, maxScale);
   if (scale > 1 && !isWhole) {
@@ -123,8 +132,4 @@ export function svgRasterSize(
   return size.width * size.height <= pixelBudget
     ? size
     : sides((n) => Math.max(1, Math.floor(n)));
-}
-
-function greatestCommonDivisor(a: number, b: number): number {
-  return b === 0 ? a : greatestCommonDivisor(b, a % b);
 }
