@@ -350,6 +350,33 @@ test('driver diagnostics keep errors out of reports and limit repeated URL warni
   assert.deepEqual(errors, [loadError]);
 });
 
+test('an inline request logs the error that its report can only call a driver failure', async () => {
+  const lines: unknown[][] = [];
+  const { images, storage } = await world(undefined, {
+    ...logger,
+    error: (...args: unknown[]) => lines.push(args),
+  });
+  const denied = new Error('not authorized to perform: s3:GetObject');
+  storage.download = async () => {
+    throw denied;
+  };
+
+  const { issues } = await images.ensure('a', 'article', { mode: 'inline' });
+
+  assert.deepEqual(issues, [
+    {
+      profile: 'article',
+      format: 'webp',
+      status: 'failed',
+      reason: 'driver',
+      retryable: true,
+    },
+  ]);
+  assert.deepEqual(lines, [
+    ['resize ensure: the inline request for media a failed', denied],
+  ]);
+});
+
 test('lazy demand is canonical on the worker and superseded requests cannot render', async () => {
   const queue = new MemoryTaskQueue();
   const { images, file, build } = await world(queue);

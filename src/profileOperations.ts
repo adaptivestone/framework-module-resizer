@@ -439,6 +439,14 @@ export class ProfileOperations {
           );
         }
       } catch (error) {
+        if (!isModuleError(error)) {
+          // The report says only `driver`.
+          logNeverThrow(
+            this.#deps.logger,
+            `resize ensure: the ${options.mode} request for media ${mediaId} failed`,
+            error,
+          );
+        }
         for (const cell of group) {
           results.set(cell, {
             ...address(cell),
