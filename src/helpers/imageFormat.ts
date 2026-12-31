@@ -21,10 +21,12 @@ export function webpFrames(body: Buffer): number {
   let frames = 0;
   if (body.toString('latin1', 8, 12) === 'WEBP') {
     for (let at = 12; at + 8 <= body.length; ) {
-      if (body.readUInt32LE(at) === ANMF) {
+      const isFrame = body.readUInt32LE(at) === ANMF;
+      if (isFrame) {
         frames++;
       }
-      const size = body.readUInt32LE(at + 4);
+      // Into a frame, not over it: libwebp finds more frames inside a frame that names a wrong size.
+      const size = isFrame ? 16 : body.readUInt32LE(at + 4);
       at += 8 + size + (size % 2);
     }
   }
@@ -40,7 +42,8 @@ export function maybeSvg(body: Buffer): boolean {
     return true;
   }
   let at = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? 3 : 0;
-  while (at < body.length && body[at] <= 0x20) {
+  // Not over a zero, which no markup has: an AVIF can start with 00 00 00 3C, and 3C is "<".
+  while (body[at] > 0 && body[at] <= 0x20) {
     at++;
   }
   return body[at] === 0x3c;

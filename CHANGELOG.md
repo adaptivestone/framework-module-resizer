@@ -110,7 +110,7 @@ never published: its changes are part of this release.
 - An SVG is measured in a separate process, as it is drawn. Before, a hostile SVG of a few KB could
   block your own process for minutes, or crash it, also where SVG was refused.
 - `uploadOriginal()` and `adoptOriginal()` refuse markup and gzip unread when SVG is not accepted. A
-  web page or an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not `RESIZE_ORIGINAL_INVALID`.
+  web page or a gzip file now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not `RESIZE_ORIGINAL_INVALID`.
 - `invalidate()`, `revoke()` and `drainCleanup()` refuse a `mediaId` that is not a non-empty string.
   Before, MongoDB read an object such as `{ $ne: null }` as a query, and another document lost its
   previews.
@@ -119,9 +119,9 @@ never published: its changes are part of this release.
 - A task whose original was removed completes. Before it was dead, and the next original of that
   document waited 10 minutes for its previews.
 - With the database queue, previews that join a waiting task get all its attempts.
-- A GIF or WebP with the highest loop count, or with a frame shown for more than 65 seconds, gets its
-  animated preview. Before, the task failed on every attempt.
-- A WebP of more than 10,000 frames is refused. Before, a file of 4 MB kept a thread busy for 46
+- A GIF with the highest loop count, and an animation with a frame of more than 65 seconds, get their
+  animated preview. Such a frame is shown for 65 seconds. Before, the task failed on every attempt.
+- A WebP of more than 10,000 frames is refused. Before, a file of 4 MB kept a thread busy for many
   seconds, and no time limit stopped it.
 - The process that draws an SVG ends itself after its time limit, also when its worker was killed.
 - A hook set to `undefined` is ignored. Before, every event logged an error.

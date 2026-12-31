@@ -1,11 +1,11 @@
 // SVG rasterization in a child process: output, hard time limit, abort, failures.
 import assert from 'node:assert/strict';
 import childProcess, { type ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, mock, test } from 'node:test';
+import { afterEach, describe, mock, type TestContext, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { ResizeMediaError, ResizeSetupError } from '../errors.ts';
@@ -65,6 +65,23 @@ afterEach(() => {
   mock.restoreAll();
 });
 
+/** NODE_OPTIONS is inherited on purpose: Yarn PnP and loaders need it. */
+async function usePreload(t: TestContext, code: string) {
+  const dir = await mkdtemp(join(tmpdir(), 'resize-preload-'));
+  const preload = join(dir, 'pre.cjs');
+  await writeFile(preload, code);
+  const previous = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require "${preload}"`;
+  t.after(async () => {
+    if (previous === undefined) {
+      delete process.env.NODE_OPTIONS;
+    } else {
+      process.env.NODE_OPTIONS = previous;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+}
+
 describe('rasterizeSvg', () => {
   test('renders a PNG at the requested size', async () => {
     const png = await rasterizeSvg(redSvg, {
@@ -91,24 +108,15 @@ describe('rasterizeSvg', () => {
     assert.equal(spawnOptions?.stdio?.[1], 'ignore');
   });
 
-  test('a preload that prints to stdout cannot corrupt the PNG', async (t) => {
-    // NODE_OPTIONS is inherited on purpose (Yarn PnP and loaders need it): the PNG travels on
-    // its own pipe, so whatever a preload prints cannot reach it.
-    const dir = await mkdtemp(join(tmpdir(), 'resize-preload-'));
-    const preload = join(dir, 'pre.cjs');
-    await writeFile(preload, "console.log('hello from a preload');\n");
-    const previous = process.env.NODE_OPTIONS;
-    process.env.NODE_OPTIONS = `--require "${preload}"`;
-    t.after(async () => {
-      if (previous === undefined) {
-        delete process.env.NODE_OPTIONS;
-      } else {
-        process.env.NODE_OPTIONS = previous;
-      }
-      await rm(dir, { recursive: true, force: true });
-    });
+  test('a preload that prints to stdout and sets a timer changes nothing', async (t) => {
+    // The PNG travels on its own pipe, so whatever a preload prints cannot reach it.
+    await usePreload(
+      t,
+      "console.log('hello from a preload'); setInterval(() => {}, 1000);",
+    );
     const png = await rasterizeSvg(redSvg, {
       ...options,
+      timeoutMs: 3000,
       width: 30,
       height: 20,
     });
@@ -138,6 +146,19 @@ describe('rasterizeSvg', () => {
       (_command: string, args: string[], spawnOptions: object) =>
         realSpawn('/nonexistent/node-binary', args, spawnOptions),
     );
+    await assert.rejects(
+      () => rasterizeSvg(redSvg, { ...options, width: 30, height: 20 }),
+      isUnavailable,
+    );
+  });
+
+  test('no free file descriptor (EMFILE) is RESIZE_SVG_RENDER_UNAVAILABLE', async () => {
+    // Node returns such a child without any pipe, and emits the error later.
+    mock.method(childProcess, 'spawn', () => {
+      const child = new EventEmitter();
+      setImmediate(() => child.emit('error', new Error('spawn EMFILE')));
+      return child;
+    });
     await assert.rejects(
       () => rasterizeSvg(redSvg, { ...options, width: 30, height: 20 }),
       isUnavailable,
@@ -181,6 +202,27 @@ describe('rasterizeSvg', () => {
     const child = spawn.mock.calls[0].result as ChildProcess;
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(isRunning(child.pid), false);
+  });
+
+  test('the time limit also holds when a preload leaves a process behind', {
+    timeout: 8000,
+  }, async (t) => {
+    // It holds the pipes of the child open for longer than the child lives.
+    await usePreload(
+      t,
+      "require('node:child_process').spawn(process.execPath, ['--eval', 'setTimeout(() => {}, 5000)'], { env: {}, stdio: 'inherit' }).unref();",
+    );
+    const started = Date.now();
+    await assert.rejects(
+      rasterizeSvg(redSvg, {
+        ...options,
+        width: 30,
+        height: 20,
+        timeoutMs: 1000,
+      }),
+      { code: 'RESIZE_SVG_RENDER_TIMEOUT' },
+    );
+    assert.ok(Date.now() - started < 4000, `${Date.now() - started} ms`);
   });
 
   test('an abort signal kills the render', { timeout: 8000 }, async () => {

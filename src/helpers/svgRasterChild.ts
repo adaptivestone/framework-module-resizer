@@ -152,10 +152,13 @@ try {
         await sizeOf(svg).catch((err: Error) => ({ error: err.message })),
       )
     : await render(svg);
-  // A stream over fd 3 (like process.stdout over a pipe) copes with a non-blocking pipe; exit
-  // by draining, not process.exit(), so the whole answer reaches the parent.
-  new Socket({ fd: 3, readable: false, writable: true }).end(answer);
+  // A stream over fd 3 (like process.stdout over a pipe) copes with a non-blocking pipe. Exit once
+  // everything is written: a timer of a host preload would keep this process alive.
+  new Socket({ fd: 3, readable: false, writable: true }).end(answer, () =>
+    process.exit(),
+  );
 } catch (err) {
-  process.stderr.write(err instanceof Error ? err.message : String(err));
-  process.exitCode = 1;
+  process.stderr.write(err instanceof Error ? err.message : String(err), () =>
+    process.exit(1),
+  );
 }

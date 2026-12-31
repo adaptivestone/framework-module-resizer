@@ -26,7 +26,7 @@ function sharpInputFormats(): string[] {
 }
 
 // To read a header, libvips looks each frame of a WebP up from the first one. The time grows with the
-// square of their number: 80,000 frames, a file of 4 MB, take 46 seconds.
+// square of their number: 80,000 frames, a file of 4 MB, take many seconds.
 const WEBP_FRAMES = 10_000;
 
 /** The highest loop count and frame time, in milliseconds, that Sharp writes. A file can hold more. */

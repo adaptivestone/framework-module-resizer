@@ -202,7 +202,7 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
 
-**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. The module measures and draws it in a process of its own, so a hostile file can neither block nor crash yours.
+**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. The module measures and draws it in a process of its own, so a hostile file neither blocks nor crashes yours. That process can still use much memory, for up to `limits.processingTimeoutSeconds`.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -350,7 +350,7 @@ The image settings. All are optional. An unknown key is refused, except inside `
 | `limits.resultDimension` | `5000` | Longest side of a preview |
 | `limits.animationFrames` | `64` | Frames kept of an animation |
 | `limits.previewMemoryBytes` | not set | Refuse a preview that needs more memory for raw pixels, see [Memory](./docs/render.md#memory) |
-| `limits.processingTimeoutSeconds` | `30`, at most `3600` | Time for one decode, resize or encode. An encode to AVIF, or to PNG with `palette: true`, is not interrupted |
+| `limits.processingTimeoutSeconds` | `30`, at most `3600` | Time for one decode, resize or encode. Sharp stops only a WebP encode in time: one to JPEG, AVIF, GIF or PNG can run longer |
 | `limits.failOn` | `'error'` | How strict decoding is: `'none'`, `'truncated'`, `'error'` or `'warning'` (strictest) |
 | `concurrency` | `4` | Previews made in parallel per task. Keep `concurrency` × `worker.sharpConcurrency` near the number of CPU cores |
 | `cleanup` | `false` | Record replaced preview files for deletion, see [Deleting files](#deleting-files) |

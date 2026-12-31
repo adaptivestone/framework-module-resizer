@@ -198,11 +198,17 @@ test('a WebP of more than 10,000 frames is refused before libvips looks at them'
   const decoder = new SharpDecoder();
   const { pages } = await decoder.inspect(withFrames(10_000), limits);
   assert.equal(pages, 10_000);
-  await assert.rejects(decoder.inspect(withFrames(10_001), limits), {
-    code: 'RESIZE_SOURCE_TOO_LARGE',
-    retryable: false,
-    message: 'resize: a WebP of 10001 frames is over the limit of 10000',
-  });
+  const flat = withFrames(10_001);
+  // libwebp finds the frames also inside the first one, when its size covers the rest of the file.
+  const nested = Buffer.from(flat);
+  nested.writeUInt32LE(nested.length - head.length - 8, head.length + 4);
+  for (const webp of [flat, nested]) {
+    await assert.rejects(decoder.inspect(webp, limits), {
+      code: 'RESIZE_SOURCE_TOO_LARGE',
+      retryable: false,
+      message: 'resize: a WebP of 10001 frames is over the limit of 10000',
+    });
+  }
 });
 
 test('render decodes upright at the box as 8-bit sRGB', async () => {

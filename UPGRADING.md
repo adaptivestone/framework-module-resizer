@@ -48,10 +48,13 @@ sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
    about 300 MB for a moment. Set `upload: { verify: 'none' }` to read only the header, as before.
 7. **SVG is off by default**, for `uploadOriginal()` and `adoptOriginal()`. To accept it, list the
    formats: `upload: { formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'] }`. SVG originals that
-   you already have are still rendered. An upload now measures an SVG in a separate process, so under
-   Node's permission model the API needs `--allow-child-process` too. If you do not list `'svg'`,
+   you already have are still rendered. An upload now measures an SVG in a separate process, as a
+   worker draws it. So the API needs what the worker needs: `--allow-child-process` under Node's
+   permission model, and in a bundle `svgRasterChild.js` next to it. If you do not list `'svg'`,
    remove it from every `accept.formats`: a format that `upload.formats` does not list fails each
    upload of that call, also of a JPEG, with `RESIZE_UPLOAD_ACCEPT_INVALID`.
+8. **Pass the media id as a string** to `invalidate()`, `revoke()` and `drainCleanup()`:
+   `file.id`, not `file._id`. They now refuse an ObjectId, which TypeScript never allowed.
 
 **If you use `formatPictureUrls()`**, it is removed, with the type `PictureUrls`. This gives the same
 JSON:

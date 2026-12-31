@@ -157,6 +157,8 @@ function runChild(
       );
       return;
     }
+    // Without a free file descriptor (EMFILE) there is no `stdio`, only the error event below.
+    const pipe = child.stdio?.[3];
     const answer: Buffer[] = [];
     let stderr = '';
     let killedFor: 'timeout' | 'abort' | undefined;
@@ -165,6 +167,9 @@ function runChild(
       if (killedFor === undefined) {
         killedFor = reason;
         child.kill('SIGKILL');
+        // 'close' waits for these, and a process that a host preload started can hold them open.
+        child.stderr?.destroy();
+        pipe?.destroy();
       }
     };
     const timer = setTimeout(() => kill('timeout'), timeoutMs);
@@ -182,15 +187,15 @@ function runChild(
       }
     };
 
-    child.stdio[3]?.on('data', (chunk: Buffer) => answer.push(chunk));
+    pipe?.on('data', (chunk: Buffer) => answer.push(chunk));
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString('utf8')).slice(-STDERR_TAIL);
     });
     // A child that dies early closes its pipes (EPIPE); its exit status reports why.
     child.stdin?.on('error', () => {});
-    child.stdio[3]?.on('error', () => {});
+    pipe?.on('error', () => {});
     child.on('error', (err) => {
-      // The process could not start at all (ENOENT, EACCES): 'close' may never follow.
+      // The process could not start at all (ENOENT, EMFILE): 'close' may never follow.
       if (child.pid === undefined) {
         settle(
           unavailable(`the process could not start (${err.message})`, err),

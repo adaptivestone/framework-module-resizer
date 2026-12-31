@@ -50,6 +50,21 @@ const png = await flat(32, 24).png().toBuffer();
 const tiff = await flat(32, 24).tiff().toBuffer();
 const webp = await flat(32, 24).webp().toBuffer();
 const avif = await flat(32, 24).avif().toBuffer();
+/** With 11 brands the first box is 60 bytes long, so the file starts with 00 00 00 and a "<". */
+const avifLessThan = (() => {
+  const box = avif.readUInt32BE(0);
+  const brands = Buffer.alloc(60 - box, 'mif2');
+  const file = Buffer.concat([
+    avif.subarray(0, box),
+    brands,
+    avif.subarray(box),
+  ]);
+  file.writeUInt32BE(60, 0);
+  // The place of the picture in the file.
+  const at = file.indexOf('iloc') + 16;
+  file.writeUInt32BE(file.readUInt32BE(at) + brands.length, at);
+  return file;
+})();
 // Stored 40×20, upright 20×40.
 const orientedJpeg = await flat(40, 20)
   .jpeg()
@@ -244,6 +259,7 @@ describe('an original as stored', () => {
         ['EXIF-rotated JPEG', orientedJpeg, 'jpeg', 'image/jpeg', 20, 40],
         ['WebP', webp, 'webp', 'image/webp', 32, 24],
         ['AVIF', avif, 'avif', 'image/avif', 32, 24],
+        ['AVIF like markup', avifLessThan, 'avif', 'image/avif', 32, 24],
         ['TIFF', tiff, 'tiff', 'image/tiff', 32, 24],
         ['animated GIF', animatedGif, 'gif', 'image/gif', 10, 10],
         ['animated WebP', animatedWebp, 'webp', 'image/webp', 10, 10],

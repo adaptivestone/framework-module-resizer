@@ -1,7 +1,7 @@
 // SVG originals. The markup is untrusted: librsvg reads it inside one native call that nothing can
 // interrupt, and some markup crashes it. So it is measured and drawn in a separate process, killed at
-// `limits.processingTimeoutSeconds` or when the abort signal fires. Only the PNG which that process
-// returns is decoded here.
+// `limits.processingTimeoutSeconds`. The abort signal stops a drawing too. Only the PNG which that
+// process returns is decoded here.
 import sharp from 'sharp';
 import type {
   DecodeBox,
