@@ -160,6 +160,27 @@ test('worker startup refuses a profile format that Sharp cannot write', async ()
   );
 });
 
+for (const part of ['storage', 'media', 'locks'] as const) {
+  test(`worker startup fails when the check of its ${part} part fails`, async () => {
+    const parts = {
+      storage: memoryStorage().storage,
+      media: fakeMedia(),
+      locks: memoryLocks(),
+    };
+    const notReady = async () => {
+      throw new ResizeSetupError('not ready');
+    };
+    Object.assign(parts[part], { verify: notReady });
+    await assert.rejects(
+      prepareServing({
+        resizers: [make({ tasks: new PlainTaskQueue(), ...parts })],
+        logger: silentLogger,
+      }),
+      { message: 'not ready' },
+    );
+  });
+}
+
 // Worker diagnostics are pinned whole because hosts match them in alerts. The line on a
 // coordination that cannot be read has no way to fire: see coordinationOf.
 interface Wording {
