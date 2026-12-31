@@ -318,9 +318,10 @@ test('nothing is accepted during the cooldown of a dead task', async () => {
   ]);
 });
 
-test('a broker gates identical payloads while a distinct profile is sent immediately', async () => {
-  const tasks = new PlainTaskQueue();
-  const { dispatcher, locks } = fixture(tasks);
+test('a broker gates identical payloads for the whole gate time, while a distinct profile is sent immediately', async () => {
+  const locks = clockLocks(() => 1000);
+  const tasks = new PlainTaskQueue({ timing: { leaseMs: 1000 } });
+  const { dispatcher } = fixture(tasks, locks);
   await dispatcher.enqueue(request());
   assert.deepEqual(await dispatcher.enqueue(request()), [
     unconfirmed('RESIZE_ENQUEUE_LOCK_CONTENDED'),
@@ -333,7 +334,10 @@ test('a broker gates identical payloads while a distinct profile is sent immedia
     small,
   ]);
   assert.equal(tasks.rows[0].task.gateKey, expected);
-  assert.equal(locks?.entry(expected)?.owner, tasks.rows[0].task.gateOwner);
+  assert.deepEqual(locks.entry(expected), {
+    owner: tasks.rows[0].task.gateOwner,
+    expiresAt: 1000 + 600_000,
+  });
 });
 
 test('an ambiguous broker send retains a bounded gate and never confirms acceptance', async () => {
