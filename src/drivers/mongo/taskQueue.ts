@@ -340,6 +340,9 @@ export class MongoTaskQueue extends TaskQueue {
                   {
                     $addToSet: { previews: { $each: additional } },
                     $inc: { demandVersion: 1 },
+                    // The new demand gets every attempt: those before say nothing about it, such as
+                    // the crashes on an original that was replaced since.
+                    $set: { attempts: 0 },
                   },
                   {
                     returnDocument: 'after',

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import type { NewTask } from '../../contracts/taskQueue.ts';
@@ -308,4 +309,20 @@ test('Mongo: each canonical field participates in variant identity', async () =>
     canonicalizeVariants([variant, ...variants]),
   );
   assert.equal(task.previews.length, 7);
+});
+
+test('Mongo: demand that joins a task gets every attempt, also when the worker died on each one before', async () => {
+  const id = new mongoose.Types.ObjectId().toString();
+  await queue.add(request(100, id));
+  for (const attempts of [1, 2]) {
+    // A worker that dies at once: its lease ends and the task is claimed again.
+    const claimed = await queue.claim('default', 1);
+    assert.equal(claimed?.attempts, attempts);
+    await sleep(5);
+  }
+  assert.equal((await queue.add(request(200, id))).status, 'added');
+  const next = await queue.claim('default', 60000);
+  assert.ok(next);
+  assert.equal(next.previews.length, 2);
+  assert.equal(next.attempts, 1);
 });
