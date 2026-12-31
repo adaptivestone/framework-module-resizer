@@ -107,10 +107,10 @@ never published: its changes are part of this release.
 - A stopping SQS worker gives back the task that its last long poll brings. Before, that task waited
   for a whole lease.
 - Rendering and queues keep working when the host's logger throws.
-- `uploadOriginal()` and `adoptOriginal()` refuse markup and gzip unread when SVG is not accepted.
-  Before, they measured every file first, and a hostile SVG of a few KB could block the process for
-  minutes. A web page or an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not
-  `RESIZE_ORIGINAL_INVALID`.
+- An SVG is measured in a separate process, as it is drawn. Before, a hostile SVG of a few KB could
+  block your own process for minutes, or crash it, also where SVG was refused.
+- `uploadOriginal()` and `adoptOriginal()` refuse markup and gzip unread when SVG is not accepted. A
+  web page or an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not `RESIZE_ORIGINAL_INVALID`.
 - `invalidate()`, `revoke()` and `drainCleanup()` refuse a `mediaId` that is not a non-empty string.
   Before, MongoDB read an object such as `{ $ne: null }` as a query, and another document lost its
   previews.

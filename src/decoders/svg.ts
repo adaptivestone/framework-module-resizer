@@ -1,8 +1,8 @@
-// SVG originals. The markup is untrusted: librsvg renders it inside one native call that Sharp's
-// `.timeout()` cannot interrupt, so it is drawn in a separate process, killed at
+// SVG originals. The markup is untrusted: librsvg reads it inside one native call that nothing can
+// interrupt, and some markup crashes it. So it is measured and drawn in a separate process, killed at
 // `limits.processingTimeoutSeconds` or when the abort signal fires. Only the PNG which that process
 // returns is decoded here.
-import sharp, { type Metadata } from 'sharp';
+import sharp from 'sharp';
 import type {
   DecodeBox,
   Raster,
@@ -11,8 +11,9 @@ import type {
 } from '../contracts/decoder.ts';
 import { rawOutput } from '../engines/sharpRaster.ts';
 import { ResizeMediaError } from '../errors.ts';
-import { svgNaturalSize, svgRasterSize } from '../helpers/svgDimensions.ts';
-import { rasterizeSvg } from '../helpers/svgRaster.ts';
+import { sharpDecodeError } from '../helpers/sharpError.ts';
+import { svgRasterSize } from '../helpers/svgDimensions.ts';
+import { measureSvg, rasterizeSvg } from '../helpers/svgRaster.ts';
 import type { ResizeLimits } from '../types.d.ts';
 
 /**
@@ -43,23 +44,20 @@ export function svgDrawingSize(
 /** Measures an SVG from its header, without drawing it. */
 export async function inspectSvg(
   bytes: Buffer,
-  meta: Metadata,
   limits: ResizeLimits,
 ): Promise<SourceInfo> {
-  // The pixel count comes first: the natural size below reads the header again (another
-  // metadata() call at a higher density, no render).
-  if (meta.width * meta.height > limits.sourcePixels) {
+  const { width, height, natural } = await measureSvg(bytes, {
+    limitInputPixels: limits.inputPixels,
+    timeoutMs: limits.processingTimeoutSeconds * 1000,
+  }).catch((err) => {
+    throw sharpDecodeError(err, { inputPixels: limits.inputPixels });
+  });
+  if (width * height > limits.sourcePixels) {
     throw new ResizeMediaError(
-      `resize: SVG ${meta.width}x${meta.height} exceeds limits.sourcePixels (${limits.sourcePixels})`,
+      `resize: SVG ${width}x${height} exceeds limits.sourcePixels (${limits.sourcePixels})`,
       { code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
     );
   }
-  const natural = await svgNaturalSize(
-    bytes,
-    meta.width,
-    meta.height,
-    limits.inputPixels,
-  );
   svgDrawingSize(natural, natural, limits);
   return {
     format: 'svg',

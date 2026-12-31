@@ -234,7 +234,6 @@ test('only the allowed shipped files import sharp', () => {
     'decoders/svg.ts',
     'engines/sharp.ts',
     'engines/sharpRaster.ts',
-    'helpers/svgDimensions.ts',
     'helpers/svgRasterChild.ts',
     'worker.ts', // sharp.concurrency and sharp.cache
   ];

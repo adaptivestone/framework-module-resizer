@@ -131,7 +131,7 @@ function originalError(cause: unknown, verb: Verb): ResizeError {
 
 /**
  * One real decode of the first frame: a truncated body often passes `inspect`, which reads only the
- * header. Not of an SVG: `inspect` has parsed its XML, and a render would start a process per upload.
+ * header. Not of an SVG: `inspect` has parsed its XML, and to draw one can take much longer.
  */
 async function verifyDecodes(
   info: SourceInfo,
@@ -170,8 +170,8 @@ async function verifyDecodes(
 
 /**
  * Upload, adoption and rendering check a single frame. The render plan caps the decoded stack. What
- * could be an SVG is refused unread unless SVG is accepted: a hostile one of a few KB can keep
- * librsvg busy for minutes, on a thread that this whole process shares, and no timeout stops it.
+ * could be an SVG is refused unread unless SVG is accepted: to measure it takes a process, for as
+ * long as limits.processingTimeoutSeconds.
  */
 async function measureOriginal(
   body: Buffer,

@@ -109,6 +109,16 @@ test('inspect reports the natural size, the SVG content type and that the source
   });
 });
 
+test('inspect reads no markup in this process: it is untrusted', async () => {
+  const spawn = mock.method(childProcess, 'spawn');
+  const decoder = new SharpDecoder();
+  for (const body of [smallSvg, gzipSync(smallSvg), Buffer.from('<html>')]) {
+    const calls = spawn.mock.callCount();
+    await decoder.inspect(body, limits).catch(() => {});
+    assert.equal(spawn.mock.callCount(), calls + 1);
+  }
+});
+
 test('inspect keeps a fractional side', async () => {
   const info = await new SharpDecoder().inspect(sizedSvg(1000, 0.6), limits);
   assert.equal(info.width, 1000);

@@ -9,7 +9,7 @@ import { afterEach, describe, mock, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { ResizeMediaError, ResizeSetupError } from '../errors.ts';
-import { rasterizeSvg, svgRasterChildPath } from './svgRaster.ts';
+import { measureSvg, rasterizeSvg, svgRasterChildPath } from './svgRaster.ts';
 
 const realSpawn = childProcess.spawn;
 
@@ -160,12 +160,10 @@ describe('rasterizeSvg', () => {
           width: 1000,
           height: 1000,
           timeoutMs: 300,
-          mediaId: 'm1',
         }),
       (err: unknown) =>
         err instanceof ResizeMediaError &&
         err.code === 'RESIZE_SVG_RENDER_TIMEOUT' &&
-        err.mediaId === 'm1' &&
         err.retryable === false,
     );
     const elapsed = Date.now() - started;
@@ -265,5 +263,84 @@ describe('rasterizeSvg', () => {
         err.code === 'RESIZE_SVG_RENDER_FAILED' &&
         /pixel limit/i.test(err.message),
     );
+  });
+});
+
+describe('measureSvg', () => {
+  // The size of this SVG is that of what it draws: a million copies of a path, in 3 KB.
+  const uses = (id: number) => `<use href="#l${id}" x="1"/>`.repeat(10);
+  const nestedSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg"><defs><path id="l0" d="M0 0${'L9 7L3 8'.repeat(200)}"/>${[0, 1, 2, 3, 4, 5].map((id) => `<g id="l${id + 1}">${uses(id)}</g>`).join('')}</defs><use href="#l6"/></svg>`,
+  );
+
+  test('gives the size in whole pixels, and the natural one', async () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="99.6" height="50"/>';
+    const { width, height, natural } = await measureSvg(
+      Buffer.from(svg),
+      options,
+    );
+    assert.deepEqual([width, height, natural.height], [100, 50, 50]);
+    assert.ok(Math.abs(natural.width - 99.6) < 0.01, String(natural.width));
+  });
+
+  test('an SVG that takes long to measure is stopped at the time limit', {
+    timeout: 8000,
+  }, async () => {
+    const spawn = spawnSpy();
+    await assert.rejects(
+      measureSvg(nestedSvg, { ...options, timeoutMs: 300 }),
+      {
+        code: 'RESIZE_SVG_RENDER_TIMEOUT',
+        retryable: false,
+      },
+    );
+    const child = spawn.mock.calls[0].result as ChildProcess;
+    assert.equal(isRunning(child.pid), false);
+  });
+
+  test('an SVG that crashes the process is an error here', async () => {
+    mock.method(
+      childProcess,
+      'spawn',
+      (command: string, _args: string[], spawnOptions: object) =>
+        realSpawn(
+          command,
+          ['--eval', "process.kill(process.pid, 'SIGSEGV')"],
+          spawnOptions,
+        ),
+    );
+    await assert.rejects(measureSvg(redSvg, options), {
+      code: 'RESIZE_SVG_RENDER_FAILED',
+      message: /signal SIGSEGV/,
+    });
+  });
+
+  test("rejects with Sharp's own error for bytes that it cannot read", async () => {
+    await assert.rejects(measureSvg(Buffer.from('<html>'), options), {
+      name: 'Error',
+      message: 'Input buffer contains unsupported image format',
+    });
+  });
+
+  test('at most four processes run at once, and an error gives its place back', async () => {
+    let running = 0;
+    let most = 0;
+    mock.method(
+      childProcess,
+      'spawn',
+      (command: string, args: string[], spawnOptions: object) => {
+        const child = realSpawn(command, args, spawnOptions);
+        most = Math.max(most, ++running);
+        child.once('exit', () => running--);
+        return child;
+      },
+    );
+    const bodies = [redSvg, Buffer.from('<x'), Buffer.from('<x'), redSvg];
+    const results = await Promise.allSettled(
+      [...bodies, ...bodies, redSvg].map((svg) => measureSvg(svg, options)),
+    );
+    assert.equal(most, 4);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 5);
   });
 });

@@ -202,7 +202,7 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
 
-**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. List `'svg'` only when you trust the people whose files you take: your process measures each SVG, and a hostile file of a few KB can block the process for minutes, or crash it.
+**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. The module measures and draws it in a process of its own, so a hostile file can neither block nor crash yours.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -236,7 +236,7 @@ Pass `hooks: { onTaskDeadLettered: fn }`, or call `resizer.hook('onTaskDeadLette
 |---|---|
 | `onPreviewGenerated(preview, { mediaId })` | A preview is stored, also inline |
 | `onPreviewReplaced(removed, { mediaId })` | A preview file is no longer used, also inline: a write replaced it, or the document changed before a new one could be recorded. With `cleanup: true` do not delete the file here |
-| `afterTaskComplete(task)` | A task completed |
+| `afterTaskComplete(task)` | A worker is done with `task.previews`. For previews that joined the task meanwhile it runs again, and calls the hook again |
 | `onTaskFailed(task, error)` | An attempt failed and will be retried |
 | `onTaskDeadLettered(task, error)` | A task is dead: no more attempts |
 
@@ -573,9 +573,9 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_STORAGE_NOT_FOUND` | `true` | The original's file does not exist → restore it, or delete the media |
 | `RESIZE_STORAGE_REQUIRED` | — | `new Resizer()` has no `storage` → pass a storage driver |
 | `RESIZE_SVG_DIMENSIONS_UNSUPPORTED` | `false` | The SVG is too long and thin to draw, such as 1×100000 → give it a usable size |
-| `RESIZE_SVG_RENDER_FAILED` | `true` | The process that draws the SVG crashed or was stopped → check its memory and the SVG |
+| `RESIZE_SVG_RENDER_FAILED` | `true` | The process that measures and draws the SVG crashed or was stopped → check its memory and the SVG |
 | `RESIZE_SVG_RENDER_TIMEOUT` | `false` | The SVG took longer than `limits.processingTimeoutSeconds` → raise the limit, or replace the SVG |
-| `RESIZE_SVG_RENDER_UNAVAILABLE` | `true` | The process that draws SVG cannot start → allow child processes. In a bundle keep `svgRasterChild.js` next to `svgRaster.js` |
+| `RESIZE_SVG_RENDER_UNAVAILABLE` | `true` | The process that measures and draws SVG cannot start → allow child processes. In a bundle keep `svgRasterChild.js` next to `svgRaster.js` |
 | `RESIZE_TASK_IN_FLIGHT` | — | A dead task of this media, pipeline and queue is cooling down → fix its cause, wait for `coordination.cooldownMs`, call again |
 | `RESIZE_TASK_MAX_ATTEMPTS` | `false` | The worker crashed or was killed on every attempt → check its memory and logs |
 | `RESIZE_TASK_TIMEOUT` | `true` | A task ran longer than `taskTimeoutMs` → raise it, or make slow steps faster |

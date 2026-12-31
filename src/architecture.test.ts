@@ -115,7 +115,7 @@ test('the Processor has no SVG branch', () => {
 });
 
 // SVG markup is untrusted: only decoders/svg.ts measures and renders it, so no other file reaches
-// the SVG helpers.
+// the SVG helpers. svgRasterChild.ts is the process that svgRaster.ts starts.
 test('only decoders/svg.ts imports the SVG helpers', () => {
   const helpers = ['helpers/svgDimensions.ts', 'helpers/svgRaster.ts'];
   const svgImports = localImports('decoders/svg.ts', { types: true });
@@ -125,7 +125,9 @@ test('only decoders/svg.ts imports the SVG helpers', () => {
   );
   assert.deepEqual(
     sourceFiles()
-      .filter((f) => f !== 'decoders/svg.ts')
+      .filter(
+        (f) => !['decoders/svg.ts', 'helpers/svgRasterChild.ts'].includes(f),
+      )
       .flatMap((f) =>
         localImports(f, { types: true })
           .filter((t) => helpers.includes(t))

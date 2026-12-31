@@ -11,7 +11,7 @@ import type {
 } from '../contracts/decoder.ts';
 import { rawOutput } from '../engines/sharpRaster.ts';
 import { ResizeMediaError } from '../errors.ts';
-import { isAvifBuffer, webpFrames } from '../helpers/imageFormat.ts';
+import { isAvifBuffer, maybeSvg, webpFrames } from '../helpers/imageFormat.ts';
 import { sharpDecodeError } from '../helpers/sharpError.ts';
 import type { ResizeLimits } from '../types.d.ts';
 import { inspectSvg, renderSvg, svgDrawingSize } from './svg.ts';
@@ -37,6 +37,9 @@ export class SharpDecoder {
 
   /** Measures the bytes from their header, whatever format they are said to have. */
   async inspect(bytes: Buffer, limits: ResizeLimits): Promise<SourceInfo> {
+    if (maybeSvg(bytes)) {
+      return inspectSvg(bytes, limits);
+    }
     const frames = webpFrames(bytes);
     if (frames > WEBP_FRAMES) {
       throw new ResizeMediaError(
@@ -71,9 +74,6 @@ export class SharpDecoder {
         `resize: source metadata missing width/height (format '${format}') — cannot size safely`,
         { code: 'RESIZE_SOURCE_METADATA_MISSING', retryable: false },
       );
-    }
-    if (format === 'svg') {
-      return inspectSvg(bytes, meta, limits);
     }
     const orientation = meta.orientation ?? 1;
     // EXIF orientations 5–8 turn the image by 90°: the display size swaps the sides.
