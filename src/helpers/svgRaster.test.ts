@@ -1,6 +1,7 @@
 // SVG rasterization in a child process: output, hard time limit, abort, failures.
 import assert from 'node:assert/strict';
 import childProcess, { type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,11 +20,13 @@ const isUnavailable = (err: unknown) =>
   /child process/.test(err.message) &&
   /svgRasterChild/.test(err.message);
 
-// Six turbulence-filtered rects: librsvg needs more than 10 s for this 488-byte SVG, inside one
-// native call that sharp's `.timeout()` cannot interrupt.
-const heavySvg = Buffer.from(
-  `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><filter id="f" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.02" numOctaves="10"/></filter>${'<rect width="100%" height="100%" filter="url(#f)"/>'.repeat(6)}</svg>`,
-);
+// Turbulence-filtered rects: librsvg draws them one by one, inside one native call that sharp's
+// `.timeout()` cannot interrupt. Six take seconds.
+const turbulence = (rects: number) =>
+  Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><filter id="f" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.02" numOctaves="10"/></filter>${'<rect width="100%" height="100%" filter="url(#f)"/>'.repeat(rects)}</svg>`,
+  );
+const heavySvg = turbulence(6);
 
 const redSvg = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"><rect width="30" height="20" fill="red"/></svg>',
@@ -192,6 +195,27 @@ describe('rasterizeSvg', () => {
     const child = spawn.mock.calls[0].result as ChildProcess;
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(isRunning(child.pid), false);
+  });
+
+  test('a render whose parent is gone ends itself', async (t) => {
+    // Nobody kills this process: its own limit, 5 s over the parent's, comes after 0.3 s here.
+    const child = childProcess.spawn(
+      process.execPath,
+      [
+        svgRasterChildPath(),
+        JSON.stringify({
+          width: 1000,
+          height: 1000,
+          density: 72,
+          limitInputPixels: options.limitInputPixels,
+          timeoutMs: -4700,
+        }),
+      ],
+      { stdio: ['pipe', 'ignore', 'ignore', 'ignore'] },
+    );
+    t.after(() => child.kill('SIGKILL'));
+    child.stdin?.end(turbulence(200));
+    await once(child, 'exit', { signal: AbortSignal.timeout(5000) });
   });
 
   test('an already aborted signal starts no process', async () => {

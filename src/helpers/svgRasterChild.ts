@@ -22,7 +22,11 @@ const { width, height, density, limitInputPixels, timeoutMs } = JSON.parse(
 
 // The render runs on a libuv thread, so this timer still fires during it: a safety net if the
 // parent is gone and cannot kill this process. The parent's own deadline comes first.
-setTimeout(() => process.exit(2), timeoutMs + 5000).unref();
+// `process.exit()` would wait for the render.
+setTimeout(
+  () => process.kill(process.pid, 'SIGKILL'),
+  timeoutMs + 5000,
+).unref();
 
 sharp.cache(false);
 sharp.concurrency(1);

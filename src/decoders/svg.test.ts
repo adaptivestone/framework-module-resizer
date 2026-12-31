@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { afterEach, mock, test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import { ResizeError } from '../errors.ts';
+import { maybeSvg } from '../helpers/imageFormat.ts';
 import { svgRasterSize } from '../helpers/svgDimensions.ts';
 import { makeImageConfig } from '../testHelpers/resizeConfig.ts';
 import { SharpDecoder } from './sharp.ts';
@@ -39,6 +41,59 @@ function nonRetryable(code: string) {
 
 afterEach(() => {
   mock.restoreAll();
+});
+
+test('maybeSvg misses no SVG that Sharp reads, and takes no raster image for one', async () => {
+  const drawing =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>';
+  const spellings = [
+    '',
+    '\ufeff',
+    '\ufeff\r\n\t ',
+    ' '.repeat(5000),
+    '\0',
+    '\v',
+    '\u00a0',
+    'x',
+    `<!--${'x'.repeat(5000)}-->`,
+    '<!-- é -->',
+    '<!DOCTYPE svg>',
+    '<?xml version="1.0" encoding="ISO-8859-1"?>',
+    '<?xml version="1.0" encoding="UTF-16"?>',
+  ].flatMap((before) =>
+    (['utf8', 'latin1', 'utf16le'] as const).map((encoding) =>
+      Buffer.from(before + drawing, encoding),
+    ),
+  );
+  let read = 0;
+  for (const bytes of [...spellings, gzipSync(drawing)]) {
+    const format = await sharp(bytes)
+      .metadata()
+      .then(
+        (meta) => meta.format,
+        () => undefined,
+      );
+    if (format === 'svg') {
+      read++;
+      assert.equal(maybeSvg(bytes), true, bytes.toString('latin1', 0, 60));
+    }
+  }
+  assert.ok(read > 10, `Sharp read ${read} of them`);
+
+  const pixels = sharp({
+    create: { width: 9, height: 9, channels: 3, background: 'red' },
+  });
+  for (const format of [
+    'jpeg',
+    'png',
+    'webp',
+    'avif',
+    'gif',
+    'tiff',
+  ] as const) {
+    const bytes = await pixels.clone().withXmp(drawing)[format]().toBuffer();
+    assert.equal(maybeSvg(bytes), false, format);
+  }
 });
 
 test('inspect reports the natural size, the SVG content type and that the source is vector', async () => {

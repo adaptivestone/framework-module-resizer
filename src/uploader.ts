@@ -13,6 +13,7 @@ import {
   ResizeStorageError,
 } from './errors.ts';
 import { asBuffer, isByteArray, isBytes } from './helpers/bytes.ts';
+import { maybeSvg } from './helpers/imageFormat.ts';
 import { isModuleError, messageText, notRetryable } from './helpers/log.ts';
 import { randomHex } from './helpers/random.ts';
 import { engineDetail } from './helpers/sharpError.ts';
@@ -350,6 +351,17 @@ export class Uploader {
       throw new ResizeOriginalError(
         `resize uploadOriginal: body exceeds limits.sourceBytes (${config.limits.sourceBytes}): a worker could not read it`,
         { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
+      );
+    }
+    // Before the bytes are measured: a hostile SVG of a few KB can keep librsvg busy for minutes, on
+    // a thread that this whole process shares, and no timeout stops it.
+    const [list, formats] = accept.formats
+      ? ['accept.formats', accept.formats]
+      : ['upload.formats', config.upload.formats];
+    if (!formats.includes('svg') && maybeSvg(body)) {
+      throw new ResizeOriginalError(
+        `resize uploadOriginal: format svg is not in ${list}, so markup and gzip are refused unread`,
+        { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
       );
     }
     const measured = await measureOriginal(body, config, 'uploadOriginal');

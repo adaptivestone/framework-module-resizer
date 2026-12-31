@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, type TestContext, test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { gzipSync } from 'node:zlib';
 import {
   resetAppInstance,
   setAppInstance,
@@ -357,7 +358,7 @@ describe('an original as stored', () => {
 });
 
 // Both calls read an original through the same steps, so each verdict is written once and asked of
-// both. An upload here has `upload.verify: 'decode'`; adoption always decodes.
+// both. An upload here accepts SVG and has `upload.verify: 'decode'`; adoption always decodes.
 describe('what uploadOriginal and adoptOriginal refuse alike', () => {
   const calls = ['uploadOriginal', 'adoptOriginal'] as const;
 
@@ -367,6 +368,7 @@ describe('what uploadOriginal and adoptOriginal refuse alike', () => {
     config: DeepPartial<ResizeConfig> = {},
   ) {
     const upload: DeepPartial<ResizeConfig['upload']> = {
+      formats: ['jpeg', 'png', 'gif', 'webp', 'avif', 'svg'],
       ...config.upload,
       verify: verb === 'uploadOriginal' ? 'decode' : 'none',
     };
@@ -1338,6 +1340,38 @@ test('an upload is counted as stored, with its bytes, or as rejected; an adoptio
     lines[0].endsWith(` s: uploads 2 (${png.length} bytes, rejected 1)`),
     lines[0],
   );
+});
+
+test('markup and gzip are refused before the decoder reads them, unless this upload accepts SVG', async (t) => {
+  const inspect = t.mock.method(SharpDecoder.prototype, 'inspect');
+  const bodies = {
+    'an SVG': smallSvg,
+    'behind a byte order mark and white space': Buffer.from(
+      `\ufeff\r\n\t ${smallSvg}`,
+    ),
+    'behind a long comment': Buffer.from(
+      `<!--${'x'.repeat(5000)}-->${smallSvg}`,
+    ),
+    compressed: gzipSync(smallSvg),
+    'a web page': text,
+  };
+  const { uploader } = world();
+  const { uploader: withSvg } = world({
+    config: { upload: { formats: ['png', 'svg'] } },
+  });
+  for (const [what, body] of Object.entries(bodies)) {
+    const code = 'RESIZE_ORIGINAL_FORMAT_DISABLED';
+    await assert.rejects(
+      uploader.upload({ body }),
+      refusal({ code, message: /svg.* upload\.formats/ }, what),
+    );
+    await assert.rejects(
+      withSvg.upload({ body, accept: { formats: ['png'] } }),
+      refusal({ code, message: /svg.* accept\.formats/ }, what),
+    );
+  }
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal((await withSvg.upload({ body: smallSvg })).format, 'svg');
 });
 
 test('the default settings refuse a cut file and an SVG', async () => {

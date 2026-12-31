@@ -13,3 +13,18 @@ export function isAvifBuffer(body: Buffer): boolean {
   const brands = body.toString('ascii', 8, Math.min(body.length, 64));
   return brands.includes('avif') || brands.includes('avis');
 }
+
+/**
+ * True for any bytes that Sharp could read as an SVG: markup (a `<` after a byte order mark and white
+ * space), or gzip, which it unpacks. Many such files are no SVG, and no raster image is one of them.
+ */
+export function maybeSvg(body: Buffer): boolean {
+  if (body[0] === 0x1f && body[1] === 0x8b) {
+    return true;
+  }
+  let at = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? 3 : 0;
+  while (at < body.length && body[at] <= 0x20) {
+    at++;
+  }
+  return body[at] === 0x3c;
+}
