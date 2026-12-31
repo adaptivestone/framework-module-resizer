@@ -80,7 +80,8 @@ never published: its changes are part of this release.
   on first use.
 - A storage can have a `verify()`, which `resizer.verify()` calls.
 - `SqsTaskQueue` takes a URL or `{ queueUrl, deadLetterQueueUrl, waitTimeSeconds }` for each queue.
-- A custom queue may add `checkTiming(queue, timing)` to refuse timing it cannot serve.
+- A custom queue may add `checkTiming(queue, timing)` to refuse timing it cannot serve, and
+  `prepare()` to load what its first call needs outside the time limit of a request.
 - `verify()` warns when `cleanupRetentionMs` is set and `cleanup` is not.
 - The log summary calls the worker's time without work `average idle time`. It was `average wait`,
   which read like the wait of the tasks.

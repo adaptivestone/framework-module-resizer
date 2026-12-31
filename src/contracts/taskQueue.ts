@@ -235,6 +235,13 @@ export abstract class TaskQueue {
    */
   checkTiming?(queue: string, timing: QueueTimingOptions): void;
 
+  /**
+   * Optional: load what the first call needs, such as an SDK. The core awaits it before every
+   * `add()`, outside the time limit of the request. A rejection is the reason of the request, and
+   * `add()` is not called.
+   */
+  prepare?(): Promise<unknown>;
+
   /** Optional startup check: throw when the queue cannot work (e.g. its model is not registered). */
   verify?(): void | Promise<void>;
 }

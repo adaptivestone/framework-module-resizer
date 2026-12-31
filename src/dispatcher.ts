@@ -130,8 +130,9 @@ export class Dispatcher {
   /**
    * One dispatch of a request with canonical variants. A name the task queue does not serve is
    * RESIZE_QUEUE_NOT_SERVED, and only then is its timing read, so such a name never enters the
-   * timing cache. Neither that nor invalid timing takes a lock or calls `add`. A failure is logged,
-   * and its code is the reason.
+   * timing cache. Neither that nor invalid timing takes a lock or calls `add`. The time limit
+   * starts once the queue has loaded what it needs. A failure is logged, and its code is the
+   * reason.
    */
   async #dispatch(req: DispatchRequest): Promise<DispatchOutcome> {
     const { tasks, timingOf, logger } = this.#deps;
@@ -140,6 +141,7 @@ export class Dispatcher {
     }
     const timing = timingOf(req.queue);
     try {
+      await tasks.prepare?.();
       return await queueIo(timing.enqueueTimeoutMs, (signal) =>
         this.#send(req, timing, signal),
       );

@@ -15,7 +15,7 @@ How a queued task behaves, and how to write your own task queue or lock store. T
 - **A task can run more than once.** This is safe: the media store refuses a write for an old original, and a second run replaces the same previews.
 - **A task names profiles, not sizes.** The worker takes the sizes and settings from its own code. When its profile has other settings than the one in the task, it stores what still matches, and the task is dead with `RESIZE_SIZE_INVALID`. This can happen to tasks that were queued before you deployed a change of profiles or `encode`: a request after `coordination.cooldownMs` queues them again. To avoid it, let the queue run empty before the deploy.
 - **A worker renews its lease** at half of `leaseMs`. When it loses the lease, it stops the task and changes nothing in the queue; the next delivery does the work.
-- **A slow queue does not block a request** for longer than `enqueueTimeoutMs`. Stored previews are returned in any case.
+- **A slow queue does not block a request** for longer than `enqueueTimeoutMs`. Only the first SQS request of a process waits longer, until the SDK is loaded: `verify()` at boot loads it before. Stored previews are returned in any case.
 
 ## A task queue of your own
 
@@ -54,6 +54,7 @@ Optional members:
 | `servesQueue(queue)` | `false` for a queue name that you cannot serve. A request for it is `RESIZE_QUEUE_NOT_SERVED` |
 | `getTiming(queue)` | The timing keys of [`queues`](../README.md#config-reference) for that name. The others keep their defaults |
 | `checkTiming(queue, timing)` | Throw for a timing that you cannot keep |
+| `prepare()` | Load what the first call needs, such as an SDK. It runs before each `add()`, outside its time limit |
 | `verify()` | Throw at startup when the queue cannot work |
 
 **With `gatesByTask`:**

@@ -47,7 +47,9 @@ sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
    `RESIZE_ORIGINAL_DAMAGED`. The API process pays for the decode: an AVIF of 12 megapixels needs
    about 300 MB for a moment. Set `upload: { verify: 'none' }` to read only the header, as before.
 7. **SVG uploads are off by default.** To accept them, list the formats:
-   `upload: { formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'] }`.
+   `upload: { formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'] }`. Otherwise remove `'svg'` from
+   every `accept.formats` too: a format that `upload.formats` does not list fails each upload of that
+   call, also of a JPEG, with `RESIZE_UPLOAD_ACCEPT_INVALID`.
 
 **If you use `formatPictureUrls()`**, it is removed, with the type `PictureUrls`. This gives the same
 JSON:

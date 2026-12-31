@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { TaskAddResult, TaskQueue } from './contracts/taskQueue.ts';
+import type {
+  NewTask,
+  TaskAddResult,
+  TaskQueue,
+} from './contracts/taskQueue.ts';
 import { Dispatcher, type EnqueueOutcome } from './dispatcher.ts';
 import { type MongoLockModel, MongoLockStore } from './drivers/mongo/locks.ts';
 import { ResizeSetupError } from './errors.ts';
@@ -91,6 +95,42 @@ test('new demand is one task with the canonical payload, and every variant asked
   const { id, task } = tasks.rows[0];
   assert.deepEqual(outcomes, [accepted(id), accepted(id), accepted(id)]);
   assert.deepEqual(task.previews, canonicalizeVariants([small, large]));
+});
+
+test('what a queue loads on first use does not spend the time limit of the request', async () => {
+  // Like the SQS queue: every call waits for an SDK that is loaded once.
+  class SlowStart extends PlainTaskQueue {
+    #sdk: Promise<void> | undefined;
+    prepare() {
+      this.#sdk ??= new Promise((resolve) => setTimeout(resolve, 60));
+      return this.#sdk;
+    }
+    override async add(task: NewTask) {
+      await this.prepare();
+      return super.add(task);
+    }
+  }
+  const { dispatcher } = fixture(new SlowStart(), clockLocks(), 20);
+  assert.deepEqual(await dispatcher.enqueue(request()), [accepted('task-1')]);
+});
+
+test('a queue that cannot load what it needs is the reason, and takes no gate lock', async () => {
+  const tasks = Object.assign(new PlainTaskQueue(), {
+    prepare: async () => {
+      throw new ResizeSetupError('no SDK', { code: 'RESIZE_PEER_MISSING' });
+    },
+  });
+  const locks = clockLocks();
+  const taken: string[] = [];
+  locks.acquire = async (key) => {
+    taken.push(key);
+    return true;
+  };
+  const { dispatcher } = fixture(tasks, locks);
+  assert.deepEqual(await dispatcher.enqueue(request()), [
+    unconfirmed('RESIZE_PEER_MISSING'),
+  ]);
+  assert.deepEqual([taken, tasks.added], [[], []]);
 });
 
 test('identical simultaneous requests to a broker share one task', async () => {

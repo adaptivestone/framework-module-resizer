@@ -175,37 +175,20 @@ test('the ready factory rejects a selected SQS queue without its SDK and names t
   assert.ok(error.message.includes('@aws-sdk/client-sqs'));
 });
 
-test('the SQS package starts to load when the queue is built, not in the time limit of its first request', async () => {
-  const [fromConfig, fromHost] = await Promise.all([
-    inChild(
-      undefined,
-      `
-      const { buildLazyResizer } = await import(${href('./createResizer.ts')});
-      const asked = () => resolved.includes('@aws-sdk/client-sqs');
-      const images = buildLazyResizer(
-        { queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } } },
-        { profiles, storage: fakes.memoryStorage().storage, media: fakes.docMedia(new Map()), locks: fakes.memoryLocks(), logger: silent },
-      );
-      const before = asked();
-      images.read({ id: 'm1' }, 'thumb');
-      await new Promise((resolve) => setImmediate(resolve));
-      console.log(JSON.stringify({ before, after: asked() }));
-    `,
-    ),
-    inChild(
-      undefined,
-      `
-      const { SqsTaskQueue } = await import(${href('../drivers/sqs.ts')});
-      const asked = () => resolved.includes('@aws-sdk/client-sqs');
-      const before = asked();
-      new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' });
-      await new Promise((resolve) => setImmediate(resolve));
-      console.log(JSON.stringify({ before, after: asked() }));
-    `,
-    ),
-  ]);
-  assert.deepEqual(fromConfig, { before: false, after: true });
-  assert.deepEqual(fromHost, { before: false, after: true });
+test('prepare() of the SQS queue loads its package, so that no request spends its time limit on it', async () => {
+  const seen = await inChild(
+    undefined,
+    `
+    const { SqsTaskQueue } = await import(${href('../drivers/sqs.ts')});
+    const asked = () => resolved.includes('@aws-sdk/client-sqs');
+    const tasks = new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' });
+    await new Promise((resolve) => setImmediate(resolve));
+    const before = asked();
+    await tasks.prepare();
+    console.log(JSON.stringify({ before, after: asked() }));
+  `,
+  );
+  assert.deepEqual(seen, { before: false, after: true });
 });
 
 test('local storage and the database queue work without the AWS packages, and ask for none', async () => {

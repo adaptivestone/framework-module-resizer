@@ -124,12 +124,6 @@ export class SqsTaskQueue extends TaskQueue {
         { code: 'RESIZE_SQS_QUEUE_URL_REQUIRED' },
       );
     }
-    // Load the SDK now, so that the import does not spend the time limit of the first request; in a
-    // microtask, since fromConfig() sets `#where` first. A failure is met again, and reported, by
-    // the first call.
-    queueMicrotask(() => {
-      this.#load().catch(() => {});
-    });
   }
 
   /**
@@ -166,6 +160,11 @@ export class SqsTaskQueue extends TaskQueue {
 
   get #logger(): ResizeLogger {
     return this.#opts.logger ?? console;
+  }
+
+  /** Loads the SDK, so that the first request does not spend its time limit on it. */
+  async prepare(): Promise<void> {
+    await this.#load();
   }
 
   /** The startup check: the SDK is installed. It does not contact SQS. */
