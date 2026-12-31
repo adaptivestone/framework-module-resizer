@@ -109,3 +109,51 @@ test('a deleted media returns no refs and a failed atomic invalidation rejects',
     (caught) => caught === error,
   );
 });
+
+test('a media id that is not a non-empty string never reaches the store: a database could read an object as a query', async () => {
+  const f = await fixture();
+  const reached: unknown[] = [];
+  for (const method of [
+    'invalidatePreviews',
+    'pendingCleanup',
+    'loadMedia',
+  ] as const) {
+    f.media[method] = async (...args: unknown[]) => {
+      reached.push(args);
+      throw Error('reached the store');
+    };
+  }
+  for (const mediaId of [undefined, null, '', 5, { $ne: null }]) {
+    for (const call of ['invalidate', 'revoke', 'drainCleanup'] as const) {
+      await assert.rejects(
+        f.images[call]({ mediaId: mediaId as string }),
+        {
+          code: 'RESIZE_SETUP',
+          retryable: false,
+          message: `resize ${call}: mediaId must be a non-empty string`,
+        },
+        `${call} ${JSON.stringify(mediaId)}`,
+      );
+    }
+  }
+  assert.deepEqual(reached, []);
+});
+
+test('a storage without delete() and a limit that is no positive integer are final errors, before any write', async () => {
+  const f = await fixture();
+  for (const limit of [0, -1, 1.5]) {
+    await assert.rejects(f.images.drainCleanup({ mediaId: 'm', limit }), {
+      code: 'RESIZE_SETUP',
+      retryable: false,
+      message: 'resize drainCleanup: limit must be an integer of 1 or more',
+    });
+  }
+  f.images.storage.delete = undefined;
+  for (const call of ['drainCleanup', 'revoke'] as const) {
+    await assert.rejects(f.images[call]({ mediaId: 'm' }), {
+      code: 'RESIZE_STORAGE_DELETE_MISSING',
+      retryable: false,
+    });
+  }
+  assert.equal(f.media.invalidateCalls.length, 0);
+});

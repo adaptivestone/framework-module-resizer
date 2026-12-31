@@ -15,13 +15,11 @@ export class HookBus {
 
   constructor(deps: HookBusDeps) {
     this.#logger = deps.logger;
-    // A seeded hooks value may be a single fn or an array — normalize to arrays and
-    // COPY them, so a caller mutating its own array later cannot bypass add().
+    // A seeded value is one function, an array, or undefined. The array is copied, so a caller that
+    // changes its own later cannot bypass add().
     for (const [name, fns] of Object.entries(deps.taps ?? {})) {
-      const arr = (
-        Array.isArray(fns) ? [...fns] : [fns]
-      ) as HookSignatures[HookName][];
-      this.#taps.set(name as HookName, arr);
+      const taps = [fns].flat().filter((fn) => fn != null);
+      this.#taps.set(name as HookName, taps as HookSignatures[HookName][]);
     }
   }
 

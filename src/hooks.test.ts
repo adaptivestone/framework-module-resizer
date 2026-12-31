@@ -59,6 +59,23 @@ describe('taps', () => {
   });
 });
 
+test('a hook left undefined is no tap', async () => {
+  const { errors, logger } = recorder();
+  const bus = new HookBus({
+    logger,
+    taps: { onPreviewGenerated: undefined, onPreviewReplaced: [] },
+  });
+  await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
+  await bus.runObservers('onPreviewReplaced', preview, { mediaId: 'm' });
+  assert.deepEqual(errors, []);
+  let calls = 0;
+  bus.add('onPreviewGenerated', () => {
+    calls++;
+  });
+  await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
+  assert.equal(calls, 1);
+});
+
 describe('runObservers', () => {
   test('awaits every tap in registration order', async () => {
     const { logger } = recorder();

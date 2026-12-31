@@ -228,13 +228,16 @@ export async function drainDeferredCleanup(args: {
   if (!hasDelete(args.storage)) {
     throw new ResizeSetupError(
       'resize: draining cleanup needs storage.delete(ref)',
-      { code: 'RESIZE_STORAGE_DELETE_MISSING' },
+      { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
     );
   }
   requireCleanupStore(args.media);
   const limit = args.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1) {
-    throw new RangeError('cleanup limit must be a positive safe integer');
+    throw new ResizeSetupError(
+      'resize drainCleanup: limit must be an integer of 1 or more',
+      { retryable: false },
+    );
   }
   const due = (
     await args.media.pendingCleanup(

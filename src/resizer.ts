@@ -748,6 +748,12 @@ export class Resizer<Name extends string = string> {
         { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
       );
     }
+    if (![undefined, 'retain', 'delete'].includes(opts.originals)) {
+      throw new ResizeSetupError(
+        "resize deleteMedia: originals must be 'retain' or 'delete'",
+        { retryable: false },
+      );
+    }
     // MediaInput as MediaLike: every reader treats null as absent.
     const media = opts.media as MediaLike;
     const mediaId = requireMediaId(media);

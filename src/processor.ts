@@ -72,6 +72,16 @@ import type {
   StorageRef,
 } from './types.d.ts';
 
+/** Refuse an id that is no text before it reaches the store: MongoDB reads `{ $ne: null }` as any media. */
+function checkMediaId(mediaId: unknown, call: string): void {
+  if (typeof mediaId !== 'string' || mediaId === '') {
+    throw new ResizeSetupError(
+      `resize ${call}: mediaId must be a non-empty string`,
+      { retryable: false },
+    );
+  }
+}
+
 /**
  * An unregistered pipeline must not render: its previews would be stored under that pipeline's
  * identity without its steps, and `resolve` would serve them for good (a renamed watermark
@@ -619,6 +629,7 @@ export class Processor {
 
   /** Atomically advance the generation and remove this resizer's stored profile previews. */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
+    checkMediaId(opts.mediaId, 'invalidate');
     const result = await this.#deps.media.invalidatePreviews({
       mediaId: opts.mediaId,
       resizer: this.#deps.name,
@@ -639,6 +650,7 @@ export class Processor {
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
+    checkMediaId(opts.mediaId, 'drainCleanup');
     return drainDeferredCleanup({
       ...opts,
       media: this.#deps.media,
@@ -649,11 +661,12 @@ export class Processor {
 
   /** Explicit security revocation: fence in-flight renders, then delete the removed URLs now. */
   async revoke(opts: { mediaId: string; pipeline?: string }) {
+    checkMediaId(opts.mediaId, 'revoke');
     const { media, storage, name } = this.#deps;
     if (!hasDelete(storage)) {
       throw new ResizeSetupError(
         'resize: revocation needs storage.delete(ref)',
-        { code: 'RESIZE_STORAGE_DELETE_MISSING' },
+        { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
       );
     }
     requireCleanupStore(media);
@@ -691,10 +704,7 @@ export class Processor {
   ): Promise<ProcessTaskResult> {
     const { catalog, logger, media: mediaStore, name } = this.#deps;
 
-    // Load the media doc. A deleted media row is a logged no-op success (the queue completes it),
-    // but a live row whose persisted original is absent/malformed is a terminal media error. In
-    // particular, `{ original: {} }` must not reach storage.download: it has no usable locator and
-    // retrying it cannot make the source appear.
+    // A deleted media row is a logged no-op success: the queue completes the task.
     const media = await mediaStore.loadMedia(task.mediaId);
     if (!media) {
       logNeverThrow(
@@ -705,9 +715,6 @@ export class Processor {
       );
       return { rendered: 0 };
     }
-    if (media.original?.storageRef == null) {
-      throw new ResizeNoOriginalError(task.mediaId);
-    }
     const scope: PreviewScope = { resizer: name, pipeline: task.pipeline };
     const generation = generationOf(media, scope);
     const { requested, mismatch } = catalog.taskVariants(
@@ -715,8 +722,13 @@ export class Processor {
       scope,
       task.previews,
     );
+    // The original was replaced or removed since: a dead task would hold back the next one.
     if (requested.length === 0 && task.previews.length > 0) {
       return { rendered: 0 };
+    }
+    // Still the original the task asks for, but without a usable locator: a retry cannot help.
+    if (media.original?.storageRef == null) {
+      throw new ResizeNoOriginalError(task.mediaId);
     }
     // The original as the render finds it, taken now: a store's cached document can change under
     // this task, in place too, and would then look the same as its reload.

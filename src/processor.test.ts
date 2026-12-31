@@ -866,6 +866,30 @@ test('a superseded queued source is a no-op rather than rendering new bytes unde
   assert.equal((await processorOf(world.images).processTask(task)).rendered, 0);
 });
 
+test('a queued task whose original was removed completes, so it does not hold back the next original', async () => {
+  const queue = new MemoryTaskQueue();
+  const world = await profileWorld({ body, queue });
+  await world.images.ensure('m', ['preview'], { mode: 'queue' });
+  const task = await queue.claim('default', 60000);
+  assert.ok(task);
+  const { original } = world.doc;
+  assert.ok(original);
+  const processor = processorOf(world.images);
+  // `{}` is what a hydrated Mongoose document gives for a removed original.
+  for (const removed of [undefined, null, {}]) {
+    world.doc.original = removed as typeof original;
+    assert.equal((await processor.processTask(task)).rendered, 0);
+  }
+  // Not removed but broken: its revision is still the one the task asks for.
+  world.doc.original = {
+    sourceRevision: original.sourceRevision,
+  } as typeof original;
+  await assert.rejects(processor.processTask(task), {
+    code: 'RESIZE_NO_ORIGINAL',
+    retryable: false,
+  });
+});
+
 test('invalidation supersedes an old delivery even when every in-flight variant fails', async () => {
   let entered = () => {};
   let release = () => {};
