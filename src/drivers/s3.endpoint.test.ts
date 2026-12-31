@@ -234,6 +234,7 @@ test('adoption through the real driver: the bucket decides what is public', asyn
   s3.objects.set('pub/a.svg', body);
   s3.objects.set('pub/a.jpg', jpeg);
   const resizer = new Resizer({
+    config: { upload: { formats: ['jpeg', 'svg'] } },
     storage: s3.storage(),
     media: fakeMedia(),
     logger: silentLogger,
