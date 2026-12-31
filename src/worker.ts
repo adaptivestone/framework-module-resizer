@@ -1,19 +1,17 @@
 // The worker, framework-free. `runWorker()` serves a list of Resizers (default: every registered
 // one) for one or more named queues: for each name it runs one Consumer, the worker loop
-// (src/consumer.ts), per distinct backend that carries that name on those Resizers' task queues
-// (carrierOf: on a router, the route of the name; otherwise the task queue itself), after checking
-// each Resizer and each Resizer's route of each name. A Resizer's own queue is checked only when
-// it is consumed, so a worker for one name starts while another name's backend cannot be used.
+// (src/consumer.ts), per distinct task queue that serves that name among those Resizers', after
+// checking each Resizer and each name it serves. A Resizer's own queue name is checked only when
+// it is consumed.
 // Every claim names the served Resizers, so a task queue that filters claims never hands it
 // another Resizer's task.
 // Each task runs with the Resizer named in it and that Resizer's coordination (the cooldown of a
-// dead-letter, and the lock store of the gate lock on a backend without gatesByTask), and its
-// events go to that Resizer's observers; its claim wait and outcome go to that Resizer's metrics
-// sink, and each served sink is flushed once when the worker stops. The host logger is called only
-// through logNeverThrow, so a logger that throws never stops it.
+// dead-letter, and the lock store of the gate lock on a task queue without gatesByTask), and its
+// events go to that Resizer's observers; its claim wait and outcome go to that Resizer's metrics.
+// The host logger is called only through logNeverThrow, so a logger that throws never stops it.
 // The work itself is the Resizer's Processor (src/processor.ts).
 // Framework hosts start it through `runResizeWorker()` (src/framework/worker.ts), which adds the
-// `worker.enabled` switch, process signals and the app logger.
+// process signals and the app logger.
 // `prepareServing()` checks and builds the wiring before `runWorker()` starts its loops.
 import { inspect } from 'node:util';
 import sharp from 'sharp';
@@ -27,63 +25,44 @@ import type { TaskCoordination } from './coordination.ts';
 import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
-import type { ProcessTaskResult } from './processor.ts';
 import {
   listResizers,
   metricsOf,
   processorOf,
   type Resizer,
   taskCoordinationOf,
-  tasksPartOf,
-  verifyRouteOf,
+  verifyQueueOf,
   verifyServicesOf,
 } from './resizer.ts';
-import { carrierOf, unavailableReason, unavailableText } from './routing.ts';
 import { timingOf } from './timing.ts';
 import type { ResizeLogger } from './types.d.ts';
 
-/** Run one task with `resizer`, once its parts and services are ready. */
-async function runTask(
-  resizer: Resizer,
-  task: LeasedTask,
-  taskOpts:
-    | { signal: AbortSignal; stop?: AbortSignal; detached?: AbortSignal }
-    | undefined,
-): Promise<ProcessTaskResult> {
-  await resizer.ready();
-  return processorOf(resizer).processTask(task, taskOpts);
-}
-
 /**
- * Refuse to start when a Resizer of this process that the worker does not serve carries `queue`
- * on one of `consumed`, the consumed backends that cannot filter claims: the worker would claim
- * that Resizer's tasks without running them. A backend that filters claims never hands it such a
- * task, so it may be shared and is not passed here. This is an early error only; the loop never
- * runs such a task either (see depsOf). Only the task queue part of each such Resizer is
- * loaded, so a failure of its other parts cannot hide it, and on a router its route of `queue` is
- * built, so two routers whose builders return one backend are compared too. A task queue or route
- * that cannot be loaded fails startup too, since it may be one of these. A Resizer that does not
- * carry `queue` builds nothing. Resizers constructed in other processes cannot be seen here.
+ * Refuse to start when a Resizer of this process that the worker does not serve has one of
+ * `consumed`, the consumed task queues that cannot filter claims: the worker would claim that
+ * Resizer's tasks without running them. This is an early error only; the loop never runs such a
+ * task either (see depsOf). Only the task queue part of each such Resizer is built, so a failure
+ * of its other parts cannot hide it; a task queue that cannot be built fails startup too, since
+ * it may be one of these. Resizers constructed in other processes cannot be seen here.
  */
-async function refuseUnservedSharers(
+function refuseUnservedSharers(
   queue: string,
   consumed: Set<TaskQueue>,
   unserved: Resizer[],
-): Promise<void> {
+): void {
   const sharing: string[] = [];
   const unknown: string[] = [];
   let loadError: unknown;
   for (const resizer of unserved) {
-    let carrier: TaskQueue | undefined;
+    let tasks: TaskQueue | undefined;
     try {
-      const tasks = await tasksPartOf(resizer);
-      carrier = tasks && (await carrierOf(tasks, queue));
+      tasks = resizer.tasks;
     } catch (err) {
       unknown.push(`'${resizer.name}'`);
       loadError ??= err;
       continue;
     }
-    if (carrier && consumed.has(carrier)) {
+    if (tasks && consumed.has(tasks)) {
       sharing.push(`'${resizer.name}'`);
     }
   }
@@ -107,19 +86,16 @@ async function refuseUnservedSharers(
 }
 
 /**
- * The backends that carry `queue` on the task queues of `served`, each once, with the task queue
- * its timing is read on (that of the first Resizer that carries it there), and the Resizers that
- * carry `queue`. A task queue that does not carry it (e.g. SQS without that queue URL) is skipped,
- * so one Resizer's missing queue never stops the others. A backend that fails to build rejects
- * with that error (logged once, naming the queue); when nothing carries the name it is
- * RESIZE_QUEUE_NOT_SERVED, with the reason a task queue keeps for that name.
+ * The task queues of `served` that serve `queue`, each once, and the Resizers on them. A task
+ * queue that does not serve it (e.g. SQS without that queue URL) is skipped, so one Resizer's
+ * missing queue never stops the others; when none serves it, it is RESIZE_QUEUE_NOT_SERVED.
  */
-async function carriersOf(
+function carriersOf(
   queue: string,
   served: Resizer[],
   logger: ResizeLogger,
-): Promise<{ carriers: Map<TaskQueue, TaskQueue>; routing: Resizer[] }> {
-  const carriers = new Map<TaskQueue, TaskQueue>();
+): { carriers: Set<TaskQueue>; routing: Resizer[] } {
+  const carriers = new Set<TaskQueue>();
   const routing: Resizer[] = [];
   const skipped = new Set<TaskQueue>();
   for (const resizer of served) {
@@ -127,19 +103,7 @@ async function carriersOf(
     if (!tasks) {
       continue;
     }
-    let carrier: TaskQueue | undefined;
-    try {
-      carrier = await carrierOf(tasks, queue);
-    } catch (err) {
-      // The build error itself, as verify() rejects with it; the log line names the queue.
-      logNeverThrow(
-        logger,
-        `resize worker: queue '${queue}' of Resizer '${resizer.name}': its backend could not be built`,
-        err,
-      );
-      throw err;
-    }
-    if (!carrier) {
+    if (tasks.servesQueue && !tasks.servesQueue(queue)) {
       if (!skipped.has(tasks)) {
         skipped.add(tasks);
         logNeverThrow(
@@ -152,19 +116,12 @@ async function carriersOf(
       continue;
     }
     routing.push(resizer);
-    if (!carriers.has(carrier)) {
-      carriers.set(carrier, tasks);
-    }
+    carriers.add(tasks);
   }
   if (carriers.size === 0) {
-    const reason = served
-      .map(({ tasks }) => (tasks ? unavailableReason(tasks, queue) : undefined))
-      .find((found) => found !== undefined);
     throw new ResizeSetupError(
-      `resize worker: no task queue serves queue '${queue}'${reason ? ` (${unavailableText(reason)})` : ''}`,
-      reason
-        ? { code: 'RESIZE_QUEUE_NOT_SERVED', cause: reason.error }
-        : { code: 'RESIZE_QUEUE_NOT_SERVED' },
+      `resize worker: no task queue serves queue '${queue}'`,
+      { code: 'RESIZE_QUEUE_NOT_SERVED' },
     );
   }
   return { carriers, routing };
@@ -172,13 +129,10 @@ async function carriersOf(
 
 /**
  * The queue names a worker consumes, each once, in the order given: one name or a list of them;
- * default 'default'. An empty list, or a name that is not a
- * non-empty string, is RESIZE_QUEUE_INVALID, so a typo in the list is never consumed as a name of
- * its own. The message shows the value (see shownValue).
+ * default 'default'. An empty list, or a name that is not a non-empty string, is
+ * RESIZE_QUEUE_INVALID, so a typo in the list is never consumed as a name of its own.
  */
-export function queueNamesOf(
-  queue: string | readonly string[] | undefined,
-): string[] {
+function queueNamesOf(queue: string | readonly string[] | undefined): string[] {
   const names = typeof queue === 'string' ? [queue] : (queue ?? ['default']);
   if (!Array.isArray(names) || names.length === 0) {
     throw new ResizeSetupError(
@@ -201,59 +155,11 @@ export function queueNamesOf(
  * A host value as an error message shows it, never throwing: inspect() without the value's own
  * inspector (JSON.stringify throws on a bigint, a host inspector may throw), else its type.
  */
-export function shownValue(value: unknown): string {
+function shownValue(value: unknown): string {
   try {
     return inspect(value, { customInspect: false });
   } catch {
     return `a value of type ${typeof value}`;
-  }
-}
-
-// The longest the stop waits for one metrics sink's flush(): a sink that hangs must not keep the
-// worker from returning.
-const METRICS_FLUSH_TIMEOUT_MS = 5_000;
-
-/**
- * Flush the metrics of `resizers` once per distinct sink (Resizers given one sink share it), each
- * waited for until it settles or `waitMs` has passed, at most METRICS_FLUSH_TIMEOUT_MS. Never
- * rejects: the bound sink logs a failing flush.
- */
-export async function flushMetrics(
-  resizers: readonly Resizer[],
-  waitMs = METRICS_FLUSH_TIMEOUT_MS,
-): Promise<void> {
-  const wait = Math.min(Math.max(0, waitMs), METRICS_FLUSH_TIMEOUT_MS);
-  const seen = new Set<object>();
-  const flushes: Promise<void>[] = [];
-  for (const resizer of resizers) {
-    if (seen.has(resizer.metrics)) {
-      continue;
-    }
-    seen.add(resizer.metrics);
-    flushes.push(
-      withinFlushTimeout(Promise.resolve(metricsOf(resizer).flush()), wait),
-    );
-  }
-  await Promise.all(flushes);
-}
-
-/**
- * `flush`, or `waitMs`, whichever comes first. The stop awaits this wait, so its timer stays ref'd,
- * as the Consumer's awaited waits do: the process lives until the flush settles or the bound ends,
- * and the timer is cleared as soon as the flush settles.
- */
-async function withinFlushTimeout(
-  flush: Promise<void>,
-  waitMs: number,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, waitMs);
-  });
-  try {
-    await Promise.race([flush, late]);
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -268,11 +174,11 @@ export interface ServingOptions {
   resizers?: readonly Resizer[];
 }
 
-// One consumed queue name, with what carries it.
+// One consumed queue name, with what serves it.
 export interface ServedLane {
   queue: string;
-  carriers: Map<TaskQueue, TaskQueue>; // backend → the task queue its timing is read on
-  routing: Resizer[]; // the served Resizers that carry this name
+  carriers: Set<TaskQueue>; // the task queues that serve this name
+  routing: Resizer[]; // the served Resizers on them
 }
 
 // What a process needs to run tasks of the served Resizers, checked and ready.
@@ -281,20 +187,14 @@ export interface Serving {
   resizers: readonly Resizer[];
   lanes: readonly ServedLane[];
   logger: ResizeLogger;
-  // The served Resizer a task names; undefined when it names any other.
-  ownerOf(task: LeasedTask): Resizer | undefined;
-  // What the Consumer of one backend for one consumed name is built from.
-  depsOf(
-    queue: string,
-    tasks: TaskQueue,
-    timingSource: TaskQueue,
-  ): ConsumerDeps;
+  // What the Consumer of one task queue for one consumed name is built from.
+  depsOf(queue: string, tasks: TaskQueue): ConsumerDeps;
 }
 
 /**
- * Everything that comes before serving a task: the served Resizers, the backends of every consumed
- * name, the start checks and the Sharp tuning. Rejects when a check fails, before anything is
- * claimed. Resolves undefined when no Resizer has a task queue, so there is nothing to consume (an
+ * Everything that comes before serving a task: the served Resizers, the task queues of every
+ * consumed name, the start checks and the Sharp tuning. Rejects when a check fails, before anything
+ * is claimed. Resolves undefined when no Resizer has a task queue, so there is nothing to consume (an
  * `error` line says so). It writes no start line: that one is the worker process's. Internal: the
  * main entry does not export it, and it may change in any release.
  */
@@ -328,7 +228,7 @@ export async function prepareServing(
     }
     names.add(name);
   }
-  // Drivers given as functions load now, so each Resizer's task queue is known.
+  // Every served Resizer builds its parts now, so a part that cannot be built stops the start.
   await Promise.all(resizers.map((resizer) => resizer.ready()));
   if (!resizers.some((resizer) => resizer.tasks)) {
     logNeverThrow(
@@ -337,38 +237,38 @@ export async function prepareServing(
     );
     return undefined;
   }
-  // Every name's backends are found before anything is claimed, so a name that nothing serves or
-  // whose backend fails to build stops the start instead of being skipped.
+  // Every name's task queues are found before anything is claimed, so a name that nothing serves
+  // stops the start instead of being skipped.
   const lanes: ServedLane[] = [];
   for (const queue of queues) {
     lanes.push({
       queue,
-      ...(await carriersOf(queue, resizers, logger)),
+      ...carriersOf(queue, resizers, logger),
     });
   }
-  // A backend that filters claims never hands this worker an unserved Resizer's task, so it may be
-  // shared. Only the others are compared; with none, no unserved Resizer's task queue is loaded.
+  // A task queue that filters claims never hands this worker an unserved Resizer's task, so it may
+  // be shared. Only the others are compared; with none, no unserved Resizer's task queue is built.
   const unserved = registered.filter((resizer) => !resizers.includes(resizer));
   for (const { queue, carriers } of lanes) {
     const unfiltered = new Set(
-      [...carriers.keys()].filter((carrier) => !carrier.claimFilters),
+      [...carriers].filter((carrier) => !carrier.claimFilters),
     );
     if (unfiltered.size > 0) {
-      await refuseUnservedSharers(queue, unfiltered, unserved);
+      refuseUnservedSharers(queue, unfiltered, unserved);
     }
   }
   // Fail before claiming anything: a bad config, queue or store (e.g. a wrong mediaModelName)
   // would otherwise surface only as per-task errors. Every served Resizer is checked; each consumed
-  // name is checked on each Resizer that carries it (its timing, its backend, a lock store that
-  // backend needs), and no other name is. A backend or lock store that several Resizers or names
-  // share is checked once.
+  // name is checked on each Resizer whose task queue serves it (its timing, the task queue), and
+  // no other name is. A task queue or lock store that several Resizers or names share is checked
+  // once.
   const verified = new Set<object>();
   for (const resizer of resizers) {
     await verifyServicesOf(resizer, verified);
   }
   for (const { queue, routing } of lanes) {
     for (const resizer of routing) {
-      await verifyRouteOf(resizer, queue, verified);
+      await verifyQueueOf(resizer, queue, verified);
     }
   }
 
@@ -376,8 +276,6 @@ export async function prepareServing(
   // name, constructed in this process or not, is not served.
   const ownerOf = (task: LeasedTask) =>
     resizers.find((r) => r.name === task.resizer);
-  const notServed = (task: LeasedTask) =>
-    `Resizer '${task.resizer}' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)`;
   // Every claim names these, so a task queue that filters claims hands out only their tasks.
   const served: readonly string[] = [...names];
   // The coordination of the task's Resizer: the cooldown of its dead-letter, and the lock store of
@@ -401,57 +299,25 @@ export async function prepareServing(
       return undefined;
     }
   };
-  // Events go to the observers of the task's Resizer. A task of a Resizer not served has events
-  // only when a task queue hands it out and cannot give it back, so it fails: they are logged and
-  // dropped. A dead-letter's cooldown is already set: the Consumer sets it before the event fires.
+  // Events go to the observers of the task's Resizer: none for a Resizer not served. A dead-letter's
+  // cooldown is already set: the Consumer sets it before the event fires.
   const events: TaskEventHandler = async (event, task, error) => {
     const owner = ownerOf(task);
-    if (!owner) {
-      logNeverThrow(
-        logger,
-        `resize worker: ${event} for task ${task.taskId} dropped — ${notServed(task)}`,
-      );
-      return;
+    if (owner) {
+      await processorOf(owner).notify(event, task, error);
     }
-    // A served Resizer was readied at startup, so this resolves at once; it is kept so the
-    // Processor is never read before ready().
-    await owner.ready();
-    await processorOf(owner).notify(event, task, error);
   };
 
-  // What the Consumer of one backend for one consumed name is built from, with that name's timing
-  // read on `timingSource` (the task queue of the first served Resizer that carries the name there,
-  // as the Dispatcher reads it). A task of a Resizer not served is never run here. A backend that
-  // filters claims does not hand one out. One that does not, with `release`, gives it back for a
-  // worker that serves it (`accepts`), even when other task queue objects over the same tasks hid it
-  // from the startup check. Otherwise it fails with
-  // RESIZE_NO_RESIZER, so it retries and then dead-letters. Each such Resizer is logged once per
-  // backend, not per task or name.
-  const reportedOn = new Map<TaskQueue, Set<string>>();
-  const depsOf = (
-    queue: string,
-    tasks: TaskQueue,
-    timingSource: TaskQueue,
-  ): ConsumerDeps => {
-    const givesBack =
-      typeof tasks.release === 'function' && !tasks.claimFilters;
-    const fate = givesBack
-      ? 'its tasks are given back to the queue for a worker that serves it'
-      : tasks.claimFilters
-        ? 'this task queue handed its task out although it filters claims, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)'
-        : 'this task queue cannot give tasks back, so its tasks fail with RESIZE_NO_RESIZER (they retry, then dead-letter)';
-    const reported = reportedOn.get(tasks) ?? new Set<string>();
-    reportedOn.set(tasks, reported);
-    const report = (task: LeasedTask) => {
-      if (!reported.has(task.resizer)) {
-        reported.add(task.resizer);
-        logNeverThrow(logger, `resize worker: ${notServed(task)} — ${fate}`);
-      }
-    };
+  // What the Consumer of one task queue for one consumed name is built from. A task of a Resizer
+  // not served is never run here. A task queue that filters claims does not hand one out; from any
+  // other it fails with RESIZE_NO_RESIZER and is tried again after its backoff, maybe by a worker
+  // that serves it, even when other task queue objects over the same tasks hid it from the startup
+  // check.
+  const depsOf = (queue: string, tasks: TaskQueue): ConsumerDeps => {
     return {
       tasks,
-      // Checked at start by verifyRouteOf, so this reads the cached value.
-      timing: timingOf(timingSource, queue),
+      // Checked at start by verifyQueueOf, so this reads the cached value.
+      timing: timingOf(tasks, queue),
       resizers: served,
       coordinationOf,
       // A task of a Resizer not served records nothing.
@@ -459,24 +325,15 @@ export async function prepareServing(
         const owner = ownerOf(task);
         return owner ? metricsOf(owner) : undefined;
       },
-      accepts: givesBack
-        ? (task) => {
-            if (ownerOf(task)) {
-              return true;
-            }
-            report(task);
-            return false;
-          }
-        : undefined,
       handle: async (task, taskOpts) => {
         const owner = ownerOf(task);
         if (!owner) {
-          report(task);
-          throw new ResizeSetupError(`resize worker: ${notServed(task)}`, {
-            code: 'RESIZE_NO_RESIZER',
-          });
+          throw new ResizeSetupError(
+            `resize worker: Resizer '${task.resizer}' is not served by this worker (pass it in runWorker({ resizers }) or construct it before the worker starts)`,
+            { code: 'RESIZE_NO_RESIZER' },
+          );
         }
-        return runTask(owner, task, taskOpts);
+        return processorOf(owner).processTask(task, taskOpts);
       },
       events,
       logger,
@@ -488,7 +345,7 @@ export async function prepareServing(
     sharp.cache(opts.sharp.cache);
   }
 
-  return { queues, resizers, lanes, logger, ownerOf, depsOf };
+  return { queues, resizers, lanes, logger, depsOf };
 }
 
 export interface RunWorkerOptions {
@@ -503,10 +360,9 @@ export interface RunWorkerOptions {
   // The Resizers to serve; default: every Resizer registered when the worker starts. Tasks and
   // events are routed by name among these only: a task of any other Resizer is never run here. A
   // task queue that filters claims never hands this worker another Resizer's task. On one that
-  // does not, such a task goes back to the queue for a worker that serves it, or, without
-  // `release`, fails with RESIZE_NO_RESIZER (it retries, then dead-letters) and its events are
-  // logged and dropped; and a Resizer registered at start that shares such a task queue must be
-  // listed too (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
+  // does not, such a task fails with RESIZE_NO_RESIZER (it retries, then dead-letters); and a
+  // Resizer registered at start that shares such a task queue must be listed too
+  // (RESIZE_QUEUE_SHARED_RESIZER_UNLISTED). Two listed Resizers need two names.
   resizers?: Resizer[];
   // Default none (no deadline); 0 to 2147483647 — bounds a stop: this many ms after `signal` aborts,
   // a task still running is detached and no queue or lock call is waited for, so 0 detaches a
@@ -548,7 +404,7 @@ export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
     'info',
   );
 
-  // One loop per backend and name, all on one stop signal. The first loop to fail is the cause;
+  // One loop per task queue and name, all on one stop signal. The first loop to fail is the cause;
   // the others may then reject only because of the abort. This is for a Consumer that cannot
   // start, or a loop that meets what it cannot guard (a claimed task that cannot be read). No test
   // reaches it any more: the timing is validated and cached at start, and the loop guards its
@@ -563,10 +419,10 @@ export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
   try {
     await Promise.allSettled(
       lanes.flatMap(({ queue, carriers }) =>
-        [...carriers].map(async ([carrier, timingSource]) => {
+        [...carriers].map(async (carrier) => {
           try {
             await new Consumer({
-              ...serving.depsOf(queue, carrier, timingSource),
+              ...serving.depsOf(queue, carrier),
               stopGraceMs,
             }).run(queue, stop.signal);
           } catch (err) {
@@ -578,9 +434,10 @@ export async function runWorker(opts: RunWorkerOptions): Promise<boolean> {
     );
   } finally {
     opts.signal.removeEventListener('abort', onAbort);
-    // What the sinks still hold (LogMetrics: the open summary window) is written before the worker
-    // returns, as a process often exits right after.
-    await flushMetrics(resizers);
+    // Before the worker returns: a process often exits right after.
+    for (const resizer of resizers) {
+      metricsOf(resizer).flush();
+    }
   }
   if (firstFailure) {
     throw firstFailure.error;

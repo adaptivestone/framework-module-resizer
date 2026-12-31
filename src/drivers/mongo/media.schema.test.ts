@@ -75,6 +75,14 @@ test('verification rejects media fields Mongoose would discard or cast incorrect
         previews: [{ ...fragment.previews[0], storageRef: Date }],
       },
     ],
+    ...(['actualWidth', 'actualHeight'] as const).flatMap((key) =>
+      [String, { value: Number }].map(
+        (type): [string, mongoose.SchemaDefinition] => [
+          `previews.${key}`,
+          { ...fragment, previews: [{ ...fragment.previews[0], [key]: type }] },
+        ],
+      ),
+    ),
   ];
   for (const [path, fields] of cases) {
     assert.throws(
@@ -106,6 +114,32 @@ test('verification accepts the fragment, Mixed rows and nested locator schemas',
   const mixed = mongoose.Schema.Types.Mixed;
   for (const fields of [
     fragment,
+    {
+      ...fragment,
+      previews: [
+        Object.fromEntries(
+          Object.entries(fragment.previews[0]).filter(
+            ([key]) => key !== 'actualWidth' && key !== 'actualHeight',
+          ),
+        ),
+      ],
+    },
+    {
+      ...fragment,
+      previews: [
+        { ...fragment.previews[0], actualWidth: mixed, actualHeight: Number },
+      ],
+    },
+    {
+      ...fragment,
+      previews: [
+        {
+          ...fragment.previews[0],
+          actualWidth: mongoose.Schema.Types.Double,
+          actualHeight: mongoose.Schema.Types.Int32,
+        },
+      ],
+    },
     { ...fragment, original, previews: [rows], resizeCleanup: [cleanup] },
     {
       original: { type: mixed },

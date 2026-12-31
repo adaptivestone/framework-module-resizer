@@ -1,56 +1,71 @@
-// The built-in raster decoder: every format the installed Sharp (libvips) reads from a buffer,
-// except SVG, which only the SVG decoder renders, in a separate process, and `raw`, which is not a
-// file format. A Sharp call cannot be cancelled, so `render` does not watch the abort signal:
-// `limits.processingTimeoutSeconds` bounds every call instead.
-import sharp, { type Metadata, type OutputInfo } from 'sharp';
-import {
-  type DecodeBox,
-  type Raster,
-  type RasterInfo,
-  type RenderOptions,
-  SourceDecoder,
-  type SourceInfo,
+// Reads originals: every image format that the installed Sharp (libvips) reads from a buffer, and SVG
+// through svg.ts. A Sharp call cannot be cancelled, so nothing here watches the abort signal:
+// `limits.processingTimeoutSeconds` bounds each decode instead. Sharp has no time limit for reading a
+// header.
+import sharp, { type Metadata } from 'sharp';
+import type {
+  DecodeBox,
+  Raster,
+  RenderOptions,
+  SourceInfo,
 } from '../contracts/decoder.ts';
+import { rawOutput } from '../engines/sharpRaster.ts';
 import { ResizeMediaError } from '../errors.ts';
-import { isAvifBuffer } from '../helpers/imageFormat.ts';
+import { isAvifBuffer, maybeSvg, webpFrames } from '../helpers/imageFormat.ts';
 import { sharpDecodeError } from '../helpers/sharpError.ts';
 import type { ResizeLimits } from '../types.d.ts';
+import { inspectSvg, renderSvg, svgDrawingSize } from './svg.ts';
 
-/** Sharp's buffer input formats, without svg and raw; `avif` too when `heif` is there. */
+/** Sharp's buffer input formats without `raw`, which is no file format; `avif` too beside `heif`. */
 function sharpInputFormats(): string[] {
   const formats = Object.values(sharp.format)
-    .filter(
-      (entry) => entry.input.buffer && entry.id !== 'svg' && entry.id !== 'raw',
-    )
+    .filter((entry) => entry.input.buffer && entry.id !== 'raw')
     .map((entry) => entry.id);
   // Sharp names an AVIF file `heif`; inspect tells the two apart by the container's brand.
   return formats.includes('heif') ? [...formats, 'avif'] : formats;
 }
 
-export class SharpDecoder extends SourceDecoder {
-  readonly formats: readonly string[] = Object.freeze(sharpInputFormats());
-  readonly publicOriginals = true;
+// To read a header, libvips looks each frame of a WebP up from the first one. The time grows with the
+// square of their number: 80,000 frames, a file of 4 MB, take many seconds.
+const WEBP_FRAMES = 10_000;
 
+/** The highest loop count and frame time, in milliseconds, that Sharp writes. A file can hold more. */
+const TIMING_MAX = 65_535;
+
+export class SharpDecoder {
+  readonly formats: readonly string[] = Object.freeze(sharpInputFormats());
+
+  /** Measures the bytes from their header, whatever format they are said to have. */
   async inspect(bytes: Buffer, limits: ResizeLimits): Promise<SourceInfo> {
+    if (maybeSvg(bytes)) {
+      return inspectSvg(bytes, limits);
+    }
+    const frames = webpFrames(bytes);
+    if (frames > WEBP_FRAMES) {
+      throw new ResizeMediaError(
+        `resize: a WebP of ${frames} frames is over the limit of ${WEBP_FRAMES}`,
+        { code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
+      );
+    }
     // Damage and the pixel limit become the module's errors; any other Sharp error (bytes it cannot
-    // read, the timeout) is rethrown as it is. It runs at Sharp's default level, whatever
+    // read) is rethrown as it is. It runs at Sharp's default level, whatever
     // limits.failOn says, so its error does not name that setting, and a header that level refuses
     // fails at every limits.failOn, also at 'none'.
     // The first frame only: the input limit applies to one frame, and the header still reports the
     // page count and timing. How many frames are decoded is bounded at render, by the plan.
     let meta: Metadata;
     try {
-      meta = await sharp(bytes, { limitInputPixels: limits.inputPixels })
-        .timeout({ seconds: limits.processingTimeoutSeconds })
-        .metadata();
+      meta = await sharp(bytes, {
+        limitInputPixels: limits.inputPixels,
+      }).metadata();
     } catch (err) {
       throw sharpDecodeError(err, { inputPixels: limits.inputPixels });
     }
     const format =
       meta.format === 'heif' && isAvifBuffer(bytes) ? 'avif' : meta.format;
-    if (format === undefined || !this.formats.includes(format)) {
+    if (!this.formats.includes(format)) {
       throw new ResizeMediaError(
-        `resize: the Sharp decoder does not read ${format === undefined ? 'these bytes' : `format '${format}'`}`,
+        `resize: an original of the format '${format}' cannot be read`,
         { code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED', retryable: false },
       );
     }
@@ -81,17 +96,30 @@ export class SharpDecoder extends SourceDecoder {
     };
   }
 
+  /** The size that `render` returns for `box`: an SVG can be drawn larger. */
+  rasterSize(
+    box: DecodeBox,
+    source: SourceInfo,
+    limits: ResizeLimits,
+  ): DecodeBox {
+    return source.vector ? svgDrawingSize(box, source, limits) : box;
+  }
+
+  /**
+   * One upright 8-bit sRGB raster of the first `opts.frames` frames, at least `box` on both sides
+   * where the limits allow. A raster image is never enlarged.
+   */
   async render(
     bytes: Buffer,
     box: DecodeBox,
     opts: RenderOptions,
   ): Promise<Raster> {
-    const { limits } = opts;
+    const { limits, source } = opts;
+    if (source.vector) {
+      return renderSvg(bytes, box, opts);
+    }
     // Never ask for more frames than the source has: a still image yields one.
-    const frames = Math.max(1, Math.min(opts.frames, opts.source.pages ?? 1));
-    const timeout = { seconds: limits.processingTimeoutSeconds };
-    let rendered: { data: Buffer; info: OutputInfo };
-    let meta: Metadata | undefined;
+    const frames = Math.max(1, Math.min(opts.frames, source.pages ?? 1));
     try {
       let img = sharp(bytes, {
         failOn: limits.failOn,
@@ -103,15 +131,15 @@ export class SharpDecoder extends SourceDecoder {
       if (frames === 1) {
         img = img.rotate();
       }
-      const rendering = img
-        .resize(box.width, box.height, {
-          fit: 'outside',
-          withoutEnlargement: true,
-        })
-        .toColorspace('srgb')
-        .raw({ depth: 'uchar' })
-        .timeout(timeout)
-        .toBuffer({ resolveWithObject: true });
+      const rendering = rawOutput(
+        img
+          .resize(box.width, box.height, {
+            fit: 'outside',
+            withoutEnlargement: true,
+          })
+          .toColorspace('srgb')
+          .timeout({ seconds: limits.processingTimeoutSeconds }),
+      );
       // Raw pixels carry no animation timing: read it from the header for the encoder, over the
       // frames decoded, never the whole stack.
       const timing =
@@ -119,45 +147,25 @@ export class SharpDecoder extends SourceDecoder {
           ? sharp(bytes, {
               limitInputPixels: limits.inputPixels,
               pages: frames,
-            })
-              .timeout(timeout)
-              .metadata()
+            }).metadata()
           : undefined;
-      [rendered, meta] = await Promise.all([rendering, timing]);
+      const [{ raster }, meta] = await Promise.all([rendering, timing]);
+      const { info } = raster;
+      if (info.frames !== undefined) {
+        if (meta?.delay !== undefined) {
+          info.delay = meta.delay
+            .slice(0, info.frames)
+            .map((ms) => Math.min(ms, TIMING_MAX));
+        }
+        if (meta?.loop !== undefined) {
+          info.loop = Math.min(meta.loop, TIMING_MAX);
+        }
+      }
+      return raster;
     } catch (err) {
       throw sharpDecodeError(err, limits);
     }
-    const { data, info } = rendered;
-    // The frame count comes from the pixels themselves, by the rule of `readRaster` in
-    // src/engines/sharpRaster.ts (which decoders do not import): Sharp echoes the requested `pages`
-    // in `info.pages` even when the loader read a single frame, and the page height is a frame
-    // height only when it is below the height and divides it. The Processor checks the bytes
-    // against the result (`checkRaster`, RESIZE_DECODER_INVALID).
-    const { pageHeight } = info;
-    const count =
-      pageHeight !== undefined &&
-      pageHeight > 0 &&
-      pageHeight < info.height &&
-      info.height % pageHeight === 0
-        ? info.height / pageHeight
-        : 1;
-    const frameHeight = info.height / count;
-    // Sharp's `premultiplied` flag is never copied: after a resize it reports true on raw output
-    // whose bytes are straight alpha.
-    const rasterInfo: RasterInfo = {
-      width: info.width,
-      height: frameHeight,
-      channels: info.channels,
-    };
-    if (count > 1) {
-      rasterInfo.frames = count;
-      if (meta?.delay !== undefined) {
-        rasterInfo.delay = meta.delay.slice(0, count);
-      }
-      if (meta?.loop !== undefined) {
-        rasterInfo.loop = meta.loop;
-      }
-    }
-    return { data, info: rasterInfo };
   }
 }
+
+export const decoder = new SharpDecoder();

@@ -4,7 +4,6 @@ import {
   resetAppInstance,
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
-import { ResizeConfigError } from '../errors.ts';
 import { resetResizerForTests } from '../resizer.ts';
 import {
   fakeMedia,
@@ -35,28 +34,18 @@ function installApp(): string[] {
 }
 
 describe('ResizeWorker CLI contract', () => {
-  test('still declares --config, so the parser accepts it and run() can name the fix', () => {
-    assert.equal(ResizeWorker.commandArguments.config.type, 'string');
-    assert.match(ResizeWorker.commandArguments.config.description, /removed/i);
-    assert.match(
-      ResizeWorker.commandArguments.config.description,
-      /src\/config\/resize\.ts/,
-    );
-  });
-
   for (const args of [undefined, {}, { queue: 'bulk' }]) {
     test(`reads worker settings from src/config/resize.ts (args ${JSON.stringify(args)})`, async () => {
       const asked = installApp();
       const command = new ResizeWorker(undefined, undefined, args);
-      // worker.enabled is false in these settings: this process consumes nothing.
-      assert.equal(await command.run(), false);
+      await assert.rejects(command.run(), { code: 'RESIZE_NO_RESIZER' });
       assert.deepEqual(asked, ['resize']);
     });
   }
 
   test('run() resolves false for inline-only wiring', async () => {
     setAppInstance({
-      getConfig: () => makeResizeConfig({ worker: { enabled: true } }),
+      getConfig: () => makeResizeConfig(),
       getModel: () => ({}),
       logger: { info() {}, warn() {}, error() {} },
     } as never);
@@ -80,7 +69,7 @@ describe('ResizeWorker CLI contract', () => {
       resetResizerForTests();
       resetAppInstance();
       setAppInstance({
-        getConfig: () => makeResizeConfig({ worker: { enabled: true } }),
+        getConfig: () => makeResizeConfig(),
         getModel: () => ({}),
         logger: { info() {}, warn() {}, error() {} },
       } as never);
@@ -99,23 +88,6 @@ describe('ResizeWorker CLI contract', () => {
       assert.equal(await command.run(), true);
       assert.deepEqual([...new Set(claimedQueues)].sort(), [...queue].sort());
     }
-  });
-
-  test('--config is RESIZE_CONFIG_REMOVED_KEY', async () => {
-    const asked = installApp();
-    const command = new ResizeWorker(undefined, undefined, {
-      queue: 'bulk',
-      config: 'resizeListings',
-    });
-    await assert.rejects(
-      () => command.run(),
-      (err: unknown) =>
-        err instanceof ResizeConfigError &&
-        err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-        err.message ===
-          'resize worker: `--config` is removed — the worker reads `worker` and `queues` from src/config/resize.ts',
-    );
-    assert.deepEqual(asked, []);
   });
 
   test('provides the Mongo connection name expected by BaseCli', () => {

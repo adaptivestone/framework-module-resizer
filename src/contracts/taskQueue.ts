@@ -5,11 +5,7 @@
 // by task keeps at most one active task per Resizer, media, pipeline and queue (see
 // `gatesByTask`); for any other queue the core keeps that gate as a lock. Extend this class, or
 // pass any object of the same shape (the core never checks `instanceof`).
-import type {
-  EnqueueReceipt,
-  MissingPreview,
-  QueueTimingOptions,
-} from '../types.d.ts';
+import type { MissingPreview, QueueTimingOptions } from '../types.d.ts';
 
 export interface QueueOperationOptions {
   signal?: AbortSignal;
@@ -60,20 +56,18 @@ export interface ClaimedTask extends LeasedTask {
  * - `added`: the complete requested payload is retained under `taskId`, either newly inserted or
  *   unioned into an active task;
  * - `in-flight`: only from a queue with `gatesByTask`: an active task of this Resizer, media,
- *   pipeline and queue exists, so nothing was stored. Give its `taskId` whenever the queue knows
- *   it (an `in-flight` without an id is logged once). Optional `previews`, with a non-empty
- *   `taskId`, is the COMPLETE canonical payload read from that pending or processing active
- *   task, with the same consistency as `findActive`. Dispatch matches that snapshot instead of
- *   reading the task again. Omit it for a dead task holding the gate during cooldown;
+ *   pipeline and queue exists, so nothing was stored. `previews`, with a non-empty `taskId`, is the
+ *   complete payload of that pending or processing task, read on a majority: only the variants in
+ *   it are accepted. Omit it for a dead task holding the gate during cooldown;
  * - `unconfirmed`: the queue cannot say whether the task was stored (a write error, a response
- *   lost after the write). The core counts nothing as queued: the read path logs it (once, until
- *   an add is confirmed again) and queues nothing more, and queued ensure reports the variants with
- *   RESIZE_ENQUEUE_UNCONFIRMED. On a queue with `gatesByTask` the gate is the queue's
+ *   lost after the write). The core counts nothing as queued and reports the variants with
+ *   `causeCode` as the reason, else RESIZE_ENQUEUE_UNCONFIRMED; a throw is the same, with the
+ *   error's own code. The queue logs what failed. On a queue with `gatesByTask` the gate is the queue's
  *   own: if the task was stored, its row is the active one and the next `add()` reports it
  *   `in-flight`. Beside a queue without `gatesByTask` the core keeps its gate lock for one lease
  *   (at most gateTtlMs), not released: a stored task is claimed and extends it within that time;
  *   otherwise it lapses and a later read queues the task. `retryable: false` means calling again
- *   cannot help until someone fixes what `causeCode` names; dispatch retains both in its issue.
+ *   cannot help until someone fixes what `causeCode` names.
  */
 export type TaskAddResult =
   | { status: 'added'; taskId: string }
@@ -84,8 +78,8 @@ export type TaskAddResult =
 export interface ClaimOptions {
   /**
    * The Resizers this worker serves. A queue with `claimFilters` must claim only their tasks; one
-   * that ignores the option may hand out any Resizer's task, which the worker then gives back
-   * (`release`) or fails with RESIZE_NO_RESIZER, and must not declare `claimFilters`.
+   * that ignores the option may hand out any Resizer's task, which the worker then fails with
+   * RESIZE_NO_RESIZER, and must not declare `claimFilters`.
    */
   resizers?: readonly string[];
 }
@@ -131,11 +125,9 @@ export abstract class TaskQueue {
    *   active one (the dead one stops being the gate). A queue that keeps a dead task active
    *   blocks its media for good;
    * - while a task is active, `add()` retains additional canonical payloads and reports `added`;
-   *   identical demand reports `in-flight` with its id and may include its complete payload.
+   *   identical demand reports `in-flight` with its id and must include its complete payload.
    *   A claimed payload is a snapshot: additional demand must survive completion of that delivery
-   *   and become claimable without another read;
-   * - `findActive` returns the active task while it is pending or processing, and `[]` while a
-   *   dead one cools down.
+   *   and become claimable without another read.
    *
    * Absent: `add()` stores every task it is given and never reports `in-flight`, and the queue
    * must store `gateOwner` with each task and hand it back unchanged from `claim()`: the core then
@@ -168,7 +160,9 @@ export abstract class TaskQueue {
    * This is how a worker receives tasks; how the queue finds them is its own business. It may
    * return at once (the core then waits until idlePollMs has passed since the call) or wait for a
    * task first — a long poll, LISTEN/NOTIFY, a change stream. A waiting claim must:
-   * - return (null) or throw promptly once `signal` aborts;
+   * - end after a few seconds, because a stopping worker waits for it and gives back its task;
+   * - return (null) or throw promptly once `signal` aborts (the stop deadline, or
+   *   `operationTimeoutMs`);
    * - claim only when called, never ahead: a prefetched task's lease would run out with no
    *   heartbeat for it;
    * - treat a notification as a hint to try the atomic claim, not as ownership: several workers
@@ -213,32 +207,13 @@ export abstract class TaskQueue {
   ): Promise<boolean>;
 
   /**
-   * Optional: give a claimed task back unprocessed (the worker is shutting down, or the task is of
-   * a Resizer it does not serve). It becomes claimable at once, and this delivery should not count
-   * as an attempt; a backend that cannot take a delivery back (SQS counts receives) may still
-   * count it. On a queue with `gatesByTask` the task stays active. `false` means the lease was
-   * already lost. Without it the core retries a stopped task at once through `fail`, so the
-   * delivery counts, and a task of a Resizer the worker does not serve fails with
-   * RESIZE_NO_RESIZER (it retries, then dead-letters).
+   * Optional: give a claimed task back unprocessed, when the worker is shutting down. It becomes
+   * claimable at once, and this delivery should not count as an attempt; a backend that cannot take
+   * a delivery back (SQS counts receives) may still count it. On a queue with `gatesByTask` the task
+   * stays active. `false` means the lease was already lost. Without it the core retries a stopped
+   * task at once through `fail`, so the delivery counts.
    */
   release?(task: ClaimedTask, opts?: QueueOperationOptions): Promise<boolean>;
-
-  /**
-   * Optional: the active tasks (pending or processing) of this Resizer, media, pipeline and
-   * queue, each with the previews it covers; `[]` when there are none. A queue with `gatesByTask`
-   * returns at most one, and `[]` while a dead task holds the gate. The Dispatcher reads it only
-   * after an `in-flight` add without a payload snapshot: dispatch then accepts the variants the
-   * active task holds. Omit when tasks can't be queried (e.g. SQS).
-   */
-  findActive?(
-    query: {
-      resizer: string;
-      mediaId: string;
-      pipeline: string;
-      queue: string;
-    },
-    opts?: QueueOperationOptions,
-  ): Promise<EnqueueReceipt[]>;
 
   /**
    * Optional: whether the queue name `queue` can be used here. Omit it to serve every name;
@@ -247,22 +222,25 @@ export abstract class TaskQueue {
   servesQueue?(queue: string): boolean;
 
   /**
-   * Optional: the task queue that carries `queue`, for a queue that routes names to several
-   * backends (RoutingTaskQueue). Resolves undefined for a name it does not route; rejects when that
-   * backend cannot be built. The core asks every per-queue question of the result: its
-   * `gatesByTask`, `add`, `findActive`, `claim` and the rest, and whether the gate needs a lock
-   * store. Any task queue with this method counts as a router (the core checks the method, never
-   * the class); `servesQueue` must still answer at once, without building anything.
-   */
-  routeOf?(queue: string): Promise<TaskQueue | undefined>;
-
-  /**
    * Optional: the timing of the queue name `queue`; missing values use the defaults
    * (defaultQueueOptions). The core reads it once per name, once it is valid: an invalid timing is
    * read again on that name's next use. A task queue with one timing for every name ignores the
    * argument.
    */
   getTiming?(queue: string): Partial<QueueTimingOptions> | undefined;
+
+  /**
+   * Optional: throw when this backend cannot keep `timing`, the complete timing the core uses for
+   * the queue name `queue`. Asked by verify() and at worker start.
+   */
+  checkTiming?(queue: string, timing: QueueTimingOptions): void;
+
+  /**
+   * Optional: load what the first call needs, such as an SDK. The core awaits it before every
+   * `add()`, outside the time limit of the request. A rejection is the reason of the request, and
+   * `add()` is not called.
+   */
+  prepare?(): Promise<unknown>;
 
   /** Optional startup check: throw when the queue cannot work (e.g. its model is not registered). */
   verify?(): void | Promise<void>;

@@ -231,7 +231,9 @@ against moto and SeaweedFS. Real S3 is checked by the owner on the first deploym
       serves, with the default and with a value of the host's.
 - [ ] **A versioned bucket (0.5.0),** if the host uses one: a delete adds a delete marker, and the
       old version stays until a lifecycle rule expires noncurrent versions.
-- [ ] **Real SQS:** a queued task through a worker.
+- [ ] **Real SQS:** a queued task through a worker, a task queued just after an idle worker got
+      `SIGTERM`, and the time of the first request from a deployed container (`enqueueTimeoutMs` is
+      250 ms).
 - [x] **A count on real originals:** done for 0.4.0, on 540 photos from one folder (464 JPEG,
       76 PNG). Refused: `'none'` 0, `'truncated'` 1, `'error'` 1, `'warning'` 1, the same cut JPEG
       each time, which 0.3.0 rendered. No PNG was refused, so none had a bad IDAT checksum. The

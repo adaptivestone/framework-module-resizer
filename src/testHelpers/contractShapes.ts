@@ -1,18 +1,12 @@
 // Compiled by `npm run types:check:src` (`tsconfig.type-pins.json`, which the minimum-peers CI
 // job runs) and by `npm run types:check` (`tsconfig.tests.json`), never run. It pins the promise
 // that each contract is an abstract class, yet a plain object of the same shape still
-// type-checks as that contract, that `NoopMetrics` still takes zero-argument calls, and that a
-// host logger with any `debug` value is a `ResizeLogger`. A contract change that breaks plain
-// objects fails CI here.
-import type { SourceDecoder } from '../contracts/decoder.ts';
-import type { ImageEngine } from '../contracts/engine.ts';
+// type-checks as that contract. A contract change that breaks plain objects fails CI here.
 import type { LockStore } from '../contracts/locks.ts';
 import type { MediaStore } from '../contracts/media.ts';
 import type { VariantStep } from '../contracts/pipeline.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
 import type { TaskQueue } from '../contracts/taskQueue.ts';
-import { NoopMetrics } from '../metrics.ts';
-import type { ResizeLogger } from '../types.d.ts';
 
 export const storage: ResizeStorage = {
   download: async () => Buffer.alloc(0),
@@ -31,46 +25,6 @@ export const unboundedStorage: ResizeStorage = {
   download: async (_ref) => Buffer.alloc(0),
   upload: async () => ({ key: 'k' }),
   publicUrl: () => '',
-};
-
-// A decoder's public-originals flag is optional, on a plain object too.
-export const publicDecoder: SourceDecoder = {
-  formats: ['x'],
-  publicOriginals: true,
-  inspect: async () => ({
-    format: 'x',
-    contentType: 'image/x',
-    width: 1,
-    height: 1,
-  }),
-  render: async () => ({
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  }),
-};
-
-// An engine is a plain object too; its `verify` stays optional.
-export const plainEngine: ImageEngine = {
-  id: 'plain',
-  formats: ['webp'],
-  animatedFormats: [],
-  resize: async (frame) => frame,
-  encode: async (raster) => ({
-    data: raster.data,
-    format: 'webp',
-    contentType: 'image/webp',
-    width: raster.info.width,
-    height: raster.info.height,
-  }),
-};
-// Written out: spreading a value typed as the class drops its methods from the type.
-export const verifiedEngine: ImageEngine = {
-  id: 'verified',
-  formats: plainEngine.formats,
-  animatedFormats: plainEngine.animatedFormats,
-  resize: plainEngine.resize,
-  encode: plainEngine.encode,
-  verify: async () => {},
 };
 
 export const tasks: TaskQueue = {
@@ -102,9 +56,10 @@ export const fullTasks: TaskQueue = {
   complete: async () => true,
   fail: async () => true,
   release: async () => true,
-  findActive: async () => [],
   servesQueue: () => true,
   getTiming: () => ({ leaseMs: 1000 }),
+  checkTiming: () => {},
+  prepare: async () => {},
   verify: () => {},
 };
 
@@ -118,7 +73,6 @@ export const media: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'committed',
     removed: [],
-    generations: {},
   }),
 };
 // A loaded media snapshot must contain the entire previews array, including when empty.
@@ -141,7 +95,6 @@ export const verifiedMedia: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'committed',
     removed: [],
-    generations: {},
   }),
   verify: () => {},
 };
@@ -158,14 +111,13 @@ export const invalidCommitMedia: MediaStore = {
   invalidatePreviews: async () => ({
     status: 'gone',
     removed: [],
-    generations: {},
   }),
 };
 export const invalidInvalidateMedia: MediaStore = {
   loadMedia: async () => null,
   commit: async () => ({ status: 'gone', stored: [], removed: [] }),
-  // @ts-expect-error — invalidation includes the new persistent generation snapshot.
-  invalidatePreviews: async () => ({ status: 'committed', removed: [] }),
+  // @ts-expect-error — an invalidation names the rows it removed.
+  invalidatePreviews: async () => ({ status: 'committed' }),
 };
 // @ts-expect-error — a media store is not a lock store.
 export const locklessMedia: LockStore = media;
@@ -199,42 +151,6 @@ export const falseGate: TaskQueue = {
   complete: async () => true,
   fail: async () => true,
 };
-
-export const decoder: SourceDecoder = {
-  formats: ['pdf'],
-  inspect: async () => ({
-    format: 'pdf',
-    contentType: 'application/pdf',
-    width: 1,
-    height: 1,
-  }),
-  render: async () => ({
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  }),
-};
-
-// The sink that records nothing declares its parameters optional, so the zero-argument calls
-// written before it declared them still type-check.
-export const noopMetrics = new NoopMetrics();
-noopMetrics.count();
-noopMetrics.timing();
-
-// A host logger whose `debug` is not a function (a flag, say) is still a ResizeLogger, as it was
-// before `debug` was declared: LogMetrics calls `debug` only when it is a function.
-export const flagDebugLogger: ResizeLogger = {
-  info() {},
-  warn() {},
-  error() {},
-  debug: false,
-};
-const hostLogger = {
-  info() {},
-  warn() {},
-  error() {},
-  debug: 'verbose',
-};
-export const hostDebugLogger: ResizeLogger = hostLogger;
 
 // A variantStep takes and returns a Raster, like a beforeStep: no library object in either list.
 export const rasterStep: VariantStep = (raster) => raster;

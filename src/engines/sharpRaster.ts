@@ -17,7 +17,7 @@ function rawOptions(raster: Raster): NonNullable<SharpOptions['raw']> {
     height: height * frames,
     channels,
     ...(frames > 1 ? { pageHeight: height } : {}),
-    // Only bytes a decoder marked as premultiplied are read as such (see sharpToRaster).
+    // Only bytes that a step marked as premultiplied are read as such (see sharpToRaster).
     ...(premultiplied === true ? { premultiplied: true } : {}),
   };
 }
@@ -25,7 +25,7 @@ function rawOptions(raster: Raster): NonNullable<SharpOptions['raw']> {
 /**
  * The input options for `sharp(raster.data, …)` inside the core. The pixels are already in memory
  * (decoded, or rendered by the core itself), so the raster's own size is the input limit:
- * `limits.inputPixels` guards untrusted bytes, and the decoders apply it to those.
+ * `limits.inputPixels` guards untrusted bytes, and the decoder applies it to those.
  */
 export function rasterInput(raster: Raster): SharpOptions {
   const { width, height, frames = 1 } = raster.info;
@@ -64,10 +64,12 @@ export function rasterToSharp(raster: Raster): Sharp {
 }
 
 /**
- * Sharp's raw output as a raster, why its description does not match its bytes, and whether a page
- * height was left over from a multi-page input that was resized as one image.
+ * The 8-bit raw output of `img` as a raster without timing, why it is no valid Raster, and whether a
+ * page height was left over from a multi-page input that was resized as one image. Sharp's
+ * `premultiplied` flag is never copied: after a resize it reports true on raw output whose bytes are
+ * straight alpha.
  */
-async function rawOutput(img: Sharp): Promise<{
+export async function rawOutput(img: Sharp): Promise<{
   raster: Raster;
   problem: string | undefined;
   stalePageHeight: number | undefined;
@@ -104,13 +106,7 @@ async function rawOutput(img: Sharp): Promise<{
   };
 }
 
-/**
- * The 8-bit raw output of `img` as a raster (no timing). Sharp's `premultiplied` flag is never
- * copied: after a resize it reports true on raw output whose bytes are straight alpha. Rejects
- * output whose bytes do not match its size and frame count, rather than return an inconsistent
- * raster. `SharpDecoder.render` reads frames by the same rule (decoders do not import this file);
- * the Processor checks its raster with `checkRaster`.
- */
+/** The raw output of `img`. Rejects one whose bytes do not match its size and frame count. */
 export async function readRaster(img: Sharp): Promise<Raster> {
   const { raster, problem } = await rawOutput(img);
   if (problem !== undefined) {

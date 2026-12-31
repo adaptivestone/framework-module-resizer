@@ -129,6 +129,22 @@ test("'delete' deletes the original too", async () => {
   assert.deepEqual(fileKeys(files), ['q1']);
 });
 
+test('any other value of `originals` is refused before anything is deleted: the original would stay unseen', async () => {
+  const { r, deleted, load } = world();
+  for (const originals of ['Delete', true, null]) {
+    await assert.rejects(
+      r.deleteMedia({ media: copy(), originals: originals as 'delete' }),
+      {
+        code: 'RESIZE_SETUP',
+        retryable: false,
+        message: "resize deleteMedia: originals must be 'retain' or 'delete'",
+      },
+    );
+  }
+  assert.deepEqual(deleted, []);
+  assert.equal(load.mock.callCount(), 0);
+});
+
 test('a failed delete is returned with its error; the others are still deleted', async () => {
   const { r, storage, files } = world();
   const denied = new Error('access denied');

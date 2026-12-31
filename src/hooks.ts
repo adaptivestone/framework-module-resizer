@@ -2,29 +2,24 @@
 // host code, so every tap is guarded: a throw is logged and never reaches the caller.
 import type { HookName, HookSignatures, HookTaps } from './contracts/hooks.ts';
 import { logNeverThrow } from './helpers/log.ts';
-import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
+import type { ResizeLogger } from './types.d.ts';
 
 export interface HookBusDeps {
   logger: ResizeLogger;
-  events?: ResizeEventBus; // optional bus that also receives observers as `resize:<hook>`
   taps?: HookTaps; // initial taps
 }
 
 export class HookBus {
   readonly #logger: ResizeLogger;
-  readonly #events: ResizeEventBus | undefined;
   readonly #taps = new Map<HookName, HookSignatures[HookName][]>();
 
   constructor(deps: HookBusDeps) {
     this.#logger = deps.logger;
-    this.#events = deps.events;
-    // A seeded hooks value may be a single fn or an array — normalize to arrays and
-    // COPY them, so a caller mutating its own array later cannot bypass add().
+    // A seeded value is one function, an array, or undefined. The array is copied, so a caller that
+    // changes its own later cannot bypass add().
     for (const [name, fns] of Object.entries(deps.taps ?? {})) {
-      const arr = (
-        Array.isArray(fns) ? [...fns] : [fns]
-      ) as HookSignatures[HookName][];
-      this.#taps.set(name as HookName, arr);
+      const taps = [fns].flat().filter((fn) => fn != null);
+      this.#taps.set(name as HookName, taps as HookSignatures[HookName][]);
     }
   }
 
@@ -39,21 +34,13 @@ export class HookBus {
   }
 
   /**
-   * Fire an observer. First a fire-and-forget mirror onto the event bus as
-   * `resize:<name>` (its own try/catch) so ecosystem subscribers see it BEFORE the taps;
-   * then await each registered tap sequentially, error-isolated (log + continue). Return
-   * values are ignored. The try/catch sees only a listener's synchronous throw: an async listener
-   * that rejects is out of reach here, and kills the process.
+   * Fire an observer: await each registered tap in turn, error-isolated (log + continue). Return
+   * values are ignored.
    */
   async runObservers<N extends HookName>(
     name: N,
     ...args: Parameters<HookSignatures[N]>
   ): Promise<void> {
-    try {
-      this.#events?.emit(`resize:${name}`, ...args);
-    } catch (e) {
-      logNeverThrow(this.#logger, `resize event ${name} listener failed`, e);
-    }
     for (const fn of this.#taps.get(name) ?? []) {
       try {
         await (fn as (...values: typeof args) => unknown)(...args);

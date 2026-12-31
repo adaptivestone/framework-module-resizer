@@ -1,8 +1,6 @@
 // Real profile-only integration harness: named recipes, revisioned originals and atomic media writes.
-import type { SourceDecoder } from '../contracts/decoder.ts';
-import type { ImageEngine } from '../contracts/engine.ts';
+import defaultResizeConfig from '../config/resize.ts';
 import type { MediaStore } from '../contracts/media.ts';
-import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { Pipeline } from '../contracts/pipeline.ts';
 import type { TaskQueue } from '../contracts/taskQueue.ts';
 import { createResizer } from '../factory/createResizer.ts';
@@ -26,17 +24,25 @@ export const previewProfiles = {
   },
 } as const satisfies ProfileCatalog;
 
+/** SVG is not in the default `upload.formats`, and the rendering tests use it. */
+const withSvg = (
+  config: DeepPartial<ResizeConfig> = {},
+): DeepPartial<ResizeConfig> => ({
+  ...config,
+  upload: {
+    formats: [...defaultResizeConfig.upload.formats, 'svg'],
+    ...config.upload,
+  },
+});
+
 export async function profileWorld(
   opts: {
     body?: Buffer;
     profiles?: ProfileCatalog;
     config?: DeepPartial<ResizeConfig>;
     pipelines?: Record<string, Pipeline>;
-    engine?: ImageEngine;
-    decoders?: SourceDecoder[];
     queue?: TaskQueue;
     logger?: ResizeLogger;
-    metrics?: ResizeMetrics;
     wrapMedia?: (store: ReturnType<typeof docMedia>) => MediaStore;
   } = {},
 ) {
@@ -51,16 +57,13 @@ export async function profileWorld(
       pipelines?: Record<string, Pipeline>;
     } = {},
   ) =>
-    createResizer(changes.config ?? opts.config ?? {}, {
+    createResizer(withSvg(changes.config ?? opts.config), {
       profiles,
       storage: files.storage,
       media,
       logger: opts.logger ?? silentLogger,
       pipelines: changes.pipelines ?? opts.pipelines,
-      engine: opts.engine,
-      decoders: opts.decoders,
       tasks: opts.queue,
-      metrics: opts.metrics,
     });
   const images = await build();
   const doc: MediaLike = { id: 'm', previews: [] };

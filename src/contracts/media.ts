@@ -44,7 +44,6 @@ export interface MediaInvalidation {
 export interface MediaInvalidationResult {
   status: 'committed' | 'gone';
   removed: Preview[];
-  generations: Record<string, number>;
 }
 
 export abstract class MediaStore {

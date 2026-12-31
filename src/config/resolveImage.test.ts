@@ -108,13 +108,16 @@ test('invalid partial settings keep their named errors and a lazy source can rec
   for (const [config, code] of [
     [{ upload: { maxBytes: 0 } }, 'RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID'],
     [{ upload: null }, 'RESIZE_CONFIG_UPLOAD_INVALID'],
-    [{ maxSize: 100 }, 'RESIZE_CONFIG_REMOVED_KEY'],
-    [{ encode: { sharpen: { fit: true } } }, 'RESIZE_CONFIG_REMOVED_KEY'],
+    [{ maxSize: 100 }, 'RESIZE_CONFIG_INVALID'],
+    [{ encode: { sharpen: { fit: true } } }, 'RESIZE_CONFIG_INVALID'],
     [{ engine: {} }, 'RESIZE_CONFIG_INVALID'],
   ] as const) {
     assert.throws(() => resolveImageConfig(config), { code });
   }
-  assert.throws(() => resolveImageConfig({ maxSize: 100 }), /width \/ height/);
+  assert.throws(
+    () => resolveImageConfig({ maxSize: 100 }),
+    /`maxSize` is not a setting — use upload, animated/,
+  );
   assert.throws(
     () =>
       new Resizer({

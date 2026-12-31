@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { afterEach, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { SharpEngine } from './engines/sharp.ts';
 import {
@@ -16,14 +14,12 @@ import {
   type ResizerOptions,
   resetResizerForTests,
 } from './resizer.ts';
-import { RoutingTaskQueue } from './routing.ts';
 import {
   clockLocks,
   docMedia,
   MemoryTaskQueue,
   PlainTaskQueue,
   ReleasingTaskQueue,
-  recordingMetrics,
 } from './testHelpers/fakes.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
 import { workUntil } from './testHelpers/work.ts';
@@ -295,19 +291,22 @@ test('an upload failure is retried and a successful retry stores one profile row
   assert.equal(s.resizer.read(s.media, ['thumb'])[0].status, 'ready');
 });
 
-test('a final variant failure preserves a successful sibling profile', async () => {
+test('a final variant failure preserves a successful sibling profile', async (t) => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const engine = new SharpEngine();
-  const encode = engine.encode.bind(engine);
-  engine.encode = async (raster, request, options) => {
-    if (request.format === 'webp' && raster.info.width === 10) {
-      throw new ResizeMediaError('refused webp', { retryable: false });
-    }
-    return encode(raster, request, options);
-  };
+  const { encode } = SharpEngine.prototype;
+  t.mock.method(
+    SharpEngine.prototype,
+    'encode',
+    async (...args: Parameters<typeof encode>) => {
+      const [raster, format] = args;
+      if (format === 'webp' && raster.info.width === 10) {
+        throw new ResizeMediaError('refused webp', { retryable: false });
+      }
+      return encode(...args);
+    },
+  );
   const s = await world({
     tasks,
-    engine,
     profiles: {
       web: { mode: 'inside', width: 10, formats: ['webp'] },
       jpeg: { mode: 'inside', width: 10, formats: ['jpeg'] },
@@ -355,11 +354,9 @@ test('a queue that filters claims leaves an unlisted Resizer unclaimed', async (
   assert.equal(b.uploads(), 0);
 });
 
-for (const releases of [false, true]) {
-  test(`an unserved Resizer on an unfiltered queue is ${releases ? 'given back' : 'failed with backoff'}`, async () => {
-    const tasks = releases
-      ? new ReleasingTaskQueue({ timing: fast })
-      : new PlainTaskQueue({ timing: { ...fast, maxAttempts: 1 } });
+for (const Queue of [PlainTaskQueue, ReleasingTaskQueue]) {
+  test(`the task of an unserved Resizer on an unfiltered ${Queue.name} fails and leaves the others alone`, async () => {
+    const tasks = new Queue({ timing: { ...fast, maxAttempts: 1 } });
     const s = await world({ tasks });
     // A foreign deployment's task is rejected before any media or profile is read.
     await tasks.add({
@@ -377,12 +374,8 @@ for (const releases of [false, true]) {
       { logger, resizers: [s.resizer] },
       () => own.status === 'completed',
     );
-    assert.equal(foreign.status, releases ? 'pending' : 'dead');
-    if (releases) {
-      assert.equal(foreign.attempts, 0);
-    } else {
-      assert.match(foreign.error ?? '', /not served/);
-    }
+    assert.equal(foreign.status, 'dead');
+    assert.match(foreign.error ?? '', /not served/);
     assert.equal(s.uploads(), 1);
   });
 }
@@ -463,21 +456,24 @@ test('unknown queue names fail before any task is claimed', async () => {
   assert.equal(tasks.claims.length, 0);
 });
 
-test('a worker consumes each router lane with that queue timing', async () => {
-  const normal = new MemoryTaskQueue({ timing: { ...fast, leaseMs: 1000 } });
-  const bulk = new MemoryTaskQueue({ timing: { ...fast, leaseMs: 2000 } });
-  const s = await world({
-    tasks: new RoutingTaskQueue({ default: normal, bulk }),
+test("a worker consumes each queue name with that name's timing", async () => {
+  const tasks = new MemoryTaskQueue({
+    queueTiming: {
+      default: { ...fast, leaseMs: 1000 },
+      bulk: { ...fast, leaseMs: 2000 },
+    },
   });
+  const s = await world({ tasks });
   await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' });
   await s.resizer.ensure('m1', ['large'], { mode: 'queue', queue: 'bulk' });
   await workUntil(
     { logger, resizers: [s.resizer], queue: ['default', 'bulk'] },
-    () =>
-      [...normal.rows, ...bulk.rows].every((row) => row.status === 'completed'),
+    () => tasks.rows.every((row) => row.status === 'completed'),
   );
-  assert.equal(normal.claims[0].leaseMs, 1000);
-  assert.equal(bulk.claims[0].leaseMs, 2000);
+  const leaseOf = (queue: string) =>
+    tasks.claims.find((claim) => claim.queue === queue)?.leaseMs;
+  assert.equal(leaseOf('default'), 1000);
+  assert.equal(leaseOf('bulk'), 2000);
   assert.equal(s.media.previews?.length, 2);
 });
 
@@ -496,17 +492,11 @@ test('work on an unconsumed queue stays pending while lazy reads use the default
   assert.equal(tasks.rows[0].attempts, 0);
 });
 
-test('task observers and event-bus notifications expose attempts without the lease token', async () => {
+test('task observers expose attempts without the lease token', async () => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const emitted: { name: string; args: unknown[] }[] = [];
   let downloads = 0;
   const s = await world({
     tasks,
-    events: {
-      emit: (name, ...args) => {
-        emitted.push({ name, args });
-      },
-    },
     storage: {
       download: async () => {
         if (++downloads === 1) {
@@ -531,22 +521,28 @@ test('task observers and event-bus notifications expose attempts without the lea
   await rendered(s.resizer, tasks);
   assert.deepEqual(failed, [1]);
   assert.deepEqual(completed, [2]);
-  assert.ok(emitted.some((event) => event.name === 'resize:onTaskFailed'));
 });
 
-test('worker metrics record the task outcome and flush each sink once', async () => {
+test('the worker logs the task outcome, and the summary of its Resizers before it returns', async () => {
   const tasks = new MemoryTaskQueue({ timing: fast });
-  const metrics = recordingMetrics();
-  const s = await world({ tasks, metrics });
+  const info: string[] = [];
+  const s = await world({
+    tasks,
+    logger: { ...logger, info: (line) => info.push(line) },
+  });
   await s.resizer.ensure('m1', ['thumb'], { mode: 'queue' });
   await rendered(s.resizer, tasks);
-  assert.ok(
-    metrics.calls.some(
-      (call) =>
-        call.name === 'resize.task' && call.labels.outcome === 'completed',
-    ),
+  const [bytes] = (s.media.previews ?? []).map((row) => row.bytes);
+  assert.equal(info.length, 2);
+  assert.match(
+    info[0],
+    /^resize: task \S+ of media m1 completed in \d+ ms \(Resizer 'default', queue 'default', pipeline 'default', attempt 1, variants 1\)$/,
   );
-  assert.equal(metrics.flushes, 1);
+  assert.match(
+    info[1],
+    /^resize: Resizer 'default' over \d+ s: variants 1 \(\d+ bytes\), claims 1 \(average idle time \d+ ms\)$/,
+  );
+  assert.ok(info[1].includes(`variants 1 (${bytes} bytes)`), info[1]);
 });
 
 test('a throwing observer or host logger cannot undo a committed profile', async () => {
@@ -679,85 +675,4 @@ test('a detached profile step starts no late upload or media commit after the wo
     stop.abort();
     await worker;
   }
-});
-
-async function signalledProcess(file: string, marker: string) {
-  const child = spawn(
-    process.execPath,
-    [
-      '--experimental-strip-types',
-      '--import',
-      fileURLToPath(new URL('./testHelpers/noAws.ts', import.meta.url)),
-      fileURLToPath(new URL(file, import.meta.url)),
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  let stdout = '';
-  let stderr = '';
-  let signalledAt = 0;
-  const exited = Promise.withResolvers<{
-    code: number | null;
-    elapsed: number;
-  }>();
-  child.stdout.on('data', (chunk: Buffer) => {
-    stdout += chunk.toString();
-    if (!signalledAt && stdout.includes(marker)) {
-      signalledAt = performance.now();
-      child.kill('SIGTERM');
-    }
-  });
-  child.stderr.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-  });
-  child.once('error', exited.reject);
-  child.once('exit', (code) => {
-    exited.resolve({ code, elapsed: performance.now() - signalledAt });
-  });
-  const timer = setTimeout(() => {
-    child.kill('SIGKILL');
-    exited.reject(
-      new Error(`worker process did not exit: ${stdout} ${stderr}`),
-    );
-  }, 12000);
-  try {
-    const result = await exited.promise;
-    assert.ok(signalledAt, `${stdout} ${stderr}`);
-    return { ...result, stdout, stderr };
-  } finally {
-    clearTimeout(timer);
-    if (child.exitCode === null) {
-      child.kill('SIGKILL');
-    }
-  }
-}
-
-test('a real profile worker with a hung observer logs its stop, flushes, and exits after SIGTERM', {
-  timeout: 15000,
-}, async () => {
-  const result = await signalledProcess(
-    './testHelpers/hungObserverWorker.ts',
-    'the tap is hanging',
-  );
-  assert.equal(result.code, 0, result.stderr);
-  assert.ok(result.elapsed < 8000, `${result.elapsed} ms`);
-  assert.match(result.stdout, /observers.*did not settle/);
-  assert.match(result.stdout, /resize worker stopped/);
-  assert.match(result.stdout, /runWorker returned/);
-});
-
-test('a real profile worker detaches a stalled step and exits at its deadline without late I/O', {
-  timeout: 15000,
-}, async () => {
-  const result = await signalledProcess(
-    './testHelpers/stalledStepWorker.ts',
-    'the step is stalled',
-  );
-  assert.equal(result.code, 0, result.stderr);
-  assert.ok(result.elapsed < 5000, `${result.elapsed} ms`);
-  assert.match(result.stdout, /stop deadline.*detached/);
-  assert.match(result.stdout, /resize worker stopped/);
-  assert.match(
-    result.stdout,
-    /runWorker returned; preview uploads 0; commits 0/,
-  );
 });

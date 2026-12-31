@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import type { NewTask } from '../../contracts/taskQueue.ts';
@@ -48,6 +49,44 @@ const request = (width: number, mediaId: string): NewTask => ({
       generation: '1',
     },
   ],
+});
+
+test('every answer about held demand is on a majority on a w:1 connection, and a duplicate writes nothing', async () => {
+  const monitored = await mongoose
+    .createConnection(server.getUri(), { monitorCommands: true, w: 1 })
+    .asPromise();
+  try {
+    const writes: unknown[] = [];
+    const reads: unknown[] = [];
+    monitored.getClient().on('commandStarted', (event) => {
+      if (event.commandName === 'find') {
+        reads.push(event.command.readConcern?.level);
+      }
+      if (
+        event.commandName === 'insert' ||
+        event.commandName === 'findAndModify'
+      ) {
+        writes.push([event.commandName, event.command.writeConcern?.w]);
+      }
+    });
+    const monitoredModel = monitored.model('QueueDemand', model.schema);
+    const tasks = new MongoTaskQueue({ model: monitoredModel });
+    const id = new mongoose.Types.ObjectId().toString();
+    assert.equal((await tasks.add(request(100, id))).status, 'added');
+    assert.equal((await tasks.add(request(200, id))).status, 'added');
+    const stored = await model.findOne({ fileId: id }).lean();
+    assert.equal((await tasks.add(request(100, id))).status, 'in-flight');
+    assert.deepEqual(await model.findOne({ fileId: id }).lean(), stored);
+    assert.deepEqual(writes, [
+      ['insert', 'majority'],
+      ['findAndModify', 'majority'],
+    ]);
+    // The gate is the primary's own state, which a majority read trails. That read only shows that
+    // the demand of a duplicate is held for good: the third add asks both.
+    assert.deepEqual(reads, [undefined, undefined, ...[undefined, 'majority']]);
+  } finally {
+    await monitored.close();
+  }
 });
 
 // Pause only the return of a real primary read; every write and claim still runs in MongoDB.
@@ -270,4 +309,34 @@ test('Mongo: each canonical field participates in variant identity', async () =>
     canonicalizeVariants([variant, ...variants]),
   );
   assert.equal(task.previews.length, 7);
+});
+
+test('Mongo: demand that joins a task gets every attempt, also when the worker died on each one before', async () => {
+  const id = new mongoose.Types.ObjectId().toString();
+  await queue.add(request(100, id));
+  for (const attempts of [1, 2]) {
+    // A worker that dies at once: its lease ends and the task is claimed again.
+    const claimed = await queue.claim('default', 1);
+    assert.equal(claimed?.attempts, attempts);
+    await sleep(5);
+  }
+  assert.equal((await queue.add(request(200, id))).status, 'added');
+  const next = await queue.claim('default', 60000);
+  assert.ok(next);
+  assert.equal(next.previews.length, 2);
+  assert.equal(next.attempts, 1);
+});
+
+test('Mongo: a task given back after new demand joined it has no attempt spent', async () => {
+  const id = new mongoose.Types.ObjectId().toString();
+  await queue.add(request(100, id));
+  const held = await queue.claim('default', 60000);
+  assert.ok(held);
+  await queue.add(request(200, id));
+  assert.equal(await queue.release(held), true);
+  const next = await queue.claim('default', 60000);
+  assert.ok(next);
+  assert.equal(next.previews.length, 2);
+  assert.equal(next.attempts, 1);
+  assert.equal(await queue.release(held), false);
 });

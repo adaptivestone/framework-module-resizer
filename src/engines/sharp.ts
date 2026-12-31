@@ -1,19 +1,33 @@
-// The built-in engine: libvips through Sharp, as render.ts called it in 0.3.0. A Sharp call cannot
-// be cancelled, so the signal is not watched: `limits.processingTimeoutSeconds` bounds each call,
-// except an AVIF encode, which it does not interrupt (the same on 0.3.0).
+// The two pixel operations after a decode, resize and encode, through Sharp. A Sharp call cannot be
+// cancelled: `limits.processingTimeoutSeconds` bounds each one, except an AVIF encode, which it does
+// not interrupt.
 import sharp, { type FormatEnum, type OutputOptions } from 'sharp';
 import type { Raster } from '../contracts/decoder.ts';
-import {
-  type EncodedImage,
-  type EncodeRequest,
-  type EngineCallOptions,
-  type EngineVerification,
-  ImageEngine,
-  type ResizeRequest,
-} from '../contracts/engine.ts';
 import { ResizeConfigError } from '../errors.ts';
 import { isAvifBuffer } from '../helpers/imageFormat.ts';
+import type { ResizeConfig, ResizeLimits } from '../types.d.ts';
 import { rasterInput, readRaster } from './sharpRaster.ts';
+
+export interface ResizeRequest {
+  width: number;
+  height: number;
+  /**
+   * fill: the whole frame into exactly this size. cover: scaled to cover this size, centre crop.
+   * outside: scaled to cover it by one factor for both sides, not cropped.
+   */
+  mode: 'fill' | 'cover' | 'outside';
+  sharpen: boolean;
+}
+
+export type EncodeSettings = Pick<ResizeConfig, 'encode' | 'limits'>;
+
+export interface EncodedImage {
+  data: Buffer;
+  format: string; // what the bytes are; also the preview's file extension
+  contentType: string;
+  width: number;
+  height: number; // of one frame
+}
 
 // Preview image formats only. Sharp can also write raw pixels and Deep Zoom archives.
 // A fixed table, because `output.alias` is incomplete and a global libvips
@@ -51,32 +65,22 @@ function delayPerFrame(delay: readonly number[], frames: number): number[] {
   );
 }
 
-export class SharpEngine extends ImageEngine {
-  // Typed `string`, so a subclass can name itself.
-  readonly id: string = 'sharp';
-  readonly formats: readonly string[] = Object.freeze(writableIds());
-  // Measured with Sharp 0.35: webp and gif keep every frame; avif, jpeg and png stack the frames
-  // into one tall image, and tiff writes them as pages, which no browser plays.
-  readonly animatedFormats: readonly string[] = Object.freeze(['gif', 'webp']);
+/** A class, so that a test can replace a method on its prototype. */
+export class SharpEngine {
+  readonly formats: readonly string[] = writableIds();
 
-  async verify(config: EngineVerification): Promise<void> {
+  /** Encodes a tiny image per format, so that a wrong setting fails at startup. */
+  async verify(
+    formats: readonly string[],
+    settings: EncodeSettings,
+  ): Promise<void> {
     const raster: Raster = {
       data: Buffer.alloc(4 * 4 * 4, 255),
       info: { width: 4, height: 4, channels: 4 },
     };
-    for (const format of config.formats) {
+    for (const format of formats) {
       try {
-        await this.encode(
-          raster,
-          {
-            format,
-            options: config.encode.formats[format] ?? {},
-            ...(config.encode.flatten.formats.includes(format)
-              ? { background: config.encode.flatten.background }
-              : {}),
-          },
-          { limits: config.limits },
-        );
+        await this.encode(raster, format, settings);
       } catch (cause) {
         throw new ResizeConfigError(
           `resize config: encode.formats.${format} cannot encode: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -86,49 +90,43 @@ export class SharpEngine extends ImageEngine {
     }
   }
 
+  /** One frame resized, as sRGB. */
   resize(
     frame: Raster,
-    req: ResizeRequest,
-    { limits }: EngineCallOptions,
+    { width, height, mode, sharpen }: ResizeRequest,
+    limits: ResizeLimits,
   ): Promise<Raster> {
-    const input = sharp(frame.data, rasterInput(frame));
-    // `fill` scales each axis by its own factor; the reduction after beforeSteps scales both by one.
-    let img = (
-      req.coverBox
-        ? input.resize(req.coverBox.width, req.coverBox.height, {
-            fit: 'outside',
-          })
-        : input.resize(req.width, req.height, {
-            fit: req.mode === 'cover' ? 'cover' : 'fill',
-            position: 'center',
-          })
-    ).toColorspace('srgb');
-    if (req.sharpen) {
-      img = img.sharpen();
-    }
-    return readRaster(
-      img.timeout({ seconds: limits.processingTimeoutSeconds }),
-    );
+    const img = sharp(frame.data, rasterInput(frame))
+      .resize(width, height, { fit: mode })
+      .toColorspace('srgb')
+      .timeout({ seconds: limits.processingTimeoutSeconds });
+    return readRaster(sharpen ? img.sharpen() : img);
   }
 
+  /**
+   * One frame, or `info.frames` of them for an animated format. Transparency is put on
+   * `encode.flatten.background` for the formats listed there.
+   */
   async encode(
     raster: Raster,
-    req: EncodeRequest,
-    { limits }: EngineCallOptions,
+    format: string,
+    { encode, limits }: EncodeSettings,
   ): Promise<EncodedImage> {
-    // A raster input would be returned as raw pixels if format conversion were disabled.
-    if (req.options.force === false || !this.formats.includes(req.format)) {
+    const options = encode.formats[format] ?? {};
+    // Without a format conversion Sharp would return the raw pixels.
+    if (options.force === false) {
       throw new ResizeConfigError(
-        req.options.force === false
-          ? `resize: Sharp cannot use force: false for '${req.format}'`
-          : `resize: Sharp cannot write '${req.format}' as a preview image`,
+        `resize: Sharp cannot use force: false for '${format}'`,
         { code: 'RESIZE_CONFIG_INVALID' },
       );
     }
-    const { frames = 1, delay, loop } = raster.info;
+    const { channels, frames = 1, delay, loop } = raster.info;
     let img = sharp(raster.data, rasterInput(raster));
-    if (req.background !== undefined) {
-      img = img.flatten({ background: req.background });
+    if (
+      (channels === 2 || channels === 4) &&
+      encode.flatten.formats.includes(format)
+    ) {
+      img = img.flatten({ background: encode.flatten.background });
     }
     // Raw pixels carry no timing: without the source's, an animation plays at the encoder's
     // default speed and loops once.
@@ -143,30 +141,32 @@ export class SharpEngine extends ImageEngine {
         : {};
     const { data, info } = await img
       .toFormat(
-        req.format as keyof FormatEnum,
-        { ...timing, ...req.options } as OutputOptions,
+        format as keyof FormatEnum,
+        { ...timing, ...options } as OutputOptions,
       )
       .timeout({ seconds: limits.processingTimeoutSeconds })
       .toBuffer({ resolveWithObject: true });
     // Sharp reports AVIF output through its HEIF container id; the brands in the bytes tell them
     // apart, so a configured `heif: { compression: 'av1' }` gets the AVIF type and extension too.
-    const format =
+    const written =
       info.format === 'heif' && isAvifBuffer(data) ? 'avif' : info.format;
     if (
-      !TO_FORMAT_IDS[info.format]?.includes(req.format) ||
-      (req.format === 'avif' && format !== 'avif')
+      !TO_FORMAT_IDS[info.format]?.includes(format) ||
+      (format === 'avif' && written !== 'avif')
     ) {
       throw new ResizeConfigError(
-        `resize: Sharp returned '${format}' for '${req.format}'`,
+        `resize: Sharp returned '${written}' for '${format}'`,
         { code: 'RESIZE_CONFIG_INVALID' },
       );
     }
     return {
       data,
-      format,
-      contentType: `image/${format}`,
+      format: written,
+      contentType: `image/${written}`,
       width: info.width,
       height: info.pageHeight ?? info.height,
     };
   }
 }
+
+export const engine = new SharpEngine();

@@ -1,23 +1,23 @@
-// MongoDatabase: the 'mongo' database driver. From a config's `database` section (a Mongoose
-// connection and the host's media model on it) it builds the parts that share that connection, as
-// mongoParts() does: the media store, the locks and the task queue on the package's ResizeLock and
-// ResizeTask models. Mongoose is used only through the connection and model it is given.
-import type { DatabaseParts, DriverContext } from '../../contracts/drivers.ts';
+// MongoDatabase: the parts of createResizer's `database` section (a Mongoose connection and the
+// host's media model on it), as mongoParts() builds them: the media store, the locks and the task
+// queue on the package's ResizeLock and ResizeTask models. Mongoose is used only through the
+// connection and model it is given.
+import type { DatabaseParts } from '../../contracts/drivers.ts';
 import { invalidConfigValue } from '../../helpers/configSection.ts';
 import type { MongoDatabaseConfig } from '../../types.d.ts';
 import type { MongoMediaModel } from './media.ts';
 import { mongoStores } from './parts.ts';
 
-// biome-ignore lint/complexity/noStaticOnlyClass: a driver is registered as a class with a static fromConfig, like the storage and queue drivers
+// biome-ignore lint/complexity/noStaticOnlyClass: a class with a static fromConfig, like the storage and queue drivers
 export class MongoDatabase {
   /**
-   * The parts on `section.connection`. The package's models are registered on that connection
-   * (with autoIndex off: create their indexes through your migration process). It does not wait
-   * on the server: checks that need it belong to verify().
+   * The parts on `section.connection`; `where` names the config in messages. The package's models
+   * are registered on that connection (with autoIndex off: create their indexes through your
+   * migration process). It does not wait on the server: checks that need it belong to verify().
    */
   static fromConfig(
     section: MongoDatabaseConfig,
-    ctx: DriverContext,
+    where: string,
   ): DatabaseParts {
     const { connection, mediaModel } = section;
     // What createResizeModels uses: the default `mongoose` instance has model() and models but no
@@ -37,7 +37,7 @@ export class MongoDatabase {
     ) {
       throw invalidConfigValue(
         'database.connection',
-        ctx.where,
+        where,
         'a Mongoose connection (with a model() function)',
       );
     }
@@ -54,7 +54,7 @@ export class MongoDatabase {
     ) {
       throw invalidConfigValue(
         'database.mediaModel',
-        ctx.where,
+        where,
         'the host media model (with findById() and findOneAndUpdate() functions)',
       );
     }

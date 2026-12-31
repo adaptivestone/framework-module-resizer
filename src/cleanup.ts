@@ -11,6 +11,7 @@
 import type { MediaStore } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import { ResizeSetupError } from './errors.ts';
+import { cleanupNow } from './helpers/cleanupClock.ts';
 import { logNeverThrow } from './helpers/log.ts';
 import { describeRef } from './previewRecorder.ts';
 import { canonicalJson, locatorJson } from './signatures.ts';
@@ -216,6 +217,8 @@ export async function drainDeferredCleanup(args: {
   storage: ResizeStorage;
   resizer: string;
   mediaId: string;
+  /** Internal scope for revocation. Ordinary maintenance drains all pipelines. */
+  pipeline?: string;
   now?: Date;
   limit?: number;
 }): Promise<{
@@ -225,22 +228,31 @@ export async function drainDeferredCleanup(args: {
   if (!hasDelete(args.storage)) {
     throw new ResizeSetupError(
       'resize: draining cleanup needs storage.delete(ref)',
-      { code: 'RESIZE_STORAGE_DELETE_MISSING' },
+      { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
     );
   }
   requireCleanupStore(args.media);
   const limit = args.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1) {
-    throw new RangeError('cleanup limit must be a positive safe integer');
+    throw new ResizeSetupError(
+      'resize drainCleanup: limit must be an integer of 1 or more',
+      { retryable: false },
+    );
   }
   const due = (
     await args.media.pendingCleanup(
       args.mediaId,
       args.resizer,
-      args.now ?? new Date(),
+      args.now ?? cleanupNow(),
       limit,
     )
-  ).slice(0, limit);
+  )
+    .slice(0, limit)
+    .filter(
+      (entry) =>
+        args.pipeline === undefined ||
+        (entry.pipeline ?? 'default') === args.pipeline,
+    );
   if (due.length === 0) {
     return { deleted: [], failed: [] };
   }

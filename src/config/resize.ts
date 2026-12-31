@@ -10,8 +10,8 @@ import type {
 const defaultResizeConfig: ResizeConfig = {
   upload: {
     maxBytes: 25 * 1024 * 1024,
-    formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg'],
-    verify: 'none',
+    formats: ['jpeg', 'png', 'webp', 'avif', 'gif'],
+    verify: 'decode',
   },
   animated: false,
   encode: {

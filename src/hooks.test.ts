@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import type { LeasedTask } from './drivers.ts';
 import { HookBus } from './hooks.ts';
 import type { Preview } from './index.ts';
-import type { ResizeEventBus, ResizeLogger } from './types.d.ts';
+import type { ResizeLogger } from './types.d.ts';
 
 const task: LeasedTask = {
   taskId: '1',
@@ -21,16 +21,9 @@ const preview: Preview = {
   contentType: 'image/webp',
 };
 
-// A recording logger (logger.error pushes to `errors`) and event bus (emit pushes to `emitted`,
-// or throws when emitThrows).
-function recorder(opts: { emitThrows?: boolean } = {}): {
-  errors: unknown[][];
-  emitted: unknown[][];
-  logger: ResizeLogger;
-  events: ResizeEventBus;
-} {
+// A logger whose error() calls go to `errors`.
+function recorder(): { errors: unknown[][]; logger: ResizeLogger } {
   const errors: unknown[][] = [];
-  const emitted: unknown[][] = [];
   const logger: ResizeLogger = {
     info() {},
     warn() {},
@@ -38,15 +31,7 @@ function recorder(opts: { emitThrows?: boolean } = {}): {
       errors.push(args);
     },
   };
-  const events: ResizeEventBus = {
-    emit(name: string, ...args: unknown[]) {
-      if (opts.emitThrows) {
-        throw new Error('emit boom');
-      }
-      emitted.push([name, ...args]);
-    },
-  };
-  return { errors, emitted, logger, events };
+  return { errors, logger };
 }
 
 describe('taps', () => {
@@ -67,17 +52,34 @@ describe('taps', () => {
     // The seeded array is copied: changing it later does not add a tap.
     seeded.push(tap('late'));
     bus.add('onPreviewGenerated', tap('c'));
-    await bus.runObservers('onPreviewGenerated', preview);
+    await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
     assert.deepEqual(calls, ['a', 'b', 'c']);
-    await bus.runObservers('onPreviewReplaced', preview);
+    await bus.runObservers('onPreviewReplaced', preview, { mediaId: 'm' });
     assert.deepEqual(calls, ['a', 'b', 'c', 'single']);
   });
 });
 
+test('a hook left undefined is no tap', async () => {
+  const { errors, logger } = recorder();
+  const bus = new HookBus({
+    logger,
+    taps: { onPreviewGenerated: undefined, onPreviewReplaced: [] },
+  });
+  await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
+  await bus.runObservers('onPreviewReplaced', preview, { mediaId: 'm' });
+  assert.deepEqual(errors, []);
+  let calls = 0;
+  bus.add('onPreviewGenerated', () => {
+    calls++;
+  });
+  await bus.runObservers('onPreviewGenerated', preview, { mediaId: 'm' });
+  assert.equal(calls, 1);
+});
+
 describe('runObservers', () => {
   test('awaits every tap in registration order', async () => {
-    const { logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
+    const { logger } = recorder();
+    const bus = new HookBus({ logger });
     const order: number[] = [];
     bus.add('afterTaskComplete', async () => {
       await Promise.resolve();
@@ -91,8 +93,8 @@ describe('runObservers', () => {
   });
 
   test('a throwing tap is logged and does not stop later taps', async () => {
-    const { errors, logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
+    const { errors, logger } = recorder();
+    const bus = new HookBus({ logger });
     const seen: string[] = [];
     bus.add('onTaskFailed', () => {
       throw new Error('boom');
@@ -104,41 +106,5 @@ describe('runObservers', () => {
     assert.deepEqual(seen, ['second']);
     assert.equal(errors.length, 1);
     assert.match(String(errors[0][0]), /onTaskFailed/);
-  });
-
-  test('mirrors onto the event bus as resize:<name> BEFORE the taps run', async () => {
-    const { emitted, logger, events } = recorder();
-    const bus = new HookBus({ logger, events });
-    let emittedLenWhenTapRan = -1;
-    bus.add('onPreviewGenerated', () => {
-      emittedLenWhenTapRan = emitted.length;
-    });
-    await bus.runObservers('onPreviewGenerated', preview);
-    assert.equal(emittedLenWhenTapRan, 1); // the emit already happened before the tap
-    assert.deepEqual(emitted[0], ['resize:onPreviewGenerated', preview]);
-  });
-
-  test('a missing event bus is fine — taps still run', async () => {
-    const { logger } = recorder();
-    const bus = new HookBus({ logger }); // no events
-    const seen: string[] = [];
-    bus.add('afterTaskComplete', () => {
-      seen.push('ran');
-    });
-    await bus.runObservers('afterTaskComplete', task);
-    assert.deepEqual(seen, ['ran']);
-  });
-
-  test('a THROWING events.emit is caught (logged) and taps still run', async () => {
-    const { errors, logger, events } = recorder({ emitThrows: true });
-    const bus = new HookBus({ logger, events });
-    const seen: string[] = [];
-    bus.add('onTaskDeadLettered', () => {
-      seen.push('ran');
-    });
-    await bus.runObservers('onTaskDeadLettered', task, new Error('x'));
-    assert.deepEqual(seen, ['ran']);
-    assert.equal(errors.length, 1);
-    assert.match(String(errors[0][0]), /onTaskDeadLettered/);
   });
 });

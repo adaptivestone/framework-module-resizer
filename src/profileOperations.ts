@@ -1,12 +1,12 @@
 import type { Catalog, CompiledProfile } from './catalog.ts';
 import type { MediaStore } from './contracts/media.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
-import { type Dispatcher, noQueueResult } from './dispatcher.ts';
+import type { Dispatcher, EnqueueOutcome } from './dispatcher.ts';
 import { ResizeSetupError } from './errors.ts';
 import { isModuleError, logNeverThrow } from './helpers/log.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { requireMediaId } from './images.ts';
+import type { Metrics } from './metrics.ts';
 import type { CompiledVariant } from './plan.ts';
 import type { Processor } from './processor.ts';
 import type {
@@ -44,7 +44,7 @@ interface Services {
   storage: ResizeStorage;
   media: MediaStore;
   name: string;
-  metrics: ResizeMetrics;
+  metrics: Metrics;
   logger: ResizeLogger;
   queueName: string;
   dispatcher: () => Dispatcher | undefined;
@@ -54,8 +54,11 @@ interface Cell {
   scope: PreviewScope;
   variant: CompiledVariant;
   fresh?: Preview;
-  stale?: Preview;
 }
+
+/** A hydrated Mongoose document holds a `Double` path as an object. */
+const numberOf = (side: number | undefined): number | undefined =>
+  side == null ? side : Number(side);
 
 function address({ variant }: Cell) {
   return { profile: variant.profile, format: variant.format };
@@ -81,6 +84,14 @@ function sourceOf(media: MediaLike):
     : { issue: 'projection' };
 }
 
+/** What the write of a preview is fenced by: the original's revision and its scope's generation. */
+function versionOf(media: MediaLike, { scope }: Cell): string {
+  return JSON.stringify([
+    media.original?.sourceRevision,
+    generationOf(media, scope),
+  ]);
+}
+
 function failure(error: unknown): {
   status: 'failed';
   reason: string;
@@ -90,6 +101,13 @@ function failure(error: unknown): {
     ? { status: 'failed', reason: error.code, retryable: error.retryable }
     : { status: 'failed', reason: 'driver', retryable: true };
 }
+
+/** Queued work on an inline-only Resizer: nothing is queued, and no retry helps. */
+const NO_QUEUE: EnqueueOutcome = {
+  status: 'unconfirmed',
+  reason: 'RESIZE_ENQUEUE_NO_QUEUE',
+  retryable: false,
+};
 
 /** The same plan feeds the synchronous read, inline generation and durable dispatch. */
 export class ProfileOperations {
@@ -101,25 +119,19 @@ export class ProfileOperations {
 
   #plan(media: MediaLike, selected: readonly CompiledProfile[]): Cell[] {
     const { catalog, name } = this.#deps;
-    const byPipeline = new Map<string, ReturnType<Catalog['splitStored']>>();
+    const byPipeline = new Map<string, Map<string, Preview>>();
     return selected.flatMap((profile) => {
       const scope = { resizer: name, pipeline: profile.pipeline };
       let rows = byPipeline.get(scope.pipeline);
       if (!rows) {
-        rows = catalog.splitStored(media, scope);
+        rows = catalog.freshRows(media, scope);
         byPipeline.set(scope.pipeline, rows);
       }
-      return profile.variants.map((variant) => {
-        const identity = catalog.identity(scope, variant);
-        const fresh = rows.fresh.get(identity);
-        const stale = rows.stale.get(identity);
-        return {
-          scope,
-          variant,
-          fresh,
-          stale: profile.allowStale ? stale : undefined,
-        };
-      });
+      return profile.variants.map((variant) => ({
+        scope,
+        variant,
+        fresh: rows.get(catalog.identity(scope, variant)),
+      }));
     });
   }
 
@@ -146,7 +158,7 @@ export class ProfileOperations {
               : 'projection',
         };
       }
-      const row = cell.fresh ?? cell.stale;
+      const row = cell.fresh;
       if (!row) {
         return { ...key, status: 'missing' };
       }
@@ -157,11 +169,11 @@ export class ProfileOperations {
         }
         return {
           ...key,
-          status: cell.fresh ? 'ready' : 'stale',
+          status: 'ready',
           url,
           contentType: row.contentType,
-          width: row.actualWidth,
-          height: row.actualHeight,
+          width: numberOf(row.actualWidth),
+          height: numberOf(row.actualHeight),
         };
       } catch (error) {
         if (!this.#warnedUrl) {
@@ -176,21 +188,13 @@ export class ProfileOperations {
         return { ...key, status: 'unavailable', reason: 'url' };
       }
     });
-    const counts = { ready: 0, stale: 0, missing: 0, unavailable: 0 };
-    for (const entry of result) {
-      counts[entry.status]++;
-    }
-    metrics.count(
-      'resize.read',
-      1,
-      {
-        outcome: counts.unavailable
-          ? 'failed'
-          : counts.missing || counts.stale
-            ? 'suppressed'
-            : 'ready',
-      },
-      counts,
+    const statuses = new Set(result.map(({ status }) => status));
+    metrics.read(
+      statuses.has('unavailable')
+        ? 'failed'
+        : statuses.has('missing')
+          ? 'suppressed'
+          : 'ready',
     );
     return result;
   }
@@ -201,7 +205,7 @@ export class ProfileOperations {
     options: EnsureOptions,
     expectedRevision?: string,
   ): Promise<ProfileResult[]> {
-    const { catalog, media: store } = this.#deps;
+    const { catalog, logger, media: store } = this.#deps;
     const selected = catalog.select(names);
     const all = selected.flatMap((p) =>
       p.variants.map((v) => ({ profile: v.profile, format: v.format })),
@@ -219,7 +223,7 @@ export class ProfileOperations {
     try {
       media = await store.loadMedia(mediaId);
     } catch (error) {
-      logNeverThrow(this.#deps.logger, 'resize: media.loadMedia failed', error);
+      logNeverThrow(logger, 'resize: media.loadMedia failed', error);
       return all.map((key) => ({ ...key, ...failure(error) }));
     }
     if (
@@ -239,7 +243,42 @@ export class ProfileOperations {
         retryable: false,
       });
     }
-    return this.#execute(media, mediaId, this.#plan(media, selected), options);
+    const cells = this.#plan(media, selected);
+    // Taken now: a store's cached document can change in place during the render.
+    const versions = cells.map((cell) => versionOf(media, cell));
+    const results = await this.#execute(media, mediaId, cells, options);
+    const refused = results.map((entry) => entry.status === 'superseded');
+    if (!refused.includes(true)) {
+      return results;
+    }
+    // The store refuses a whole batch when another writer stored one of its previews first. The
+    // others are still wanted, unless the original or their generation changed. Any other refusal
+    // is final: a second render would meet it again.
+    const now = await Promise.try(() => store.loadMedia(mediaId)).catch(
+      (error) => {
+        logNeverThrow(logger, 'resize: media.loadMedia failed', error);
+        return null;
+      },
+    );
+    if (!now) {
+      return results;
+    }
+    const cellsNow = this.#plan(now, selected);
+    const wanted = cellsNow.map(
+      (cell, i) => refused[i] && versionOf(now, cell) === versions[i],
+    );
+    if (!cellsNow.some((cell, i) => wanted[i] && cell.fresh)) {
+      return results;
+    }
+    const again = await this.#execute(
+      now,
+      mediaId,
+      cellsNow.filter((_, i) => wanted[i]),
+      options,
+    );
+    return results.map((entry, i) =>
+      wanted[i] ? (again.shift() ?? entry) : entry,
+    );
   }
 
   /** Keep the caller's view even when dispatch needs to recover omitted generation counters. */
@@ -326,33 +365,18 @@ export class ProfileOperations {
               generation,
             }),
           );
-          const dispatcher = this.#deps.dispatcher();
-          const report = dispatcher
-            ? await dispatcher.enqueueConfirmed({
-                mediaId,
-                pipeline,
-                queue: options.queue ?? queueName,
-                previews,
-              })
-            : noQueueResult(previews);
-          for (const cell of group) {
-            const key = address(cell);
-            const matches = (v: { sizeKey: string; format: string }) =>
-              v.sizeKey === cell.variant.sizeKey && v.format === key.format;
-            const receipt = report.tasks.find((t) => t.previews.some(matches));
-            const issue = report.issues.find((i) => i.previews.some(matches));
-            results.set(
-              cell,
-              receipt
-                ? { ...key, status: 'accepted', taskId: receipt.taskId }
-                : {
-                    ...key,
-                    status: 'unconfirmed',
-                    reason: issue?.code ?? 'RESIZE_ENQUEUE_UNCONFIRMED',
-                    retryable: issue?.retryable ?? true,
-                  },
-            );
-          }
+          const outcomes = await this.#deps.dispatcher()?.enqueue({
+            mediaId,
+            pipeline,
+            queue: options.queue ?? queueName,
+            previews,
+          });
+          group.forEach((cell, i) => {
+            results.set(cell, {
+              ...address(cell),
+              ...(outcomes?.[i] ?? NO_QUEUE),
+            });
+          });
           return;
         }
         const result = await processor.generate(media, pipeline, variants);
@@ -402,6 +426,14 @@ export class ProfileOperations {
           );
         }
       } catch (error) {
+        if (!isModuleError(error)) {
+          // The report says only `driver`.
+          logNeverThrow(
+            this.#deps.logger,
+            `resize ensure: the ${options.mode} request for media ${mediaId} failed`,
+            error,
+          );
+        }
         for (const cell of group) {
           results.set(cell, {
             ...address(cell),

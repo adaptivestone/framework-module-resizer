@@ -4,7 +4,8 @@ import type { FrameworkResizeConfig } from '@adaptivestone/framework-module-resi
 export default {
   mediaModelName: 'File', // Change this to your media model's registered name.
   // Serve only rootDir at publicBaseUrl. Never serve a folder above rootDir.
-  // An override that moves rootDir must move privateRootDir too.
+  // An override that moves rootDir must move privateRootDir too. One that switches to 's3' must
+  // set publicBaseUrl too, or it keeps this one.
   storage: {
     driver: 'local',
     rootDir: './var/media',

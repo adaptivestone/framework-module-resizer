@@ -1,36 +1,22 @@
-// S3 storage driver — SHIPPED, optional peer deps. A class that keeps its
-// bucket/URL options in a `#private` field (engine-enforced, not a compile-time convention, so a
-// JS host cannot read the bucket config off the instance) and constructs (and memoizes) ONE
-// `S3Client` on first
-// I/O use — unless the host brings its own via `opts.client`. `publicUrl` is PURE (no client,
-// no I/O — the read path calls it). Credentials are NEVER options — they resolve via the
-// standard AWS provider chain. `delete` needs `s3:DeleteObject` on the role.
+// The S3 storage driver. It keeps its options in a private field, so a JS host cannot read the
+// bucket config off the instance. Credentials are never options: they come from the AWS provider
+// chain. `delete` needs `s3:DeleteObject` on the role.
 //
-// SUBPATH-ONLY ENTRY: `@aws-sdk/client-s3` stays a plain import at the top of this module. This is
-// safe precisely because this driver is NOT re-exported from the main package entry — hosts import
-// `@adaptivestone/framework-module-resize/drivers/s3.js` directly, so the optional peer is resolved
-// ONLY when this subpath is imported, and a missing SDK fails loudly at the host's own import line
-// at bootstrap. `@aws-sdk/s3-request-presigner` is loaded only by `signedUrl`, the one thing that
-// needs it and that the module itself never calls.
+// `@aws-sdk/client-s3` is an optional peer: it is imported, and the client built, on the first
+// call that sends something, so this file loads without it and `publicUrl` never needs it.
+// `@aws-sdk/s3-request-presigner` is imported only by `signedUrl`, which the module never calls.
 //
 // TWO KEY RULES: what this driver writes keeps the strict alphabet of `validateLogicalKey` and
 // `validateNamespace`, and a preview never takes a part of a stored key. What it reads may be any
 // key a bucket already holds (`validateStoredKey`), since a real library's keys hold clients' file
 // names. The SDK encodes such a key itself; `publicUrl` builds a string, so it encodes it here.
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  type GetObjectCommandOutput,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
+import type { GetObjectCommandOutput, S3Client } from '@aws-sdk/client-s3';
 import type { DriverContext } from '../contracts/drivers.ts';
 import {
   ResizeStorage,
   type StorageDownloadOptions,
 } from '../contracts/storage.ts';
 import {
-  ResizeConfigError,
   ResizeMediaError,
   ResizeSecurityError,
   ResizeSetupError,
@@ -41,7 +27,7 @@ import {
   optionalString,
   requiredString,
 } from '../helpers/configSection.ts';
-import { missingPackageOf } from '../helpers/peers.ts';
+import { importDriver, missingPackageOf, once } from '../helpers/peers.ts';
 import type { S3StorageConfig, StorageRef } from '../types.d.ts';
 import {
   validateLogicalKey,
@@ -66,11 +52,14 @@ export interface S3StorageOptions {
   endpoint?: string; // S3-compatible: MinIO / localstack / R2
   forcePathStyle?: boolean;
   cacheControl?: string | false; // Cache-Control of public objects; default 'public, max-age=31536000, immutable'; false: no header (not no-store)
-  // Bring-your-own configured client: a custom credential provider, proxy, retry strategy,
-  // or a shared instance. When absent the driver constructs one from
-  // region/endpoint/forcePathStyle. (This option is also the injection point exercised by the
-  // tests — the driver ships NO test-only seams.)
+  // Your own client: a custom credential provider, proxy, retry strategy, or a shared instance.
+  // Without it the driver builds one from region/endpoint/forcePathStyle on first use.
   client?: S3Client;
+}
+
+interface Aws {
+  sdk: typeof import('@aws-sdk/client-s3');
+  client: S3Client;
 }
 
 // A key as a URL path: each `/` part as the SDK puts it on the wire. encodeURIComponent leaves
@@ -106,24 +95,55 @@ async function importPresigner() {
 
 export class S3Storage extends ResizeStorage {
   readonly #opts: S3StorageOptions;
-  // Memoized per instance (a host may construct more than one driver). A host-provided
-  // `opts.client` short-circuits construction. Synchronous now that the SDK is a static
-  // import — built lazily on first I/O use.
-  #client: S3Client | undefined;
+  // What selected this storage, for the message of a missing SDK.
+  #where = 'new S3Storage()';
+  // The SDK and the client, loaded by the first call that needs them. A missing package is
+  // RESIZE_PEER_MISSING, and the next call tries again.
+  readonly #load = once(async (): Promise<Aws> => {
+    const sdk = await importDriver(
+      () => import('@aws-sdk/client-s3'),
+      's3',
+      ['@aws-sdk/client-s3'],
+      this.#where,
+    );
+    const { client, region, endpoint, forcePathStyle } = this.#opts;
+    // region/endpoint/forcePathStyle only when given: else the SDK's own defaults apply.
+    return {
+      sdk,
+      client:
+        client ??
+        new sdk.S3Client({
+          ...(region !== undefined ? { region } : {}),
+          ...(endpoint !== undefined ? { endpoint } : {}),
+          ...(forcePathStyle !== undefined ? { forcePathStyle } : {}),
+        }),
+    };
+  });
 
   constructor(opts: S3StorageOptions) {
     super();
-    // A JavaScript host would otherwise fall through silently to bucket URLs. Unset loses nothing.
-    if ((opts as { publicUrl?: unknown }).publicUrl !== undefined) {
-      throw new ResizeConfigError(
-        'resize s3: the `publicUrl` option is removed — use `publicBaseUrl`',
-        { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-      );
-    }
-    // publicUrl is synchronous. Capture the same region for it and the lazy SDK client.
+    // Snapshot each supported option once. Class instances may expose options through
+    // prototype getters, which a spread would omit. publicUrl and the client must also use the
+    // same captured region.
+    const {
+      bucketPublic,
+      bucketPrivate,
+      publicBaseUrl,
+      region,
+      endpoint,
+      forcePathStyle,
+      cacheControl,
+      client,
+    } = opts;
     this.#opts = {
-      ...opts,
-      region: opts.region ?? (process.env.AWS_REGION || undefined),
+      bucketPublic,
+      bucketPrivate,
+      publicBaseUrl,
+      region: region ?? (process.env.AWS_REGION || undefined),
+      endpoint,
+      forcePathStyle,
+      cacheControl,
+      client,
     };
   }
 
@@ -134,20 +154,13 @@ export class S3Storage extends ResizeStorage {
    * missing or empty bucketPublic, or an optional key set to something other than a string, is
    * RESIZE_CONFIG_INVALID naming `ctx.where`; '' passes as before (`publicBaseUrl: ''` means no
    * CDN base: the bucket URL), and `forcePathStyle` is passed on as given. `cacheControl` must be a
-   * non-empty string or `false` (no header), or it is RESIZE_CONFIG_INVALID. A `publicUrl` key that
-   * is set is RESIZE_CONFIG_REMOVED_KEY naming `ctx.where`, as the constructor refuses the option:
-   * every other unknown key is ignored here, so it would otherwise fall through to bucket URLs.
+   * non-empty string or `false` (no header), or it is RESIZE_CONFIG_INVALID. Other unknown keys
+   * are ignored.
    * Credentials come from the AWS provider chain; a host that needs its own client constructs
    * S3Storage itself.
    */
   static fromConfig(section: S3StorageConfig, ctx: DriverContext): S3Storage {
     const { where } = ctx;
-    if ((section as { publicUrl?: unknown }).publicUrl !== undefined) {
-      throw new ResizeConfigError(
-        `resize config: \`storage.publicUrl\` in ${where} is no longer supported — use \`storage.publicBaseUrl\``,
-        { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-      );
-    }
     const bucketPublic = requiredString(
       section.bucketPublic,
       'storage.bucketPublic',
@@ -181,7 +194,7 @@ export class S3Storage extends ResizeStorage {
         'a non-empty string or false',
       );
     }
-    return new S3Storage({
+    const storage = new S3Storage({
       bucketPublic,
       ...(bucketPrivate === undefined ? {} : { bucketPrivate }),
       ...(publicBaseUrl === undefined ? {} : { publicBaseUrl }),
@@ -190,24 +203,13 @@ export class S3Storage extends ResizeStorage {
       ...(forcePathStyle === undefined ? {} : { forcePathStyle }),
       ...(cacheControl === undefined ? {} : { cacheControl }),
     });
+    storage.#where = where;
+    return storage;
   }
 
-  #getClient(): S3Client {
-    if (this.#opts.client) {
-      return this.#opts.client;
-    }
-    this.#client ??= new S3Client({
-      // region/endpoint/forcePathStyle only when provided (else the SDK's own defaults
-      // / the AWS provider chain apply).
-      ...(this.#opts.region !== undefined ? { region: this.#opts.region } : {}),
-      ...(this.#opts.endpoint !== undefined
-        ? { endpoint: this.#opts.endpoint }
-        : {}),
-      ...(this.#opts.forcePathStyle !== undefined
-        ? { forcePathStyle: this.#opts.forcePathStyle }
-        : {}),
-    });
-    return this.#client;
+  /** The startup check: the SDK is installed. It does not contact S3. */
+  async verify(): Promise<void> {
+    await this.#load();
   }
 
   #assertAllowedBucket(bucket: string): void {
@@ -321,8 +323,9 @@ export class S3Storage extends ResizeStorage {
       );
     }
     const cacheControl = this.#opts.cacheControl ?? PUBLIC_CACHE_CONTROL;
-    await this.#getClient().send(
-      new PutObjectCommand({
+    const { sdk, client } = await this.#load();
+    await client.send(
+      new sdk.PutObjectCommand({
         Bucket: bucket,
         Key: physicalKey,
         Body: body,
@@ -347,10 +350,11 @@ export class S3Storage extends ResizeStorage {
     opts?: StorageDownloadOptions,
   ): Promise<Buffer> {
     const { bucket, key } = this.#ref(ref);
+    const { sdk, client } = await this.#load();
     let out: GetObjectCommandOutput;
     try {
-      out = await this.#getClient().send(
-        new GetObjectCommand({ Bucket: bucket, Key: key }),
+      out = await client.send(
+        new sdk.GetObjectCommand({ Bucket: bucket, Key: key }),
       );
     } catch (err) {
       // By name only: a role without s3:ListBucket gets a 403 for a missing key, which stays raw.
@@ -393,9 +397,10 @@ export class S3Storage extends ResizeStorage {
   // an S3-compatible store that throws NoSuchKey instead is success too. Anything else stays raw.
   async delete(ref: StorageRef): Promise<void> {
     const { bucket, key } = this.#ref(ref);
+    const { sdk, client } = await this.#load();
     try {
-      await this.#getClient().send(
-        new DeleteObjectCommand({ Bucket: bucket, Key: key }),
+      await client.send(
+        new sdk.DeleteObjectCommand({ Bucket: bucket, Key: key }),
       );
     } catch (err) {
       if ((err as { name?: unknown } | null)?.name === 'NoSuchKey') {
@@ -405,9 +410,10 @@ export class S3Storage extends ResizeStorage {
     }
   }
 
-  // PURE string building — no SDK, no I/O (called on the read path). Three forms:
-  // explicit publicBaseUrl → CDN; endpoint/forcePathStyle → path-style; else
-  // virtual-hosted.
+  // String building only: no SDK, no I/O (the read path calls it). Three forms: explicit
+  // publicBaseUrl → CDN; endpoint/forcePathStyle → path-style; else virtual-hosted. A bucket with a
+  // dot in its name also gets path-style, as in the SDK: the certificate of AWS covers one label
+  // before `s3.`.
   publicUrl(ref: StorageRef): string {
     const { bucket, key } = this.#ref(ref);
     // A ref explicitly pointing at the configured private bucket must never be turned into a
@@ -432,7 +438,11 @@ export class S3Storage extends ResizeStorage {
     // AWS's own host name: the China regions live under amazonaws.com.cn.
     const region = this.#opts.region ?? 'us-east-1';
     const awsHost = `s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;
-    if (this.#opts.endpoint !== undefined || this.#opts.forcePathStyle) {
+    if (
+      this.#opts.endpoint !== undefined ||
+      this.#opts.forcePathStyle ||
+      bucket.includes('.')
+    ) {
       const base = (this.#opts.endpoint ?? `https://${awsHost}`).replace(
         /\/+$/,
         '',
@@ -447,9 +457,10 @@ export class S3Storage extends ResizeStorage {
   async signedUrl(ref: StorageRef, ttlSeconds: number): Promise<string> {
     const { bucket, key } = this.#ref(ref);
     const { getSignedUrl } = await importPresigner();
+    const { sdk, client } = await this.#load();
     return getSignedUrl(
-      this.#getClient(),
-      new GetObjectCommand({ Bucket: bucket, Key: key }),
+      client,
+      new sdk.GetObjectCommand({ Bucket: bucket, Key: key }),
       { expiresIn: ttlSeconds },
     );
   }

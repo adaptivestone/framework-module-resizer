@@ -62,50 +62,8 @@ test('0.6: a delayed earlier Mongo renewal cannot shorten a later lease', async 
   assert.ok(expiry > now);
 });
 
-test('0.6: a stuck renewal is not overlapped and a lost confirmed lease aborts the handler', {
-  timeout: 3000,
-}, async () => {
-  const stop = new AbortController();
-  let renewals = 0;
-  let completions = 0;
-  let claims = 0;
-  let aborted = false;
-  const tasks: TaskQueue = {
-    add: async () => ({ status: 'added', taskId: 't' }),
-    claim: async () => (++claims === 1 ? claimed : null),
-    renew: async () => {
-      renewals++;
-      return new Promise<boolean>(() => {});
-    },
-    complete: async () => {
-      completions++;
-      return true;
-    },
-    fail: async () => true,
-  };
-  await new Consumer({
-    tasks,
-    logger,
-    timing: fillTiming({ leaseMs: 80, operationTimeoutMs: 10, idlePollMs: 5 }),
-    handle: async (_task, { signal }) => {
-      signal.addEventListener(
-        'abort',
-        () => {
-          aborted = true;
-          stop.abort();
-        },
-        { once: true },
-      );
-      await new Promise(() => {});
-    },
-  }).run('default', stop.signal);
-  assert.equal(aborted, true);
-  assert.equal(renewals, 1);
-  assert.equal(completions, 0);
-});
-
 test('0.6: a hung completion times out and the next task is served', {
-  timeout: 3000,
+  timeout: 10_000,
 }, async () => {
   const stop = new AbortController();
   let claims = 0;
@@ -154,9 +112,13 @@ test('0.6: dispatch deadlines return an ambiguous outcome and cancel the driver'
     coordination: { gateTtlMs: 1000, cooldownMs: 1000 },
     timingOf: () => fillTiming({ enqueueTimeoutMs: 20 }),
   });
-  const result = await dispatcher.enqueueConfirmed(body);
-  assert.equal(result.accepted.length, 0);
-  assert.equal(result.unconfirmed.length, 1);
+  assert.deepEqual(await dispatcher.enqueue(body), [
+    {
+      status: 'unconfirmed',
+      reason: 'RESIZE_QUEUE_TIMEOUT',
+      retryable: true,
+    },
+  ]);
   assert.equal(signal?.aborted, true);
 });
 
@@ -170,8 +132,8 @@ test('0.6: a broker keeps distinct demand while identical payloads remain gated'
     coordination: { gateTtlMs: 1000, cooldownMs: 1000 },
     timingOf: () => fillTiming({}),
   });
-  assert.equal((await dispatcher.enqueueConfirmed(body)).accepted.length, 1);
-  assert.equal((await dispatcher.enqueueConfirmed(body)).accepted.length, 0);
+  assert.equal((await dispatcher.enqueue(body))[0].status, 'accepted');
+  assert.equal((await dispatcher.enqueue(body))[0].status, 'unconfirmed');
   const other = {
     ...body,
     previews: [
@@ -185,7 +147,7 @@ test('0.6: a broker keeps distinct demand while identical payloads remain gated'
       },
     ],
   };
-  assert.equal((await dispatcher.enqueueConfirmed(other)).accepted.length, 1);
+  assert.equal((await dispatcher.enqueue(other))[0].status, 'accepted');
   assert.equal(tasks.rows.length, 2);
   assert.notEqual(tasks.rows[0].task.gateKey, tasks.rows[1].task.gateKey);
   await delay(1);

@@ -66,7 +66,6 @@ describe('getResizeConfig', () => {
       'webp',
       'avif',
       'gif',
-      'svg',
     ]);
     // The core config holds image settings only. Storage and the queue are the host's choice:
     // no defaults (no queue = inline only).
@@ -93,7 +92,7 @@ describe('getResizeConfig', () => {
     assert.deepEqual(resolved.image.upload.formats, ['webp']);
     const processConfig = getProcessConfig();
     assert.strictEqual(getProcessConfig(), processConfig);
-    const entry = processConfig.queues.get('default');
+    const [entry] = processConfig.queues;
     assert.strictEqual(entry?.section, config.queues?.default);
     assert.equal(entry?.name, 'default');
     assert.deepEqual(Object.keys(entry ?? {}).sort(), [
@@ -133,7 +132,7 @@ describe('getResizeConfig', () => {
     assert.strictEqual(validateResizeConfig(config), config);
     assert.throws(
       () => validateResizeConfig({ ...config, formats: [] }),
-      configError('RESIZE_CONFIG_REMOVED_KEY', '`formats`'),
+      configError('RESIZE_CONFIG_INVALID', '`formats`'),
     );
   });
 
@@ -179,7 +178,7 @@ describe('getResizeConfig', () => {
     );
   });
 
-  test('rejects 0.2.x keys that would otherwise be ignored silently', () => {
+  test('rejects an unknown key, which would otherwise be ignored silently', () => {
     const base = makeResizeConfig();
     const cases: Array<[unknown, string]> = [
       [{ ...base, webpAvifOnly: true }, '`webpAvifOnly`'],
@@ -192,6 +191,11 @@ describe('getResizeConfig', () => {
         { ...base, encode: { ...base.encode, flattenBackground: '#000' } },
         '`encode.flattenBackground`',
       ],
+      [
+        { ...base, limits: { ...base.limits, previewMemoryByte: 1 } },
+        '`limits.previewMemoryByte` is not a setting — use inputPixels',
+      ],
+      [{ ...base, upload: { ...base.upload, maxByte: 1 } }, '`upload.maxByte`'],
     ];
     for (const [config, path] of cases) {
       install(config);
@@ -199,26 +203,8 @@ describe('getResizeConfig', () => {
         () => getResizeConfig(),
         (error: unknown) =>
           error instanceof ResizeConfigError &&
-          error.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
+          error.code === 'RESIZE_CONFIG_INVALID' &&
           error.message.includes(path),
-      );
-    }
-  });
-
-  test('rejects worker.concurrency and names src/config/resize.ts and the replacement', () => {
-    for (const value of [8, undefined]) {
-      install({
-        ...makeResizeConfig(),
-        worker: { ...defaultWorkerOptions, concurrency: value },
-      });
-      assert.throws(
-        () => getProcessConfig(),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          '`worker.concurrency`',
-          `src/config/resize.ts ${OVERRIDE}`,
-          'top-level `concurrency`',
-        ),
       );
     }
   });
@@ -256,12 +242,12 @@ describe('config split: core validation vs framework loading', () => {
     assert.doesNotThrow(() => validateResizeConfig(makeImageConfig()));
   });
 
-  test('upload.verify defaults to none and rejects anything else', () => {
-    assert.equal(defaultResizeConfig.upload.verify, 'none');
-    assert.equal(makeResizeConfig().upload.verify, 'none');
+  test('upload.verify defaults to decode and rejects anything else', () => {
+    assert.equal(defaultResizeConfig.upload.verify, 'decode');
+    assert.equal(makeResizeConfig().upload.verify, 'decode');
     assert.equal(
       makeResizeConfig({ upload: { maxBytes: 8 } }).upload.verify,
-      'none',
+      'decode',
     );
     const config = makeImageConfig();
     for (const verify of ['none', 'decode']) {
@@ -371,40 +357,32 @@ describe('config split: core validation vs framework loading', () => {
     }
   });
 
-  test("the core config's removed queue and worker keys point framework hosts at src/config/resize.ts", () => {
-    for (const [key, hint] of [
-      [
-        'queue',
-        'framework hosts define each queue in `queues` of src/config/resize.ts',
-      ],
-      ['worker', 'framework hosts keep `worker` in src/config/resize.ts'],
-    ]) {
-      assert.throws(
-        () => validateResizeConfig({ ...makeImageConfig(), [key]: {} }),
-        configError('RESIZE_CONFIG_REMOVED_KEY', `\`${key}\``, hint),
-      );
-    }
-  });
-
   test('a framework config file may omit storage, queue, queues and worker; the defaults apply', () => {
     install(makeResizeConfig());
     assert.equal(getResizeConfig().storage, undefined);
     assert.equal(getResizeConfig().queue, undefined);
     const processConfig = getProcessConfig();
-    assert.equal(processConfig.queues.size, 0); // no queues: inline only
+    assert.equal(processConfig.queues.length, 0); // no queues: inline only
     assert.deepEqual(processConfig.worker, defaultWorkerOptions);
     assert.equal(processConfig.coordination, undefined);
   });
 
   // Each entry check is tested once, beside the core helper that makes it
   // (src/factory/queues.test.ts, src/helpers/helpers.test.ts); this case pins that the adapter
-  // runs them and the SQS checks. Any driver name passes here: a Resizer checks it against its
-  // own drivers when it reads the queues.
-  test('queues resolve through the core checks; any driver name passes the file read', () => {
+  // runs them and the SQS checks.
+  test('queues resolve through the core checks', () => {
     const noDriver = `\`queues.bulk\` in src/config/resize.ts ${OVERRIDE} needs driver 'database' or 'sqs'`;
     for (const [queues, ...parts] of [
       [{ bulk: {} }, noDriver],
+      [{ bulk: { driver: 'redis' } }, noDriver],
       [{ bulk: { driver: 'sqs' } }, '`queues.bulk.queueUrl`', 'required'],
+      [
+        {
+          default: { driver: 'database' },
+          bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
+        },
+        'name two drivers',
+      ],
     ] as Array<[unknown, ...string[]]>) {
       assert.throws(
         () => resolveProcessConfig({ queues }),
@@ -421,29 +399,29 @@ describe('config split: core validation vs framework loading', () => {
     );
     const resolved = resolveProcessConfig({
       queues: {
-        default: { driver: 'database' },
+        default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },
         bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
         gone: undefined,
       },
     });
-    assert.deepEqual([...resolved.queues.keys()], ['default', 'bulk']);
-    assert.equal(
-      resolveProcessConfig({
-        queues: { bulk: { driver: 'redis' } },
-      }).queues.get('bulk')?.section.driver,
-      'redis',
+    assert.deepEqual(
+      resolved.queues.map(({ name }) => name),
+      ['default', 'bulk'],
     );
   });
 
   test('resize.ts with only process-wide sections resolves without mediaModelName', () => {
     install({
       queues: { bulk: { driver: 'database' } },
-      worker: { ...defaultWorkerOptions, enabled: true },
+      worker: { stopGraceMs: 5000 },
       coordination: { cooldownMs: 1000 },
     });
     const resolved = getProcessConfig();
-    assert.deepEqual([...resolved.queues.keys()], ['bulk']);
-    assert.equal(resolved.worker.enabled, true);
+    assert.deepEqual(
+      resolved.queues.map(({ name }) => name),
+      ['bulk'],
+    );
+    assert.equal(resolved.worker.stopGraceMs, 5000);
     assert.deepEqual(resolved.coordination, { cooldownMs: 1000 });
   });
 
@@ -466,7 +444,7 @@ describe('config split: core validation vs framework loading', () => {
     assert.strictEqual(getProcessConfig(), first);
     getProcessConfig();
     assert.deepEqual(asked, ['resize']);
-    assert.equal(first.queues.size, 0);
+    assert.equal(first.queues.length, 0);
     assert.deepEqual(first.worker, defaultWorkerOptions);
     assert.equal(first.coordination, undefined);
     // Remembered per app: another app instance is asked again.
@@ -478,29 +456,26 @@ describe('config split: core validation vs framework loading', () => {
   });
 
   test('a partial worker section fills from defaultWorkerOptions; a wrong type is RESIZE_CONFIG_INVALID', () => {
-    assert.deepEqual(
-      resolveProcessConfig({ worker: { enabled: true } }).worker,
-      {
-        enabled: true,
-        sharpConcurrency: 1,
-        sharpCache: false,
-      },
-    );
+    assert.deepEqual(resolveProcessConfig({ worker: {} }).worker, {
+      sharpConcurrency: 1,
+      sharpCache: false,
+    });
     assert.deepEqual(
       resolveProcessConfig({
         worker: { sharpConcurrency: 4, sharpCache: undefined },
       }).worker,
-      { enabled: false, sharpConcurrency: 4, sharpCache: false },
+      { sharpConcurrency: 4, sharpCache: false },
     );
     for (const [worker, key] of [
-      [{ enabled: 'yes' }, '`worker.enabled`'],
+      // Removed in 0.9.0.
+      [{ enabled: true }, '`worker.enabled`'],
       [{ sharpConcurrency: 0 }, '`worker.sharpConcurrency`'],
       [{ sharpConcurrency: 1.5 }, '`worker.sharpConcurrency`'],
       [{ sharpCache: 1 }, '`worker.sharpCache`'],
       [true, '`worker`'],
       // A misspelled key would otherwise keep its default silently.
       [{ sharpConcurency: 8 }, '`worker.sharpConcurency`'],
-      [{ enabled: true, extra: false }, '`worker.extra`'],
+      [{ sharpCache: true, extra: false }, '`worker.extra`'],
     ] as const) {
       assert.throws(
         () => resolveProcessConfig({ worker }),
@@ -544,7 +519,7 @@ describe('config split: core validation vs framework loading', () => {
   test('queues, worker or coordination in another file, or in an explicit config, is RESIZE_CONFIG_INVALID naming the key and the override', () => {
     for (const [key, value] of [
       ['queues', { default: { driver: 'database' } }],
-      ['worker', { enabled: true }],
+      ['worker', { sharpCache: true }],
       ['coordination', { cooldownMs: 1000 }],
     ] as const) {
       const raw = { ...makeResizeConfig(), [key]: value };
@@ -588,47 +563,6 @@ describe('config split: core validation vs framework loading', () => {
     }
   });
 
-  test('a queue object, in any file, is RESIZE_CONFIG_REMOVED_KEY pointing at queues in src/config/resize.ts', () => {
-    const oldShape = { ...makeResizeConfig(), queue: { driver: 'database' } };
-    const newShape =
-      "is now a queue name — define the queue once in src/config/resize.ts as queues: { default: { driver: 'database', …timing } } and set queue: 'default' (or queue: false for inline only)";
-    for (const [source, file] of [
-      [RESIZE_TS, `src/config/resize.ts ${OVERRIDE}`],
-      [LISTINGS_TS, `${LISTINGS_FILE}`],
-      [EXPLICIT, 'the config passed to new FrameworkResizer()'],
-    ] as const) {
-      assert.throws(
-        () => resolveFrameworkConfig(oldShape, source),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          `resize config: \`queue\` in ${file} ${newShape}`,
-        ),
-        file,
-      );
-    }
-    // The process-wide reading catches it too, so the worker does at start.
-    assert.throws(
-      () => resolveProcessConfig(oldShape),
-      configError(
-        'RESIZE_CONFIG_REMOVED_KEY',
-        `\`queue\` in src/config/resize.ts ${OVERRIDE} ${newShape}`,
-      ),
-    );
-  });
-
-  test('defaultQueueOptions has no lockTtlMs', () => {
-    assert.equal('lockTtlMs' in defaultQueueOptions, false);
-    assert.deepEqual(Object.keys(defaultQueueOptions).sort(), [
-      'enqueueTimeoutMs',
-      'idlePollMs',
-      'leaseMs',
-      'maxAttempts',
-      'operationTimeoutMs',
-      'retryBackoffMs',
-      'taskTimeoutMs',
-    ]);
-  });
-
   test('…/config/resize.js holds only the core defaults', async () => {
     const mod = await import('./resize.ts');
     assert.deepEqual(Object.keys(mod).sort(), [
@@ -646,7 +580,6 @@ describe('config split: core validation vs framework loading', () => {
     const framework = await import('../framework/index.ts');
     assert.equal('defaultFrameworkResizeConfig' in framework, false);
     assert.deepEqual(framework.defaultWorkerOptions, {
-      enabled: false,
       sharpConcurrency: 1,
       sharpCache: false,
     });
@@ -671,19 +604,22 @@ describe('config split: core validation vs framework loading', () => {
   });
 
   test('sees app.updateConfig()-style changes to the same config object', () => {
-    const config = makeResizeConfig({ worker: { enabled: false } });
+    const config = makeResizeConfig({ worker: { sharpCache: false } });
     install(config);
     assert.equal(getResizeConfig().mediaModelName, 'File');
-    assert.equal(getProcessConfig().worker.enabled, false);
+    assert.equal(getProcessConfig().worker.sharpCache, false);
     // The framework's updateConfig() assigns into the cached object.
     Object.assign(config, {
       mediaModelName: 'Media',
-      worker: { ...config.worker, enabled: true },
+      worker: { sharpCache: true },
       queues: { default: { driver: 'database' } },
     });
     assert.equal(getResizeConfig().mediaModelName, 'Media');
-    assert.equal(getProcessConfig().worker.enabled, true);
-    assert.deepEqual([...getProcessConfig().queues.keys()], ['default']);
+    assert.equal(getProcessConfig().worker.sharpCache, true);
+    assert.deepEqual(
+      getProcessConfig().queues.map(({ name }) => name),
+      ['default'],
+    );
   });
 
   test('core validation does not read the framework app', async () => {

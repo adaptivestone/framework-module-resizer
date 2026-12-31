@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Catalog } from './catalog.ts';
-import { SharpEngine } from './engines/sharp.ts';
 import { isFreshRow } from './freshness.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import {
@@ -85,7 +84,6 @@ test('old shared-frame animation rows are stale even with the new geometry polic
 
 test('profile stamps and recipes include the new geometry policy', () => {
   const config = makeImageConfig();
-  const engine = new SharpEngine();
   const pipelines = new PipelineRegistry({
     default: { steps: [(r) => r], version: 'v1' },
   });
@@ -99,7 +97,6 @@ test('profile stamps and recipes include the new geometry policy', () => {
     { avatar: { ...geometry, formats: ['jpeg'] } },
     config,
     pipelines,
-    engine,
   );
   const current = profiles.select(['avatar'])[0].variants[0];
   const { quality: _quality, ...codec } = config.encode.formats.jpeg;
@@ -112,7 +109,7 @@ test('profile stamps and recipes include the new geometry policy', () => {
       geometry,
       pipeline: 'default',
       version: 'v1',
-      engine: engine.id,
+      engine: 'sharp',
       animated: false,
       before: 0,
       after: 1,

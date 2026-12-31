@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Catalog } from './catalog.ts';
-import { SharpEngine } from './engines/sharp.ts';
 import { expectedOrigin } from './freshness.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { makeImageConfig } from './testHelpers/resizeConfig.ts';
@@ -19,7 +18,6 @@ const catalog = new Catalog(
   },
   makeImageConfig(),
   new PipelineRegistry(),
-  new SharpEngine(),
 );
 const [variant] = catalog.select(['card'])[0].variants;
 const original = {
@@ -79,28 +77,68 @@ test('workers accept only configured profiles and use local geometry', () => {
   );
 });
 
-test('fresh wins over stale in either order, later rows of the same class win', () => {
+test('retired profiles and formats preserve compatible work in either order', () => {
+  const retired = { ...request, profile: 'legacy', sizeKey: '@legacy' };
+  const removedFormat = { ...request, format: 'jpeg' };
+  for (const old of [retired, removedFormat]) {
+    for (const variants of [
+      [old, request],
+      [request, old],
+    ]) {
+      const result = catalog.taskVariants({ original }, scope, variants);
+      assert.deepEqual(result.requested, [variant]);
+      assert.equal(result.mismatch?.code, 'RESIZE_SIZE_INVALID');
+    }
+    assert.throws(() => catalog.taskVariants({ original }, scope, [old]), {
+      code: 'RESIZE_SIZE_INVALID',
+      retryable: false,
+    });
+  }
+  assert.throws(
+    () => catalog.taskVariants({ original }, scope, [retired, removedFormat]),
+    { code: 'RESIZE_SIZE_INVALID' },
+  );
+});
+
+test('malformed payloads cannot be treated as retired profiles', () => {
+  for (const change of [
+    { profile: 'legacy', sizeKey: '@card' },
+    { profile: '', sizeKey: '@' },
+    { format: '' },
+    { recipe: 42 },
+    { sourceRevision: undefined },
+    { generation: '' },
+  ]) {
+    assert.throws(
+      () =>
+        catalog.taskVariants({ original }, scope, [
+          request,
+          { ...request, ...change } as MissingPreview,
+        ]),
+      { code: 'RESIZE_SIZE_INVALID', retryable: false },
+    );
+  }
+});
+
+test('the last fresh row of an identity wins, in any order', () => {
   const newer = {
     ...row,
     storageRef: 'newer',
     identity: 'wrong:stored:identity',
   };
-  const stale = { ...row, encodeSig: 'previous quality' };
+  const older = { ...row, encodeSig: 'previous quality' };
   for (const previews of [
-    [stale, row, newer],
-    [row, newer, stale],
+    [older, row, newer],
+    [row, newer, older],
   ]) {
-    const result = catalog.splitStored({ original, previews }, scope);
-    assert.equal(result.fresh.get(id), newer);
-    assert.equal(result.stale.size, 0);
+    assert.deepEqual(
+      [...catalog.freshRows({ original, previews }, scope)],
+      [[id, newer]],
+    );
   }
-  assert.equal(
-    catalog.splitStored({ original, previews: [stale] }, scope).stale.get(id),
-    stale,
-  );
 });
 
-test('old source, changed recipe, invalid scope or malformed rows are never stale candidates', () => {
+test('a row of an old source, another recipe or scope, or a malformed one, is not fresh', () => {
   for (const change of [
     { sourceRevision: undefined },
     { origin: 'different' },
@@ -111,17 +149,18 @@ test('old source, changed recipe, invalid scope or malformed rows are never stal
     { resizer: 'other' },
     { contentType: 'image/svg+xml' },
     { storageRef: null },
+    { encodeSig: 'previous quality' },
     { encodeSig: undefined },
     { encodeSig: 42 },
     { contentType: 42 },
     { format: 'svg' },
     { sizeKey: null },
   ]) {
-    const result = catalog.splitStored(
+    const fresh = catalog.freshRows(
       { original, previews: [{ ...row, ...change } as Preview] },
       scope,
     );
-    assert.equal(result.fresh.size + result.stale.size, 0);
+    assert.equal(fresh.size, 0);
   }
 });
 
@@ -154,11 +193,10 @@ test('unchanged 0.6.1 cover and inside profiles reuse rows and accept queued rec
       },
       makeImageConfig(),
       new PipelineRegistry(),
-      new SharpEngine(),
     );
     const saved = { ...row, profileStamp, encodeSig: recipe };
     const media = { original, previews: [saved] };
-    assert.equal(next.splitStored(media, scope).fresh.get(id), saved);
+    assert.equal(next.freshRows(media, scope).get(id), saved);
     const { requested } = next.taskVariants(media, scope, [
       { ...request, recipe },
     ]);
@@ -175,11 +213,37 @@ test('one-sided inside profiles reject jobs made with the old sharpening rules',
       { card: { mode: 'inside', ...bounds, formats: ['webp'] } },
       makeImageConfig(),
       new PipelineRegistry(),
-      new SharpEngine(),
     );
     assert.throws(
       () => next.taskVariants({ original }, scope, [{ ...request, recipe }]),
       { code: 'RESIZE_SIZE_INVALID' },
     );
   }
+});
+
+test('config.animated changes the recipe of the animated formats alone', () => {
+  const recipes = (animated: boolean) =>
+    new Catalog(
+      {
+        thumb: {
+          mode: 'inside',
+          width: 200,
+          formats: ['jpeg', 'webp', 'avif'],
+        },
+      },
+      makeImageConfig({ animated }),
+      new PipelineRegistry(),
+    )
+      .select(['thumb'])[0]
+      .variants.map((v) => v.recipe);
+  assert.deepEqual(recipes(false), [
+    '085f7c07e963c548',
+    '32922519b5e4d49d',
+    '4945737f5a4db6ee',
+  ]);
+  assert.deepEqual(recipes(true), [
+    '085f7c07e963c548',
+    'e0b1cbfa32951802',
+    '4945737f5a4db6ee',
+  ]);
 });

@@ -37,8 +37,8 @@ export function mongoParts(
   };
 }
 
-// Both constructors use the same registered models. The factory can defer the queue and
-// pass routing options, while mongoParts returns a concrete queue immediately.
+// Both constructors use the same registered models. The factory builds the queue later, with the
+// names and timing of `queues`, while mongoParts returns a queue at once.
 export function mongoStores(
   connection: Parameters<typeof createResizeModels>[0],
   mediaModel: MongoMediaModel,

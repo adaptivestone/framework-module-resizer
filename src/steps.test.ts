@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import type { Raster } from './contracts/decoder.ts';
 import { rasterToSharp, sharpToRaster } from './engines/sharpRaster.ts';
 import { processorOf } from './resizer.ts';
 import { MemoryTaskQueue, refKey } from './testHelpers/fakes.ts';
@@ -11,6 +12,8 @@ import {
   statuses,
 } from './testHelpers/profileWorld.ts';
 import type { ProfileCatalog } from './types.d.ts';
+
+sharp.concurrency(1); // so a slow chain holds one thread until it is stopped
 
 const photo = async (width = 200, height = 100) =>
   sharp({ create: { width, height, channels: 3, background: '#336699' } })
@@ -205,79 +208,55 @@ test('transparency added by a step is flattened according to the requested encod
   }
 });
 
-test('a slow Sharp step is bounded while a different named output can succeed', async () => {
-  const warnings: unknown[] = [];
-  const world = await profileWorld({
-    body: await photo(2000, 1000),
-    profiles: {
-      large: {
-        mode: 'inside',
-        width: 2000,
-        height: 1000,
-        formats: ['webp'],
+test('a slow Sharp chain of a step is stopped at limits.processingTimeoutSeconds, its first or its second, and another output succeeds', async () => {
+  const warnings: string[] = [];
+  /** Ensure previews of these widths through `step`: a blur(400) of the large one takes some 5 s. */
+  async function ensured(
+    step: (r: Raster) => Promise<Raster>,
+    widths: Record<string, number>,
+  ) {
+    const world = await profileWorld({
+      body: await photo(1000, 500),
+      profiles: Object.fromEntries(
+        Object.entries(widths).map(([name, width]) => [
+          name,
+          { mode: 'inside', width, formats: ['webp'] },
+        ]),
+      ),
+      config: { limits: { processingTimeoutSeconds: 1 } },
+      logger: {
+        info() {},
+        error() {},
+        warn: (...args) => {
+          warnings.push(String(args));
+        },
       },
-      small: {
-        mode: 'inside',
-        width: 40,
-        height: 20,
-        formats: ['webp'],
-      },
-    },
-    config: { limits: { processingTimeoutSeconds: 1 } },
-    logger: {
-      info() {},
-      error() {},
-      warn: (...args) => {
-        warnings.push(args);
-      },
-    },
-    pipelines: {
-      default: {
-        steps: [
-          async (r) =>
-            sharpToRaster(rasterToSharp(r).blur(r.info.width > 100 ? 400 : 1)),
-        ],
-      },
-    },
-  });
-  const result = (
-    await world.images.ensure('m', ['large', 'small'], {
+      pipelines: { default: { steps: [step] } },
+    });
+    const { results } = await world.images.ensure('m', Object.keys(widths), {
       mode: 'inline',
-    })
-  ).results;
-  assert.deepEqual(statuses(result), ['failed', 'created']);
-  assert.ok(warnings.some((value) => /timeout/.test(String(value))));
-});
+    });
+    return statuses(results);
+  }
 
-test('a second Sharp chain in a step retains its processing timeout', async () => {
-  const world = await profileWorld({
-    body: await photo(2000, 1000),
-    profiles: {
-      large: {
-        mode: 'inside',
-        width: 2000,
-        height: 1000,
-        formats: ['webp'],
-      },
-    },
-    config: { limits: { processingTimeoutSeconds: 1 } },
-    pipelines: {
-      default: {
-        steps: [
-          async (r) => {
-            const first = await sharpToRaster(rasterToSharp(r).blur(1));
-            return sharpToRaster(rasterToSharp(first).blur(400));
-          },
-        ],
-      },
-    },
-  });
-  assert.deepEqual(
-    statuses(
-      (await world.images.ensure('m', ['large'], { mode: 'inline' })).results,
+  // Both wait for the one second that is the least limit, so they run at one time.
+  const [first, second] = await Promise.all([
+    ensured(
+      (r) => sharpToRaster(rasterToSharp(r).blur(r.info.width > 100 ? 400 : 1)),
+      { large: 1000, small: 40 },
     ),
-    ['failed'],
-  );
+    ensured(
+      async (r) => {
+        const quick = await sharpToRaster(rasterToSharp(r).blur(1));
+        return sharpToRaster(rasterToSharp(quick).blur(400));
+      },
+      { large: 1000 },
+    ),
+  ]);
+  assert.deepEqual(first, ['failed', 'created']);
+  assert.deepEqual(second, ['failed']);
+  // libvips has one error buffer, so the text of two chains stopped at once can be in one line.
+  assert.ok(warnings.some((line) => /timeout/.test(line)));
 });
 
 test('queued steps receive the worker stop signal', async () => {
@@ -306,7 +285,9 @@ test('queued steps receive the worker stop signal', async () => {
   await world.images.ensure('m', ['preview'], { mode: 'queue' });
   const task = await queue.claim('default', 60000);
   assert.ok(task);
+  // Not the task's own signal, which aborts at a timeout.
   const working = processorOf(world.images).processTask(task, {
+    signal: new AbortController().signal,
     stop: stop.signal,
   });
   await entered.promise;

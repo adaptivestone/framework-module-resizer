@@ -7,26 +7,22 @@ import {
   deleteUnreferenced,
   drainDeferredCleanup,
   hasDelete,
-  refKey,
   requireCleanupStore,
 } from './cleanup.ts';
 import type {
   DecodeBox,
   Raster,
   RenderOptions,
-  SourceDecoder,
   SourceInfo,
 } from './contracts/decoder.ts';
-import type { ImageEngine } from './contracts/engine.ts';
 import type { HookName } from './contracts/hooks.ts';
 import type { MediaStore } from './contracts/media.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
 import type { LeasedTask, TaskEvent } from './contracts/taskQueue.ts';
-import type { DecoderSet, IdentifiedSource } from './decoderSet.ts';
+import { decoder } from './decoders/sharp.ts';
+import type { EncodedImage } from './engines/sharp.ts';
 import {
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeNoOriginalError,
   ResizeSetupError,
@@ -34,14 +30,15 @@ import {
 } from './errors.ts';
 import { expectedOrigin, sameOriginal, storedDims } from './freshness.ts';
 import { asBuffer, isBytes } from './helpers/bytes.ts';
+import { cleanupDeadline } from './helpers/cleanupClock.ts';
 import { hasErrorClass } from './helpers/errorClass.ts';
 import { logNeverThrow, notRetryable } from './helpers/log.ts';
 import { generationOf, writeExpectation } from './helpers/mediaRevision.ts';
 import { randomHex } from './helpers/random.ts';
-import { checkRaster } from './helpers/raster.ts';
+import { rasterProblem } from './helpers/raster.ts';
 import type { HookBus } from './hooks.ts';
 import { requireMediaId } from './images.ts';
-import { errorCodeLabel, NoopMetrics } from './metrics.ts';
+import type { Metrics } from './metrics.ts';
 import type { PipelineRegistry } from './pipelines.ts';
 import {
   type CompiledVariant,
@@ -50,22 +47,17 @@ import {
   groupBySize,
   planRules,
   planVariants,
+  previewMemory,
+  RAW_PIXEL_BYTES,
   type VariantPlan,
 } from './plan.ts';
+import { describeRef, PreviewRecorder } from './previewRecorder.ts';
 import {
-  describeRef,
-  PreviewRecorder,
-  type RowNotKept,
-  rowsNotKept,
-} from './previewRecorder.ts';
-import {
-  type EncodedVariant,
   encodeVariant,
   reduceToBox,
   runBeforeSteps,
   runRenderPlans,
   SizedRasters,
-  straightAlpha,
 } from './render.ts';
 import { locatorJson, previewOrigin } from './signatures.ts';
 import type {
@@ -79,6 +71,16 @@ import type {
   ResizeLogger,
   StorageRef,
 } from './types.d.ts';
+
+/** Refuse an id that is no text before it reaches the store: MongoDB reads `{ $ne: null }` as any media. */
+function checkMediaId(mediaId: unknown, call: string): void {
+  if (typeof mediaId !== 'string' || mediaId === '') {
+    throw new ResizeSetupError(
+      `resize ${call}: mediaId must be a non-empty string`,
+      { retryable: false },
+    );
+  }
+}
 
 /**
  * An unregistered pipeline must not render: its previews would be stored under that pipeline's
@@ -149,7 +151,7 @@ function fieldOf(err: object, key: string): unknown {
 
 /**
  * A decode failure as the task reports it: a module error that does not know its media gets the
- * media id (the decoders do not know it), any other module error stays as it is, and anything else
+ * media id (the decoder does not know it), any other module error stays as it is, and anything else
  * is RESIZE_SOURCE_DECODE_FAILED with the original error as its cause (retried).
  */
 function sourceError(err: unknown, mediaId: string): unknown {
@@ -166,43 +168,33 @@ function sourceError(err: unknown, mediaId: string): unknown {
   );
 }
 
-/**
- * "Damaged" holds only when the bytes are the object's and a decoder owns the format. A short
- * download looks like a cut file, and a decoder half-reading a container of a format no decoder of
- * this process lists proves nothing: a rolling deploy must not dead-letter good media.
- */
+/** "Damaged" holds only for the object's own bytes: a short download looks like a cut file. */
 function decodeFailure(
   err: unknown,
   mediaId: string,
   bytes: Buffer,
-  { size, unlistedFormat }: { size?: unknown; unlistedFormat?: string },
+  size: unknown,
 ): unknown {
-  if (ResizeError.isResizeError(err) && err.code === 'RESIZE_SOURCE_DAMAGED') {
-    const why =
-      typeof size === 'number' && size !== bytes.length
-        ? `downloaded ${bytes.length} bytes, the upload stored ${size}`
-        : unlistedFormat === undefined
-          ? undefined
-          : `no decoder in this process lists its stored format '${unlistedFormat}'`;
-    if (why !== undefined) {
-      return new ResizeMediaError(
-        `resize: decoding the source failed for media ${mediaId}: ${why}: ${err.message}`,
-        { mediaId, code: 'RESIZE_SOURCE_DECODE_FAILED', cause: err },
-      );
-    }
+  if (
+    ResizeError.isResizeError(err) &&
+    err.code === 'RESIZE_SOURCE_DAMAGED' &&
+    typeof size === 'number' &&
+    size !== bytes.length
+  ) {
+    return new ResizeMediaError(
+      `resize: decoding the source failed for media ${mediaId}: downloaded ${bytes.length} bytes, the upload stored ${size}: ${err.message}`,
+      { mediaId, code: 'RESIZE_SOURCE_DECODE_FAILED', cause: err },
+    );
   }
   return sourceError(err, mediaId);
 }
 
-/** The original's bytes, the decoder that reads them, and what it measured. */
+/** The original's bytes and what the decoder measured. */
 interface LoadedSource {
   bytes: Buffer;
-  decoder: SourceDecoder;
   info: SourceInfo;
   // The stored length of the upload, to tell a short download from a cut file at render.
   size?: number;
-  // The stored format no decoder of this process lists, when one was stored.
-  unlistedFormat?: string;
 }
 
 /**
@@ -341,24 +333,8 @@ function signedLocator(ref: StorageRef): StorageRef {
 }
 
 /**
- * A written row as the store check will compare it, with its nested ref copied too:
- * the taps get the row itself, and may change it. A row that cannot be copied stays as it is: the
- * write is done, so this must not fail the call, and the check skips what it cannot read.
- */
-function writtenRow(row: Preview): Preview {
-  try {
-    return {
-      ...row,
-      storageRef: copyLocator(row.storageRef),
-    };
-  } catch {
-    return row;
-  }
-}
-
-/**
- * A removed row's ref as generate() reports it, copied: none when the store's row holds no ref or
- * cannot be read, since the write is done and only that row is affected.
+ * The ref of a rendered row that the store refused, copied: none when the row holds no ref or
+ * cannot be read, so the other files are still deleted.
  */
 function readableRef(row: Preview): StorageRef[] {
   try {
@@ -401,16 +377,15 @@ function snapshotOriginal(original: Original): {
 }
 
 /**
- * Download the original once and identify its bytes. The bytes must fit `limits.sourceBytes`: a
+ * Download the original once and measure its bytes. The bytes must fit `limits.sourceBytes`: a
  * driver is asked to refuse a larger object before reading it, and one that cannot is caught here,
- * after the memory is spent but before any decoder sees them. The detected format is the truth: a
+ * after the memory is spent but before the decoder sees them. The detected format is the truth: a
  * stored format that does not match is logged once and the bytes are rendered as what they are. One
  * frame must fit `limits.sourcePixels`; how many frames are decoded is bounded by the plan.
  */
 async function loadSource(
   parts: {
     storage: ResizeStorage;
-    decoders: DecoderSet;
     limits: ResizeLimits;
     logger: ResizeLogger;
     who: string; // the start of its log lines: the worker's, or generate()'s
@@ -418,7 +393,7 @@ async function loadSource(
   original: Original,
   mediaId: string,
 ): Promise<LoadedSource> {
-  const { storage, decoders, limits, logger, who } = parts;
+  const { storage, limits, logger, who } = parts;
   let downloaded: Buffer | Uint8Array;
   try {
     downloaded = await storage.download(original.storageRef, {
@@ -442,31 +417,21 @@ async function loadSource(
     );
   }
   const bytes = asBuffer(downloaded);
-  let identified: IdentifiedSource;
+  const { format: stored, size } = original;
+  let info: SourceInfo;
   try {
-    identified = await decoders.identify(bytes, limits, original.format);
+    info = await decoder.inspect(bytes, limits);
   } catch (err) {
-    // No unlisted format here: `identify` already reports damage on one as a missing decoder.
-    throw decodeFailure(err, mediaId, bytes, { size: original.size });
+    throw decodeFailure(err, mediaId, bytes, size);
   }
-  const { decoder, info, mismatch } = identified;
-  if (mismatch !== undefined) {
-    if (info.format === mismatch.stored) {
-      // A host decoder lists a built-in format and refused these bytes; a later decoder read them.
-      logger.warn(
-        `${who}: media ${mediaId} is stored as '${mismatch.stored}'; the first decoder listing '${mismatch.stored}' refused these bytes, and another decoder read them`,
-      );
-    } else {
-      const why =
-        mismatch.reason === 'unlisted'
-          ? 'no decoder lists the stored format'
-          : mismatch.reason === 'refused'
-            ? 'its decoder refused the bytes'
-            : 'its decoder read another of its formats';
-      logger.warn(
-        `${who}: media ${mediaId} is stored as '${mismatch.stored}' but its bytes are '${info.format}' (${why}); rendering it as '${info.format}'`,
-      );
-    }
+  // Imported data may hold no format, or something other than a string.
+  if (typeof stored === 'string' && stored !== '' && stored !== info.format) {
+    logNeverThrow(
+      logger,
+      `${who}: media ${mediaId} is stored as '${stored}' but its bytes are '${info.format}'; rendering it as '${info.format}'`,
+      undefined,
+      'warn',
+    );
   }
   if (info.width * info.height > limits.sourcePixels) {
     throw new ResizeMediaError(
@@ -474,48 +439,33 @@ async function loadSource(
       { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
     );
   }
-  return {
-    bytes,
-    decoder,
-    info,
-    size: original.size,
-    ...(mismatch?.reason === 'unlisted'
-      ? { unlistedFormat: mismatch.stored }
-      : {}),
-  };
+  return { bytes, info, size };
 }
 
-/** The decoder's raster at `box`, checked (shape and pixel budget), in straight alpha. */
+/** The original's pixels at `box`. */
 async function decodeSource(
-  source: LoadedSource,
+  { bytes, size }: LoadedSource,
   box: DecodeBox,
   opts: RenderOptions,
   mediaId: string,
 ): Promise<Raster> {
   try {
-    const raster = await source.decoder.render(source.bytes, box, opts);
-    // A broken raster is the decoder's contract error: decodeFailure passes it on unchanged.
-    checkRaster(raster);
-    // A decoder that ignores its box or decodes more frames than asked must not hand the core more
-    // pixels than the budget the plan was made for.
-    const { width, height, frames = 1 } = raster.info;
-    const budget = Math.min(opts.limits.sourcePixels, opts.limits.inputPixels);
-    if (width * height * frames > budget) {
-      throw new ResizeMediaError(
-        `resize: the decoder returned ${width}×${height}×${frames} pixels, over the pixel budget (${budget}) for media ${mediaId}`,
-        { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
-      );
+    const raster = await decoder.render(bytes, box, opts);
+    // A TIFF can have more channels than a raster holds.
+    const problem = rasterProblem(raster);
+    if (problem !== undefined) {
+      throw new Error(problem);
     }
-    return straightAlpha(raster);
+    return raster;
   } catch (err) {
-    throw decodeFailure(err, mediaId, source.bytes, source);
+    throw decodeFailure(err, mediaId, bytes, size);
   }
 }
 
 /** The stored row of one encoded and uploaded variant. */
 function previewRow(
   plan: VariantPlan,
-  encoded: EncodedVariant,
+  encoded: EncodedImage,
   storageRef: StorageRef,
   stamp: { scope: PreviewScope; origin: string },
 ): Preview {
@@ -559,8 +509,7 @@ interface RenderPendingArgs {
   signal?: AbortSignal;
   stop?: AbortSignal; // the worker's stop: the steps' `meta.signal`
   detached?: AbortSignal; // aborts at the stop deadline
-  mode: 'task' | 'inline'; // how the variants are recorded on the metrics sink
-  taskId?: string; // the queued task's id, in task mode
+  mode: 'task' | 'inline'; // whose log lines: the worker's or ensure()'s
 }
 
 interface RenderPendingResult {
@@ -569,16 +518,11 @@ interface RenderPendingResult {
   measuredFresh?: ReadonlyMap<string, Preview>;
   // Previews this call committed.
   generated: Preview[];
-  // Copies of the rows of `generated`, and of those the store left out although it holds no row of
-  // their identity (its answer can already lack the field it lost), as they were before any
-  // observer ran. Empty without a persist.
-  written: Preview[];
   // Those removed rows themselves, for onPreviewReplaced, which fires after the cleanup.
   removed: Preview[];
-  // What the cleanup may delete after a fresh read: the refs of `removed`, and of every rendered
-  // row the store answered it did not store, but not a ref a stored row of this write or the
-  // original holds. Empty when the persist did not run; a persist that failed throws instead.
-  candidates: StorageRef[];
+  // The rendered rows when the store refused the write: the cleanup may delete their files after a
+  // fresh read. Empty when the persist did not run; a persist that failed throws instead.
+  refused: Preview[];
   // What each failed variant failed with, by identity, in the order they failed.
   failures: Map<string, unknown>;
   // The identities whose failure says no retry can help (`retryable: false`).
@@ -598,9 +542,8 @@ export interface InlineRenderResult {
   variantFailures: ReadonlyMap<string, unknown>;
 }
 
-/** What a queued task did: the variants it asked for, and those this delivery stored. */
+/** What a queued task did: how many previews this delivery stored. */
 export interface ProcessTaskResult {
-  requested: number;
   rendered: number;
 }
 
@@ -608,22 +551,16 @@ export interface ProcessorDeps {
   catalog: Catalog;
   media: MediaStore;
   storage: ResizeStorage;
-  decoders: DecoderSet; // reads the originals: one decode per task
-  engine: ImageEngine; // every pixel operation after the decode
   pipelines: PipelineRegistry;
   hooks: HookBus;
   config: ResizeConfig;
   logger: ResizeLogger;
   name: string; // the Resizer's name: part of every preview identity
-  // Where each variant is recorded (a Resizer passes its bound sink); default: nothing is recorded.
-  metrics?: ResizeMetrics;
+  metrics: Metrics;
   // Whether the files a write leaves unreferenced are deleted, on a storage with delete() (the
-  // Resizer's resolved `cleanup`); default true.
+  // Resizer's resolved `cleanup`); default false.
   cleanup?: boolean;
-  cleanupRetentionMs?: number;
 }
-
-const noMetrics = new NoopMetrics();
 
 /**
  * Renders the previews of one Resizer: inline for a caller, or for one queued task. Also fires
@@ -632,18 +569,14 @@ const noMetrics = new NoopMetrics();
 export class Processor {
   readonly #deps: ProcessorDeps;
   readonly #recorder: PreviewRecorder;
-  readonly #metrics: ResizeMetrics;
   // The resolved `cleanup`: whether the files a write leaves unreferenced are deleted.
   readonly #cleanup: boolean;
   // Whether a media store that dropped the dimension backfill was warned about.
   #warnedBackfill = false;
-  // Whether a check of what the store kept that failed was logged.
-  #warnedKeptCheck = false;
 
   constructor(deps: ProcessorDeps) {
     this.#deps = deps;
-    this.#metrics = deps.metrics ?? noMetrics;
-    this.#cleanup = deps.cleanup ?? true;
+    this.#cleanup = deps.cleanup ?? false;
     this.#recorder = new PreviewRecorder({
       media: deps.media,
       logger: deps.logger,
@@ -656,12 +589,11 @@ export class Processor {
     pipeline: string,
     variants: readonly CompiledVariant[],
   ): Promise<InlineRenderResult> {
-    const { media: mediaStore, name, pipelines, storage } = this.#deps;
+    const { media: mediaStore, storage } = this.#deps;
     const mediaId = requireMediaId(media);
     if (media.original?.storageRef == null) {
       throw new ResizeNoOriginalError(mediaId);
     }
-    requirePipeline(pipelines, name, pipeline);
     const pending = await this.#renderPending({
       media,
       mediaId,
@@ -670,7 +602,7 @@ export class Processor {
       mode: 'inline',
     });
     const fresh =
-      this.#cleanup && hasDelete(storage) && pending.candidates.length > 0
+      this.#cleanup && hasDelete(storage) && pending.refused.length > 0
         ? await Promise.try(() => mediaStore.loadMedia(mediaId)).catch(
             (err: unknown) => {
               logNeverThrow(
@@ -697,6 +629,7 @@ export class Processor {
 
   /** Atomically advance the generation and remove this resizer's stored profile previews. */
   async invalidate(opts: InvalidateOpts): Promise<StorageRef[]> {
+    checkMediaId(opts.mediaId, 'invalidate');
     const result = await this.#deps.media.invalidatePreviews({
       mediaId: opts.mediaId,
       resizer: this.#deps.name,
@@ -709,20 +642,15 @@ export class Processor {
   }
 
   #deleteAfter(): Date {
-    const retention =
-      this.#deps.cleanupRetentionMs ??
-      this.#deps.config.cleanupRetentionMs ??
-      86_400_000;
-    if (!Number.isSafeInteger(retention) || retention < 0) {
-      throw new ResizeSetupError(
-        'resize: cleanupRetentionMs must be a non-negative safe integer',
-        { code: 'RESIZE_CONFIG_INVALID' },
-      );
-    }
-    return new Date(Date.now() + retention);
+    return cleanupDeadline(this.#retentionMs());
+  }
+
+  #retentionMs(): number {
+    return this.#deps.config.cleanupRetentionMs ?? 86_400_000;
   }
 
   async drainCleanup(opts: { mediaId: string; now?: Date; limit?: number }) {
+    checkMediaId(opts.mediaId, 'drainCleanup');
     return drainDeferredCleanup({
       ...opts,
       media: this.#deps.media,
@@ -733,34 +661,38 @@ export class Processor {
 
   /** Explicit security revocation: fence in-flight renders, then delete the removed URLs now. */
   async revoke(opts: { mediaId: string; pipeline?: string }) {
+    checkMediaId(opts.mediaId, 'revoke');
     const { media, storage, name } = this.#deps;
     if (!hasDelete(storage)) {
       throw new ResizeSetupError(
         'resize: revocation needs storage.delete(ref)',
-        { code: 'RESIZE_STORAGE_DELETE_MISSING' },
+        { code: 'RESIZE_STORAGE_DELETE_MISSING', retryable: false },
       );
     }
     requireCleanupStore(media);
     const result = await media.invalidatePreviews({
       ...opts,
       resizer: name,
-      cleanup: { notBefore: new Date() },
+      cleanup: { notBefore: cleanupDeadline(0) },
       revoke: true,
     });
-    const deleted = await this.drainCleanup({
+    const deleted = await drainDeferredCleanup({
+      media,
+      storage,
+      resizer: name,
       mediaId: opts.mediaId,
+      pipeline: opts.pipeline,
       limit: Number.MAX_SAFE_INTEGER,
     });
     return { ...deleted, status: result.status };
   }
 
   /**
-   * One queued task: the core, then a check that the store kept what this delivery wrote and that
-   * every requested identity is stored fresh. The worker loop (src/consumer.ts) runs it through the
-   * worker; it SUCCEEDS by returning and FAILS by throwing (which engages the queue's retry →
-   * dead-letter). It takes no locks: the lease keeps the task to one worker at a time, and the media
-   * store keeps one row per preview identity. It resolves how many variants the task asked for and
-   * how many this delivery stored.
+   * One queued task: the core, then a check that every requested identity is stored fresh. The
+   * worker loop (src/consumer.ts) runs it through the worker; it SUCCEEDS by returning and FAILS by
+   * throwing (which engages the queue's retry → dead-letter). It takes no locks: the lease keeps
+   * the task to one worker at a time, and the media store keeps one row per preview identity. It
+   * resolves how many previews this delivery stored.
    */
   async processTask(
     task: LeasedTask,
@@ -772,19 +704,16 @@ export class Processor {
   ): Promise<ProcessTaskResult> {
     const { catalog, logger, media: mediaStore, name } = this.#deps;
 
-    // Load the media doc. A deleted media row is a logged no-op success (the queue completes it),
-    // but a live row whose persisted original is absent/malformed is a terminal media error. In
-    // particular, `{ original: {} }` must not reach storage.download: it has no usable locator and
-    // retrying it cannot make the source appear.
+    // A deleted media row is a logged no-op success: the queue completes the task.
     const media = await mediaStore.loadMedia(task.mediaId);
     if (!media) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} missing (no doc) — no-op complete`,
+        undefined,
+        'info',
       );
-      return { requested: task.previews.length, rendered: 0 };
-    }
-    if (media.original?.storageRef == null) {
-      throw new ResizeNoOriginalError(task.mediaId);
+      return { rendered: 0 };
     }
     const scope: PreviewScope = { resizer: name, pipeline: task.pipeline };
     const generation = generationOf(media, scope);
@@ -793,8 +722,13 @@ export class Processor {
       scope,
       task.previews,
     );
+    // The original was replaced or removed since: a dead task would hold back the next one.
     if (requested.length === 0 && task.previews.length > 0) {
-      return { requested: task.previews.length, rendered: 0 };
+      return { rendered: 0 };
+    }
+    // Still the original the task asks for, but without a usable locator: a retry cannot help.
+    if (media.original?.storageRef == null) {
+      throw new ResizeNoOriginalError(task.mediaId);
     }
     // The original as the render finds it, taken now: a store's cached document can change under
     // this task, in place too, and would then look the same as its reload.
@@ -808,7 +742,6 @@ export class Processor {
       stop: opts.stop,
       detached: opts.detached,
       mode: 'task',
-      taskId: task.taskId,
     }).catch(async (err: unknown) => {
       // A final failure says nothing about an original that replaced the one it came from: the next
       // delivery renders the new one. Only a final failure pays for this read, and a reload that
@@ -822,19 +755,13 @@ export class Processor {
         throw err;
       }
       const missing = requested.map((v) => catalog.identity(scope, v));
-      throw new ResizeGenerateError({
-        mediaId: task.mediaId,
-        failed: missing.length,
-        requested: missing.length,
-        missing,
-        message: `resize worker: task for media ${task.mediaId} is incomplete (its original was replaced while it ran); missing ${missing.join(', ')} — failing for retry/dead-letter`,
-        code: 'RESIZE_WORKER_INCOMPLETE',
-        cause: err,
-      });
+      throw new ResizeError(
+        `resize worker: task for media ${task.mediaId} is incomplete (its original was replaced while it ran); missing ${missing.join(', ')} — failing for retry/dead-letter`,
+        { code: 'RESIZE_WORKER_INCOMPLETE', cause: err },
+      );
     });
     const {
       generated,
-      written,
       failures,
       finalFailures,
       originDims,
@@ -842,13 +769,31 @@ export class Processor {
       backfilled,
     } = pending;
 
+    // The write stored the whole request, so there is nothing to read back. With a measured size it
+    // is read: the store may have kept a size the host wrote.
+    if (
+      pending.commitStatus === 'committed' &&
+      generated.length === requested.length &&
+      !backfilled
+    ) {
+      await this.#afterPersist(
+        task.mediaId,
+        'resize worker',
+        pending,
+        undefined,
+        opts.detached,
+      );
+      if (mismatch) {
+        throw mismatch;
+      }
+      return { rendered: generated.length };
+    }
+
     // A queued task is complete only when every requested identity is now persisted fresh. Re-read
     // once so the rows of a concurrent worker running the same task (after an expired lease) count:
-    // a variant that failed here may be stored there. Our own generated rows are included too:
-    // the persist returned successfully before #renderPending returned. A row of the identity with
-    // other signatures (another worker's, made with other settings) does not count, so the task
-    // fails and its retry replaces that row. The cleanup deletes after this read, and keeps every
-    // file when it fails.
+    // a variant that failed here may be stored there. A row of the identity with other signatures
+    // (another worker's, made with other settings) does not count, so the task fails and its retry
+    // replaces that row. The cleanup deletes after this read, and keeps every file when it fails.
     let refreshed: MediaLike | null;
     try {
       refreshed = await mediaStore.loadMedia(task.mediaId);
@@ -870,10 +815,13 @@ export class Processor {
       opts.detached,
     );
     if (!refreshed) {
-      logger.info(
+      logNeverThrow(
+        logger,
         `resize worker: media ${task.mediaId} was deleted while processing — no-op complete`,
+        undefined,
+        'info',
       );
-      return { requested: requested.length, rendered: 0 };
+      return { rendered: 0 };
     }
     // A competing writer can win just one identity and fence our entire batch.
     // Only a change of source or generation makes the remaining demand obsolete.
@@ -881,7 +829,7 @@ export class Processor {
       held.sourceRevision !== refreshed.original?.sourceRevision ||
       generation !== generationOf(refreshed, scope)
     ) {
-      return { requested: requested.length, rendered: 0 };
+      return { rendered: 0 };
     }
     if (
       backfilled &&
@@ -889,25 +837,11 @@ export class Processor {
       !this.#warnedBackfill
     ) {
       this.#warnedBackfill = true;
-      logger.warn(
+      logNeverThrow(
+        logger,
         `resize worker: the media store did not record the original's dimensions of media ${task.mediaId} — a MediaStore must save backfillDims in commit`,
-      );
-    }
-    // The coverage below counts this worker's own rows, so it cannot see a store that lost a field
-    // of them. Rows are compared with what was written, not with the current settings: a settings
-    // change or a swapped original is staleness, and must not raise this.
-    const notKept = this.#checkKept(task, written, refreshed);
-    if (notKept.length > 0) {
-      const fields = [...new Set(notKept.flatMap((row) => row.fields))].join(
-        ', ',
-      );
-      const rows = notKept
-        .map((row) => `${row.identity} (${row.fields.join(', ')})`)
-        .join('; ');
-      // The fields come before the row list: a dead line cuts the error's text at 1000 characters.
-      throw new ResizeSetupError(
-        `resize worker: the media store did not keep ${fields} of ${notKept.length} preview row(s) of media ${task.mediaId}, so reads may render them again and again — a MediaStore must store and return storageRef, origin, encodeSig, sizeKey, format, contentType, resizer and pipeline as given: ${rows}`,
-        { code: 'RESIZE_MEDIA_ROW_NOT_KEPT', retryable: false },
+        undefined,
+        'warn',
       );
     }
     const covered = catalog.freshIdentities(
@@ -943,49 +877,20 @@ export class Processor {
         failed.length > 1
           ? ` (${failed.length} variants failed, the first is the cause)`
           : '';
-      throw new ResizeGenerateError({
-        mediaId: task.mediaId,
-        failed: Math.max(failures.size, missing.length),
-        requested: requested.length,
-        missing: missingIdentities,
-        message: `resize worker: task for media ${task.mediaId} is incomplete${counted}; missing ${missingIdentities.join(', ')} — failing for retry/dead-letter`,
-        code: 'RESIZE_WORKER_INCOMPLETE',
-        retryable: !allFinal,
-        cause: failed[0],
-      });
+      throw new ResizeError(
+        `resize worker: task for media ${task.mediaId} is incomplete${counted}; missing ${missingIdentities.join(', ')} — failing for retry/dead-letter`,
+        {
+          code: 'RESIZE_WORKER_INCOMPLETE',
+          retryable: !allFinal,
+          cause: failed[0],
+        },
+      );
     }
     // Preserve compatible work before reporting an identity that has no local recipe.
     if (mismatch) {
       throw mismatch;
     }
-    return { requested: requested.length, rendered: generated.length };
-  }
-
-  /**
-   * What the store did not keep of the rows this delivery wrote. A check that cannot
-   * read what came back must not fail the task, which then keeps its result.
-   */
-  #checkKept(
-    task: LeasedTask,
-    written: Preview[],
-    refreshed: MediaLike,
-  ): RowNotKept[] {
-    const { logger } = this.#deps;
-    try {
-      const { previews } = refreshed;
-      return rowsNotKept(written, previews);
-    } catch (err) {
-      if (!this.#warnedKeptCheck) {
-        this.#warnedKeptCheck = true;
-        logNeverThrow(
-          logger,
-          `resize worker: could not check what the media store kept of media ${task.mediaId}; the task keeps its result`,
-          err,
-          'warn',
-        );
-      }
-      return [];
-    }
+    return { rendered: generated.length };
   }
 
   /**
@@ -1006,30 +911,25 @@ export class Processor {
 
   /**
    * After the fresh read that follows a persist (`fresh`: the media, null when it is gone, undefined
-   * when the read failed): delete the candidates that no row and not the original names
-   * (src/cleanup.ts), then fire onPreviewReplaced over the removed rows. No delete starts once `detached` (the task's stop
-   * deadline; inline ensure has none) has aborted.
+   * when the read failed): delete the refused files that no row and not the original names
+   * (src/cleanup.ts), then fire onPreviewReplaced over the removed and the refused rows. No delete
+   * starts once `detached` (the task's stop deadline; inline ensure has none) has aborted.
    */
   async #afterPersist(
     mediaId: string,
     who: string,
-    pending: Pick<RenderPendingResult, 'candidates' | 'removed'>,
+    pending: Pick<RenderPendingResult, 'refused' | 'removed'>,
     fresh: MediaLike | null | undefined,
     detached?: AbortSignal,
   ): Promise<void> {
     const { hooks, logger, storage } = this.#deps;
-    const deferred = new Set(
-      pending.removed.flatMap((row) => readableRef(row).map(refKey)),
-    );
     await deleteUnreferenced({
       storage,
       logger,
       enabled: this.#cleanup,
       who,
       mediaId,
-      candidates: pending.candidates.filter(
-        (ref) => !deferred.has(refKey(ref)),
-      ),
+      candidates: pending.refused.flatMap(readableRef),
       fresh,
       detached,
     });
@@ -1037,8 +937,7 @@ export class Processor {
       this.#deps.media.pendingCleanup &&
       this.#cleanup &&
       pending.removed.length > 0 &&
-      (this.#deps.cleanupRetentionMs ??
-        this.#deps.config.cleanupRetentionMs) === 0 &&
+      this.#retentionMs() === 0 &&
       !detached?.aborted
     ) {
       try {
@@ -1054,8 +953,8 @@ export class Processor {
         );
       }
     }
-    for (const row of pending.removed) {
-      await hooks.runObservers('onPreviewReplaced', row);
+    for (const row of [...pending.removed, ...pending.refused]) {
+      await hooks.runObservers('onPreviewReplaced', row, { mediaId });
     }
   }
 
@@ -1069,15 +968,13 @@ export class Processor {
       stop,
       detached,
       mode,
-      taskId,
     } = args;
     const {
       catalog,
       config,
-      decoders,
-      engine,
       hooks,
       logger,
+      metrics,
       name,
       pipelines,
       storage,
@@ -1091,8 +988,7 @@ export class Processor {
 
     let generated: Preview[] = [];
     let removed: Preview[] = [];
-    let candidates: StorageRef[] = [];
-    let written: Preview[] = [];
+    let refused: Preview[] = [];
     let commitStatus: RenderPendingResult['commitStatus'] = 'committed';
     let measuredFresh: ReadonlyMap<string, Preview> | undefined;
     const failures = new Map<string, unknown>();
@@ -1101,9 +997,8 @@ export class Processor {
       commitStatus,
       measuredFresh,
       generated,
-      written: [],
       removed: [],
-      candidates: [],
+      refused: [],
       failures,
       finalFailures,
     });
@@ -1127,54 +1022,27 @@ export class Processor {
       previews: media.previews,
       resizeGenerations: { ...media.resizeGenerations },
     };
-    const scopeAtStart = { resizer: name, pipeline: pipelineName };
-    const expectation = writeExpectation(
-      { ...atStart, original },
-      scopeAtStart,
-    );
-    const generation = generationOf(atStart, scopeAtStart);
+    const scope: PreviewScope = { resizer: name, pipeline: pipelineName };
+    const expectation = writeExpectation({ ...atStart, original }, scope);
+    const generation = generationOf(atStart, scope);
 
     // The fresh stored identities are done (the DB check that makes re-runs idempotent); a stale
     // one renders again. Stored previews keep their own scope, so another pipeline's rendering
     // never counts as done here. Without stored dimensions no row is proven fresh yet: the
     // measured original decides below.
-    const scope: PreviewScope = { resizer: name, pipeline: pipelineName };
     const freshAtLoad = catalog.freshIdentities(atStart, scope);
     const notFresh = requested.filter(
       (v) => !freshAtLoad.has(catalog.identity(scope, v)),
     );
-    // One variant on the metrics sink: its time, its outcome, and the bytes it uploaded.
-    const metrics = this.#metrics;
-    const recordVariant = (
-      identity: string,
-      format: string,
-      ms: number,
-      outcome: 'stored' | 'failed',
-      extra: { code?: string; bytes?: number } = {},
-    ): void => {
-      metrics.timing(
-        'resize.variant',
+    const recordFailed = (plan: VariantPlan, ms: number, error?: unknown) =>
+      metrics.variantFailed({
+        identity: plan.identity,
+        mediaId,
+        pipeline: pipelineName,
+        format: plan.variant.format,
         ms,
-        {
-          pipeline: pipelineName,
-          format,
-          mode,
-          outcome,
-          ...(extra.code === undefined ? {} : { code: extra.code }),
-        },
-        {
-          mediaId,
-          identity,
-          ...(taskId === undefined ? {} : { taskId }),
-        },
-      );
-      if (extra.bytes !== undefined) {
-        metrics.count('resize.variant.bytes', extra.bytes, {
-          pipeline: pipelineName,
-          format,
-        });
-      }
-    };
+        error,
+      });
     // Only compiled catalog variants reach this method; startup verifies their encoders.
     let pending = notFresh;
     // Everything requested is already fresh or cannot be encoded: no download.
@@ -1183,7 +1051,7 @@ export class Processor {
     }
 
     let source: LoadedSource | undefined = await loadSource(
-      { storage, decoders, limits, logger, who },
+      { storage, limits, logger, who },
       original,
       mediaId,
     );
@@ -1205,61 +1073,223 @@ export class Processor {
       mediaDims,
       signed.sourceRevision,
     );
+    // Nothing to render, but the dimensions are recorded, so the next read proves the rows
+    // fresh without this download.
+    const measuredOnly = async (): Promise<RenderPendingResult> => {
+      if (backfillDims) {
+        const recorded = await this.#recorder.record(mediaId, [], {
+          backfillDims,
+          detached,
+          expectation,
+        });
+        if (recorded.failure) {
+          throw recorded.failure.error;
+        }
+        commitStatus = recorded.status;
+      }
+      return {
+        ...nothing(),
+        originDims: mediaDims,
+        origin,
+        backfilled: !!backfillDims,
+      };
+    };
     if (stored === undefined) {
       // Measured now, before any pixel decode: the rows signed with this size are fresh after all.
-      const fresh = catalog.splitStored(atStart, scope, mediaDims).fresh;
+      const fresh = catalog.freshRows(atStart, scope, mediaDims);
       measuredFresh = fresh;
       pending = pending.filter((v) => !fresh.has(catalog.identity(scope, v)));
       if (pending.length === 0) {
-        // Nothing to render, but the dimensions are recorded, so the next read proves the rows
-        // fresh without this download.
-        if (backfillDims) {
-          const recorded = await this.#recorder.record(mediaId, [], {
-            backfillDims,
-            detached,
-            expectation,
-          });
-          if (recorded.failure) {
-            throw recorded.failure.error;
-          }
-          commitStatus = recorded.status;
-        }
-        return {
-          ...nothing(),
-          commitStatus,
-          originDims: mediaDims,
-          backfilled: !!backfillDims,
-        };
+        return await measuredOnly();
       }
     }
     // The Resizer freezes image settings, pipelines and compiled profile variants at setup.
-    const engineOptions = { limits, signal };
     const pipeline = pipelines.get(pipelineName);
     const { beforeSteps = [], steps = [] } = pipeline;
-    const rules = planRules(config, scope, pipeline, engine.animatedFormats);
+    const rules = planRules(config, scope, pipeline);
     let plans = planVariants(info, pending, rules);
 
-    // Pixel-based beforeSteps need a stable input scale across request subsets and cache hits.
-    // Only the decode box uses the whole pipeline. Render just the missing variants.
-    const decodePlans =
-      info.vector && beforeSteps.length > 0
-        ? planVariants(info, catalog.forDecode(pipelineName), rules)
-        : plans;
-    let raster: Raster | undefined = await decodeSource(
-      source,
-      decodeBox(info, decodePlans, { atLeastOwnSize: beforeSteps.length > 0 }),
-      {
-        limits,
-        signal,
-        source: info,
-        frames: framesToDecode(plans),
-      },
-      mediaId,
-    );
-    // The encoded original is not read again: drop it before the pixel work.
-    source = undefined;
+    // An enlarged drawing is not the small one with more pixels: a stroke may not scale, and a heavy
+    // filter may not finish in time. So the outputs up to a vector's own size have a raster of their
+    // own, whatever the other profiles enlarge. The beforeSteps run once, on one raster for all.
+    const splits = info.vector === true && beforeSteps.length === 0;
+    const enlarged = ({ size }: VariantPlan) =>
+      splits &&
+      (size.width > Math.max(1, Math.round(info.width)) ||
+        size.height > Math.max(1, Math.round(info.height)));
 
-    if (beforeSteps.length > 0) {
+    // The raw pixels a preview made from a decode of `box` holds, and the most it may hold.
+    const memoryLimit = limits.previewMemoryBytes ?? Number.POSITIVE_INFINITY;
+    const memoryIn = (plan: VariantPlan, box: DecodeBox) =>
+      previewMemory(plan, box, steps.length > 0);
+    const boxOf = (
+      from: SourceInfo,
+      sharing: readonly VariantPlan[],
+      atLeastOwnSize: boolean,
+    ) =>
+      decodeBox(from, sharing, {
+        atLeastOwnSize,
+        pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
+      });
+    // Every sampling pass must be stable across request subsets and cache hits. So the box comes
+    // from all the profiles of the pipeline, apart from those that are over the memory limit.
+    // Raster beforeSteps see the full source. Size their reduction from the step
+    // result, since a crop can change which profile needs the largest scale.
+    const pipelineBox = (
+      from: SourceInfo,
+      atLeastOwnSize: boolean,
+      memoryOf: (plan: VariantPlan) => number,
+      ofEnlarged = false,
+    ) =>
+      boxOf(
+        from,
+        planVariants(from, catalog.forDecode(pipelineName), rules).filter(
+          (plan) =>
+            enlarged(plan) === ofEnlarged && memoryOf(plan) <= memoryLimit,
+        ),
+        atLeastOwnSize,
+      );
+    const variantFailed = (
+      plan: VariantPlan,
+      err: unknown,
+      started: number,
+    ) => {
+      // One bad variant must not fail the whole task; the caller decides what the failures mean.
+      // A media error that a step threw does not know its media: add it.
+      const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
+      // A warning: the task may still succeed, and a task's `error` line is its dead line. An
+      // inline caller receives per-variant failures.
+      logNeverThrow(
+        logger,
+        `${who}: variant ${plan.identity} failed for media ${mediaId}`,
+        failure,
+        'warn',
+      );
+      failures.set(plan.identity, failure);
+      if (notRetryable(failure)) {
+        finalFailures.add(plan.identity);
+      }
+      recordFailed(plan, performance.now() - started, failure);
+    };
+    /** Fails each pending variant that needs more raw pixels than the limit, and plans the rest. */
+    const refuseOverLimit = (
+      from: SourceInfo,
+      memoryOf: (plan: VariantPlan) => number,
+    ) => {
+      const started = performance.now();
+      plans = planVariants(from, pending, rules).filter((plan) => {
+        const needed = memoryOf(plan);
+        if (needed <= memoryLimit) {
+          return true;
+        }
+        const error = new ResizeMediaError(
+          `resize: preview ${plan.identity} needs ${needed} bytes of raw pixels (source ${from.width}×${from.height}, frames ${plan.size.frames ?? 1}), over limits.previewMemoryBytes (${memoryLimit}) for media ${mediaId}`,
+          { mediaId, code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
+        );
+        variantFailed(plan, error, started);
+        return false;
+      });
+      pending = plans.map(({ variant }) => variant);
+    };
+    const hasBeforeSteps = beforeSteps.length > 0;
+    // Resampling a GIF stack in the decoder can change the first frame when more
+    // pages are requested. Let renderSize resize each budgeted frame separately.
+    const wholeSource =
+      !info.vector && (hasBeforeSteps || (rules.animate && info.animated))
+        ? { width: info.width, height: info.height }
+        : undefined;
+    const decodeMemory = (plan: VariantPlan, box: DecodeBox) => {
+      if (memoryLimit === Number.POSITIVE_INFINITY) {
+        return 0;
+      }
+      const decoded = decoder.rasterSize(box, info, limits);
+      // The beforeSteps hold a second copy, and decide the size the previews are made from.
+      return hasBeforeSteps
+        ? RAW_PIXEL_BYTES * 2 * decoded.width * decoded.height
+        : memoryIn(plan, decoded);
+    };
+    const ownBox = (plan: VariantPlan) =>
+      wholeSource ?? boxOf(info, [plan], hasBeforeSteps);
+    const ownMemory = (plan: VariantPlan) => decodeMemory(plan, ownBox(plan));
+    refuseOverLimit(info, ownMemory);
+    if (pending.length === 0) {
+      return await measuredOnly();
+    }
+    // The outputs that share one decode. Within the memory limit that is every output of a kind.
+    // Otherwise a preview that does not fit beside the shared raster has a decode of its own, and a
+    // still does not wait beside the frames of an animation.
+    let passes: { box: DecodeBox; plans: VariantPlan[] }[] = [];
+    for (const kind of [false, true]) {
+      const members = plans.filter((plan) => enlarged(plan) === kind);
+      if (members.length === 0) {
+        continue;
+      }
+      const shared =
+        wholeSource ?? pipelineBox(info, hasBeforeSteps, ownMemory, kind);
+      const groups = new Map<
+        string,
+        { box: DecodeBox; plans: VariantPlan[] }
+      >();
+      for (const plan of members) {
+        const box =
+          decodeMemory(plan, shared) <= memoryLimit ? shared : ownBox(plan);
+        const frames =
+          memoryLimit === Number.POSITIVE_INFINITY ? 0 : plan.size.frames;
+        const key = `${box.width}x${box.height}x${frames ?? 1}`;
+        const group = groups.get(key);
+        if (group) {
+          group.plans.push(plan);
+        } else {
+          groups.set(key, { box, plans: [plan] });
+        }
+      }
+      passes.push(...groups.values());
+    }
+    const decode = (
+      loaded: LoadedSource,
+      pass: { box: DecodeBox; plans: readonly VariantPlan[] },
+    ) =>
+      decodeSource(
+        loaded,
+        pass.box,
+        {
+          limits,
+          signal,
+          source: info,
+          frames: framesToDecode(pass.plans),
+        },
+        mediaId,
+      );
+    let raster: Raster | undefined;
+    while (!raster) {
+      const started = performance.now();
+      try {
+        raster = await decode(source, passes[0]);
+      } catch (err) {
+        // The memory limit splits the outputs by the request, so each decode fails for itself. A
+        // stopped decode did not fail: the task goes back to the queue.
+        if (
+          (passes.length < 2 && failures.size === 0) ||
+          memoryLimit === Number.POSITIVE_INFINITY ||
+          (signal?.aborted && !notRetryable(err))
+        ) {
+          throw err;
+        }
+        for (const plan of passes[0].plans) {
+          variantFailed(plan, err, started);
+        }
+        passes = passes.slice(1);
+        if (passes.length === 0) {
+          return await measuredOnly();
+        }
+      }
+    }
+    if (passes.length < 2) {
+      // The encoded original is not read again: drop it before the pixel work.
+      source = undefined;
+    }
+
+    if (hasBeforeSteps) {
       const rendered = {
         width: raster.info.width,
         height: raster.info.height,
@@ -1284,7 +1314,7 @@ export class Processor {
         );
       }
       // A step that changed the size made a new image. A vector's decoded pixels may be denser
-      // because of a sibling profile: plan from the result's natural size, not that decode density.
+      // because of a sibling profile: plan from the result's natural size, not that decode size.
       let planned = info;
       if (width !== rendered.width || height !== rendered.height) {
         planned = {
@@ -1298,30 +1328,34 @@ export class Processor {
         };
         plans = planVariants(planned, pending, rules);
       }
-      // An intermediate resize to the requested subset would reintroduce batch-dependent
-      // sampling for vectors. Resize those directly from the shared step result.
-      if (!info.vector) {
-        raster = await reduceToBox(
-          raster,
-          decodeBox(planned, plans, { atLeastOwnSize: false }),
-          engine,
-          engineOptions,
+      // Vectors already use the pipeline's raster size. Keep their full step result.
+      const alone = (plan: VariantPlan) =>
+        memoryIn(
+          plan,
+          info.vector ? { width, height } : boxOf(planned, [plan], false),
         );
+      const box = info.vector
+        ? { width, height }
+        : pipelineBox(planned, false, alone);
+      refuseOverLimit(planned, (plan) =>
+        Math.max(alone(plan), memoryIn(plan, box)),
+      );
+      if (pending.length === 0) {
+        return await measuredOnly();
       }
+      if (!info.vector) {
+        raster = await reduceToBox(raster, box, limits);
+      }
+      // The beforeSteps run once, so there is one raster for all.
+      passes = [{ box, plans }];
     }
 
-    // From here only `sized` holds the raster; it is cleared once the variants are done, so the
-    // persist and the observers below do not keep the pixels alive.
-    const sized = new SizedRasters(raster, plans, engine, engineOptions);
-    raster = undefined;
     const encodeOptions = {
       steps,
       encode: config.encode,
       limits,
-      engine,
       media,
       source: info,
-      signal,
       stop,
     };
     // Each variant's stored row, by plan; read back in request order after the pool.
@@ -1330,10 +1364,13 @@ export class Processor {
     // shared by the formats of that size) through its encode to the end of its upload. It is
     // recorded once the persist says what became of the row.
     const durations = new Map<VariantPlan, number>();
-    const renderVariant = async (plan: VariantPlan): Promise<void> => {
+    const renderVariant = async (
+      sized: SizedRasters,
+      plan: VariantPlan,
+    ): Promise<void> => {
       const started = performance.now();
       try {
-        let encoded: EncodedVariant;
+        let encoded: EncodedImage;
         try {
           encoded = await encodeVariant(
             await sized.get(plan.size),
@@ -1365,45 +1402,63 @@ export class Processor {
         durations.set(plan, performance.now() - started);
         rows.set(plan, previewRow(plan, encoded, ref, { scope, origin }));
       } catch (err) {
-        // One bad variant must not fail the whole task; the caller decides what the failures mean.
-        // A media error from the pixel work (an SVG output) does not know its media: add it.
-        const failure = lacksMediaId(err) ? withMediaId(err, mediaId) : err;
-        // A warning: the task may still succeed, and a task's `error` line is its dead line. An
-        // inline caller receives per-variant failures.
-        logNeverThrow(
-          logger,
-          `${who}: variant ${plan.identity} failed for media ${mediaId}`,
-          failure,
-          'warn',
-        );
-        failures.set(plan.identity, failure);
-        if (notRetryable(failure)) {
-          finalFailures.add(plan.identity);
-        }
-        recordVariant(
-          plan.identity,
-          plan.variant.format,
-          performance.now() - started,
-          'failed',
-          errorCodeLabel(failure),
-        );
+        variantFailed(plan, err, started);
       }
     };
 
     // Bounded pool over the variants (NOT unbounded Promise.all), each size's variants together,
     // so at most `concurrency` sized rasters are held at once; between variants stop launching new
     // ones if the lease was lost (best-effort — correctness holds via the fencing token).
-    await runRenderPlans(
-      groupBySize(plans),
-      {
-        concurrency: config.concurrency,
-        pixelBudget: Math.min(limits.sourcePixels, limits.inputPixels),
-        steps: steps.length > 0,
-        signal,
-      },
-      renderVariant,
-    );
-    sized.clear();
+    const renderPass = async (
+      pass: readonly VariantPlan[],
+      sized: SizedRasters,
+    ): Promise<void> => {
+      await runRenderPlans(
+        groupBySize(pass),
+        {
+          concurrency: config.concurrency,
+          // The decoded pixels stay in memory beside the previews.
+          pixelBudget: Math.min(
+            limits.sourcePixels,
+            limits.inputPixels,
+            memoryLimit / RAW_PIXEL_BYTES - sized.sourcePixels,
+          ),
+          steps: steps.length > 0,
+          signal,
+        },
+        (plan) => renderVariant(sized, plan),
+      );
+      sized.clear();
+    };
+    // Only the SizedRasters holds the raster. It is cleared once its variants are done, so the next
+    // pass, the persist and the observers below do not keep the pixels alive.
+    const sizedOf = (pass: readonly VariantPlan[], pixels: Raster) =>
+      new SizedRasters(pixels, pass, limits);
+    const [first, ...others] = passes;
+    const sized = sizedOf(first.plans, raster);
+    raster = undefined;
+    await renderPass(first.plans, sized);
+    for (const pass of others) {
+      if (!source || signal?.aborted) {
+        break;
+      }
+      const started = performance.now();
+      let next: SizedRasters | undefined;
+      try {
+        next = sizedOf(pass.plans, await decode(source, pass));
+      } catch (err) {
+        // What is rendered stays: report only the outputs of this decode as failed.
+        for (const plan of pass.plans) {
+          variantFailed(plan, err, started);
+        }
+      }
+      if (pass === others.at(-1)) {
+        source = undefined;
+      }
+      if (next) {
+        await renderPass(pass.plans, next);
+      }
+    }
     // The rows in request order, whatever order the pool finished them in.
     const rendered = plans.flatMap((plan) => {
       const row = rows.get(plan);
@@ -1427,13 +1482,7 @@ export class Processor {
       });
       if (recorded.failure) {
         for (const { plan } of rendered) {
-          recordVariant(
-            plan.identity,
-            plan.variant.format,
-            durations.get(plan) ?? 0,
-            'failed',
-            errorCodeLabel(recorded.failure.error),
-          );
+          recordFailed(plan, durations.get(plan) ?? 0, recorded.failure.error);
         }
         throw recorded.failure.error;
       }
@@ -1443,27 +1492,23 @@ export class Processor {
         generated.map((row) => catalog.identity(scope, row)),
       );
       for (const { plan, row } of rendered) {
-        recordVariant(
-          plan.identity,
-          plan.variant.format,
-          durations.get(plan) ?? 0,
-          kept.has(plan.identity) ? 'stored' : 'failed',
-          kept.has(plan.identity) ? { bytes: row.bytes } : {},
-        );
+        if (kept.has(plan.identity)) {
+          metrics.variantStored(row.bytes ?? 0);
+        } else {
+          recordFailed(plan, durations.get(plan) ?? 0);
+        }
       }
       const held = new Set([...generated, original].map(describeRef));
       removed = recorded.removed.filter((row) => !held.has(describeRef(row)));
-      written = generated.map(writtenRow);
-      candidates = [
-        ...removed.flatMap(readableRef),
-        ...rendered.flatMap(({ row, plan }) =>
-          kept.has(plan.identity) || held.has(describeRef(row))
-            ? []
-            : readableRef(row),
-        ),
-      ];
+      // A committed write stored every row; a refused one stored none. The original's own file is
+      // never a candidate, whatever ref a storage returns for a preview.
+      if (commitStatus !== 'committed') {
+        refused = rendered.flatMap(({ row }) =>
+          held.has(describeRef(row)) ? [] : row,
+        );
+      }
       for (const preview of generated) {
-        await hooks.runObservers('onPreviewGenerated', preview);
+        await hooks.runObservers('onPreviewGenerated', preview, { mediaId });
       }
     }
 
@@ -1471,9 +1516,8 @@ export class Processor {
       generated,
       commitStatus,
       measuredFresh,
-      written,
       removed,
-      candidates,
+      refused,
       failures,
       finalFailures,
       originDims: mediaDims,

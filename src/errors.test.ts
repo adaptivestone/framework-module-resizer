@@ -3,7 +3,6 @@ import { describe, test } from 'node:test';
 import {
   ResizeConfigError,
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeNoOriginalError,
   ResizeOriginalError,
@@ -131,48 +130,6 @@ describe('ResizeNoOriginalError', () => {
   });
 });
 
-describe('ResizeGenerateError', () => {
-  test('is instanceof Error and carries failed/requested counts', () => {
-    const err = new ResizeGenerateError({
-      mediaId: 'm2',
-      failed: 3,
-      requested: 3,
-    });
-    assert.ok(err instanceof ResizeGenerateError);
-    assert.equal(err.name, 'ResizeGenerateError');
-    assert.equal(err.mediaId, 'm2');
-    assert.equal(err.failed, 3);
-    assert.equal(err.requested, 3);
-    assert.match(err.message, /0 previews/);
-    assert.match(err.message, /3/);
-  });
-
-  test('extends ResizeError with a default code', () => {
-    const err = new ResizeGenerateError({
-      mediaId: 'm2',
-      failed: 1,
-      requested: 1,
-    });
-    assert.ok(err instanceof ResizeError);
-    assert.equal(err.code, 'RESIZE_GENERATE_FAILED');
-  });
-
-  test('the worker may override message + code (retry/dead-letter wording)', () => {
-    // The queued worker hits the same condition but needs its own operational wording.
-    const err = new ResizeGenerateError({
-      mediaId: 'm3',
-      failed: 2,
-      requested: 4,
-      message: 'resize worker: … failing for retry/dead-letter',
-      code: 'RESIZE_WORKER_ALL_VARIANTS_FAILED',
-    });
-    assert.match(err.message, /failing for retry\/dead-letter/);
-    assert.equal(err.code, 'RESIZE_WORKER_ALL_VARIANTS_FAILED');
-    assert.equal(err.requested, 4);
-    assert.ok(err instanceof ResizeGenerateError);
-  });
-});
-
 describe('ResizeError.retryable', () => {
   test('defaults to true and follows the option bag', () => {
     assert.equal(new ResizeError('m').retryable, true);
@@ -190,11 +147,6 @@ describe('ResizeError.retryable', () => {
         Ctor.name,
       );
     }
-    assert.equal(
-      new ResizeGenerateError({ mediaId: 'm', failed: 1, requested: 1 })
-        .retryable,
-      true,
-    );
   });
 
   test('a media without an original is never retryable', () => {
@@ -215,19 +167,6 @@ describe('ResizeError.retryable', () => {
       new ResizeConfigError('m', { retryable: true }).retryable,
       true,
     );
-  });
-
-  test('ResizeGenerateError takes its retryable from the caller', () => {
-    const generateError = (retryable?: boolean) =>
-      new ResizeGenerateError({
-        mediaId: 'm',
-        failed: 1,
-        requested: 1,
-        retryable,
-      });
-    assert.equal(generateError().retryable, true);
-    assert.equal(generateError(true).retryable, true);
-    assert.equal(generateError(false).retryable, false);
   });
 
   test('a security refusal is never retryable by default', () => {

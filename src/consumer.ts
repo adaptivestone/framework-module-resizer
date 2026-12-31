@@ -4,14 +4,13 @@
 // maxAttempts, non-retryable errors), the dead-letter cooldown, the gate lock of a queue without
 // gatesByTask, task events, and the metrics of claims and task outcomes. Backends only implement
 // the atomic TaskQueue operations. The host logger is called only through logNeverThrow, so a
-// logger that throws never stops the loop. A task's failure is logged here, whatever the metrics
-// sink is. A thrown value may be host code, so it is read only through the guarded helpers of
-// helpers/log.ts: it cannot stop the loop, and the module's own line is always one line. The stack
-// of an unexpected error follows that line as the logger prints it, so later lines are not ours. A
-// task observer is host code too: the loop waits for it up to a bound (OBSERVER_STOP_GRACE_MS).
+// logger that throws never stops the loop. A thrown value may be host code, so it is read only
+// through the guarded helpers of helpers/log.ts: it cannot stop the loop, and the module's own line
+// is always one line. The stack of an unexpected error follows that line as the logger prints it, so
+// later lines are not ours. A task observer is host code too: the loop waits for it up to a bound
+// (OBSERVER_STOP_GRACE_MS).
 import { defaultCoordination } from './config/resize.ts';
 import type { LockStore } from './contracts/locks.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type {
   ClaimedTask,
   ClaimOptions,
@@ -31,7 +30,7 @@ import {
 } from './helpers/log.ts';
 import { MAX_TIMER_MS, sleep } from './helpers/sleep.ts';
 import { gateKey } from './lockKeys.ts';
-import { errorCodeLabel } from './metrics.ts';
+import type { Metrics } from './metrics.ts';
 import { queueIo } from './queueIo.ts';
 import type { QueueTiming } from './timing.ts';
 import type { QueueTimingOptions, ResizeLogger } from './types.d.ts';
@@ -69,12 +68,6 @@ function deadReason(error: unknown, forceDead: boolean | undefined): string {
 export interface ConsumerDeps {
   tasks: TaskQueue;
   timing: QueueTiming; // the consumed queue name's complete timing (timingOf)
-  // Optional, must not throw: whether this worker runs `task` (default: every task). A task it
-  // does not accept is never handled: it goes back unprocessed for another worker (holding its
-  // gate lock, when coordinationOf gives one, as a task given back does), before the maxAttempts
-  // check, so it is never dead-lettered here, and the loop waits idlePollMs before its next claim,
-  // so a queue that holds only such tasks is not claimed in a tight loop.
-  accepts?: (task: LeasedTask) => boolean;
   // Runs one task: resolving completes it, rejecting fails it. A numeric `rendered` on the result
   // goes on the task's completed outcome. `signal` aborts on a lost lease, a timeout or the
   // shutdown; `stop` is run()'s signal, the shutdown alone; `detached` aborts at the stop deadline
@@ -86,6 +79,7 @@ export interface ConsumerDeps {
   ) => Promise<unknown>;
   // Awaited after each task's end, up to a bound (OBSERVER_STOP_GRACE_MS).
   events?: TaskEventHandler;
+  observerStopGraceMs?: number; // for tests only, default OBSERVER_STOP_GRACE_MS
   logger: ResizeLogger;
   // Optional: the Resizers this worker serves, passed to every claim, so a queue that filters
   // claims hands out only their tasks.
@@ -95,9 +89,9 @@ export interface ConsumerDeps {
   // for, and the lock store that holds its gate lock on a queue without gatesByTask. Undefined, or
   // absent: the default cooldown and no gate lock.
   coordinationOf?: (task: LeasedTask) => TaskCoordination | undefined;
-  // Optional, must not throw: the metrics sink of the task's Resizer, where its claim wait and its
-  // outcome are recorded. Undefined, or absent: nothing is recorded for the task.
-  metricsOf?: (task: LeasedTask) => ResizeMetrics | undefined;
+  // Optional, must not throw: the metrics of the task's Resizer. Undefined, or absent: nothing is
+  // recorded for the task.
+  metricsOf?: (task: LeasedTask) => Metrics | undefined;
   // Optional: the stop deadline, in ms after run()'s signal aborts. Every wait after the stop ends
   // by then, apart from a task's observers (OBSERVER_STOP_GRACE_MS): a queue call not answered is
   // left to its lease, and a handler still running is detached. Unset: no deadline.
@@ -112,13 +106,6 @@ interface ClaimStart {
   start: number;
   stop: AbortSignal;
 }
-
-// The `outcome` label of a task event on the metrics sink.
-const OUTCOMES: Record<TaskEvent, string> = {
-  completed: 'completed',
-  failed: 'failed',
-  deadLettered: 'dead',
-};
 
 // The gate lock of a task on a queue without gatesByTask. Such a queue cannot tell that a task of
 // the same Resizer, media, pipeline and queue is already active, so the Dispatcher takes a lock in
@@ -163,76 +150,40 @@ const MAX_GATE_WAIT_MS = 30_000;
 // A gate call that has not answered in time.
 const TIMED_OUT = Symbol('timed out');
 
-// How far past its deadline's monotonic twin a gate wait may last: the ~1 ms lag
-// between the timer clock and Date.now() is re-armed away, and a wall clock that stepped back (an
-// NTP correction, a VM resume) costs at most this much more, not the size of the step.
-const MAX_CLOCK_LAG_MS = 1_000;
-
-/**
- * The end of a wait, taken once and shared by every wait that must end with it: `wall` on
- * Date.now(), and its twin `mono` on performance.now().
- */
-export interface GateDeadline {
-  wall: number;
-  mono: number;
-}
-
-/** A GateDeadline `ms` from now. */
-export function gateDeadlineIn(ms: number): GateDeadline {
-  return { wall: Date.now() + ms, mono: performance.now() + ms };
+/** A deadline `ms` from now on performance.now(), taken once and shared by every wait that must end with it. */
+export function gateDeadlineIn(ms: number): number {
+  return performance.now() + ms;
 }
 
 /**
- * What is left of `deadline` in ms: until Date.now() reaches `wall`, or performance.now() reaches
- * `mono` plus MAX_CLOCK_LAG_MS, whichever comes first (may be negative).
- */
-function msLeft(deadline: GateDeadline): number {
-  return Math.min(
-    deadline.wall - Date.now(),
-    deadline.mono + MAX_CLOCK_LAG_MS - performance.now(),
-  );
-}
-
-/**
- * Resolves with TIMED_OUT once Date.now() has reached `deadline.wall`, or once performance.now()
- * has reached `deadline.mono` plus MAX_CLOCK_LAG_MS, whichever comes first (after one timer turn
- * at least, so an answer already there wins); `cancel` stops it. Timers run on another clock than
- * Date.now(), so a timer may fire a little before Date.now() gets there: it is then armed again
- * for what is left, and a wait never leaves a sliver of its deadline to the next. A wall clock that
- * stops or steps back ends the wait by the monotonic twin instead, and since every wait that shares
- * a deadline shares that twin, a step gives none of them a new budget.
- * `unref`: the timer does not keep the process alive. `cut`: it also resolves with TIMED_OUT once
- * `cut` aborts (after one timer turn when it already has, so an answer already there wins); with
- * no `deadline`, only `cut` ends it. `cancel` also stops listening to `cut`.
+ * Resolves with TIMED_OUT at `deadline`, or once `cut` aborts, after one timer turn at least, so an
+ * answer already there wins; `cancel` stops it. `unref`: the timer does not keep the process alive.
  */
 export function untilDeadline(
-  deadline: GateDeadline | undefined,
+  deadline: number | undefined,
   unref = false,
   cut?: AbortSignal,
 ): { late: Promise<typeof TIMED_OUT>; cancel: () => void } {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onCut: (() => void) | undefined;
   const late = new Promise<typeof TIMED_OUT>((resolve) => {
-    const arm = (ms: number, fire: () => void) => {
-      timer = setTimeout(fire, ms);
+    const arm = (ms: number) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), ms);
       if (unref) {
         timer.unref?.();
       }
     };
-    const untilWall = (end: GateDeadline) =>
-      arm(Math.max(1, msLeft(end)), () =>
-        msLeft(end) <= 0 ? resolve(TIMED_OUT) : untilWall(end),
-      );
     if (cut?.aborted) {
-      arm(1, () => resolve(TIMED_OUT));
+      arm(1);
       return;
     }
     if (cut) {
       onCut = () => resolve(TIMED_OUT);
       cut.addEventListener('abort', onCut, { once: true });
     }
-    if (deadline) {
-      untilWall(deadline);
+    if (deadline !== undefined) {
+      // Rounding can put the longest allowed wait just above what a timer takes.
+      arm(Math.min(MAX_TIMER_MS, Math.max(1, deadline - performance.now())));
     }
   });
   return {
@@ -279,7 +230,7 @@ const nothing = () => {};
 // long before the task ended must not take their time away, and a deploy must not wait out
 // taskTimeoutMs for them. So a stop adds at most this per loop after the running handler ends. A
 // tap past the bound keeps running beside the next task, since nothing can cancel host code.
-export const OBSERVER_STOP_GRACE_MS = 5_000;
+const OBSERVER_STOP_GRACE_MS = 5_000;
 
 /**
  * The wait after `failures` failed claims in a row. A valid idlePollMs fits a timer, but its
@@ -299,6 +250,7 @@ export class Consumer {
   readonly #deps: ConsumerDeps;
   // How long one gate call, or all the gate calls at a task's end, may take (see GateLock).
   readonly #gateWaitMs: number;
+  readonly #observerGraceMs: number;
   // The stop deadline of the run (see ConsumerDeps.stopGraceMs): it aborts stopGraceMs after the
   // stop, and never without stopGraceMs. Set at the top of run(): a Consumer runs one loop.
   #cut: AbortSignal = new AbortController().signal;
@@ -306,6 +258,7 @@ export class Consumer {
   constructor(deps: ConsumerDeps) {
     this.#deps = deps;
     this.#gateWaitMs = Math.min(deps.timing.leaseMs, MAX_GATE_WAIT_MS);
+    this.#observerGraceMs = deps.observerStopGraceMs ?? OBSERVER_STOP_GRACE_MS;
   }
 
   /**
@@ -320,7 +273,6 @@ export class Consumer {
     const {
       tasks,
       timing,
-      accepts,
       resizers,
       coordinationOf,
       metricsOf,
@@ -355,13 +307,10 @@ export class Consumer {
         // wait.
         const claimStarted = performance.now();
         try {
+          // Not cut by the stop itself: SQS can hand a task to a poll that nobody waits for, and
+          // hide it for a whole lease.
           const claimed = await this.#untilCut('claiming a task', (ioSignal) =>
-            tasks.claim(
-              queue,
-              leaseMs,
-              AbortSignal.any([signal, ioSignal]),
-              claimOptions,
-            ),
+            tasks.claim(queue, leaseMs, ioSignal, claimOptions),
           );
           if (claimed === TIMED_OUT) {
             break;
@@ -390,12 +339,7 @@ export class Consumer {
           continue;
         }
         const claimedAt = performance.now();
-        metricsOf?.(toLeasedTask(task))?.timing(
-          'resize.claim',
-          claimedAt - waitStart,
-          { queue },
-          { taskId: task.taskId },
-        );
+        metricsOf?.(toLeasedTask(task))?.claimed(claimedAt - waitStart);
         const coordination = coordinationOf?.(toLeasedTask(task));
         // A database starts the lease before its claim reply arrives. A broker may have spent
         // most of that time long polling, so the start of the call is only a lower bound. In
@@ -415,20 +359,9 @@ export class Consumer {
         }
         if (signal.aborted) {
           if (performance.now() < leaseDeadline) {
-            await this.#giveBackAtShutdown(task, coordination);
+            await this.#giveBack(task, coordination);
           }
           break;
-        }
-        // Not a task this worker runs (see ConsumerDeps.accepts): back to the queue for another.
-        if (accepts && !accepts(toLeasedTask(task))) {
-          await this.#giveBack(
-            task,
-            coordination,
-            `resize worker: task ${task.taskId} was given back: this worker does not accept it`,
-          );
-          waitStart = performance.now();
-          await sleep(idlePollMs, signal);
-          continue;
         }
         // Delivered more often than allowed (its workers kept crashing mid-task): dead, not
         // retried.
@@ -475,7 +408,7 @@ export class Consumer {
     const deadline = started + timing.leaseMs;
     try {
       const held = await queueIo(
-        Math.min(timing.leaseMs, timing.operationTimeoutMs ?? 30_000),
+        Math.min(timing.leaseMs, timing.operationTimeoutMs),
         (ioSignal) => tasks.renew(task, timing.leaseMs, { signal: ioSignal }),
         AbortSignal.any([signal, this.#cut]),
       );
@@ -590,7 +523,7 @@ export class Consumer {
             Math.max(
               1,
               Math.min(
-                timing.operationTimeoutMs ?? 30_000,
+                timing.operationTimeoutMs,
                 leaseDeadline - renewalStarted,
               ),
             ),
@@ -774,7 +707,6 @@ export class Consumer {
         if (!leaseLost) {
           return false;
         }
-        taskController.abort();
         const failure =
           handlerError === undefined ? '' : `: ${causeText(handlerError)}`;
         logNeverThrow(
@@ -851,7 +783,7 @@ export class Consumer {
         // the task's timeout is a give-back too: the timeout only ended the wait for a stopped task.
         // A non-retryable error still dead-letters: the task proved it can never succeed before the
         // shutdown stopped it.
-        await this.#giveBackAtShutdown(task, coordination, {
+        await this.#giveBack(task, coordination, {
           gateDeadline,
           run,
           handlerError,
@@ -869,10 +801,10 @@ export class Consumer {
   }
 
   /**
-   * A task's outcome, once the queue took it: recorded on its Resizer's metrics sink, labelled
-   * with the queue this loop consumes and timed from its claim, then sent to the observers. The
-   * queue a payload names is the producer's (an SQS body), so a different one is context only.
-   * `rendered` is what the handler resolved on a completed task; only that outcome passes it.
+   * A task's outcome, once the queue took it: recorded in its Resizer's metrics, with the queue
+   * this loop consumes (a payload can name another one) and the time since its claim, then sent to
+   * the observers. `rendered` is what the handler resolved on a completed task; only that outcome
+   * passes it.
    */
   async #report(
     event: TaskEvent,
@@ -881,24 +813,12 @@ export class Consumer {
     claim: ClaimStart,
     rendered?: unknown,
   ): Promise<void> {
-    this.#deps.metricsOf?.(toLeasedTask(task))?.timing(
-      'resize.task',
-      performance.now() - claim.start,
-      {
-        queue: claim.queue,
-        pipeline: task.pipeline,
-        outcome: OUTCOMES[event],
-        ...errorCodeLabel(error),
-      },
-      {
-        taskId: task.taskId,
-        mediaId: task.mediaId,
-        attempts: task.attempts,
-        variants: task.previews.length,
-        ...(typeof rendered === 'number' ? { rendered } : {}),
-        ...(task.queue === claim.queue ? {} : { payloadQueue: task.queue }),
-      },
-    );
+    this.#deps.metricsOf?.(toLeasedTask(task))?.taskEnded(event, task, {
+      queue: claim.queue,
+      ms: performance.now() - claim.start,
+      error,
+      rendered,
+    });
     const { events, logger, timing } = this.#deps;
     const waitStart = performance.now();
     const observers = Promise.try(() =>
@@ -915,7 +835,7 @@ export class Consumer {
     if (ended !== 'settled') {
       const bound =
         ended === 'stop'
-          ? `the worker is stopping, and waits ${OBSERVER_STOP_GRACE_MS} ms at most`
+          ? `the worker is stopping, and waits ${this.#observerGraceMs} ms at most`
           : `taskTimeoutMs is ${timing.taskTimeoutMs} ms`;
       logNeverThrow(
         logger,
@@ -940,7 +860,7 @@ export class Consumer {
     const graceOver = Promise.withResolvers<'stop'>();
     let grace: ReturnType<typeof untilDeadline> | undefined;
     const startGrace = () => {
-      grace = untilDeadline(gateDeadlineIn(OBSERVER_STOP_GRACE_MS));
+      grace = untilDeadline(gateDeadlineIn(this.#observerGraceMs));
       void grace.late.then(() => graceOver.resolve('stop'));
     };
     if (stop.aborted) {
@@ -975,7 +895,7 @@ export class Consumer {
     error: unknown,
     opts: {
       forceDead?: boolean;
-      gateDeadline?: GateDeadline;
+      gateDeadline?: number;
       run?: GateRun;
       claim: ClaimStart;
     },
@@ -1142,7 +1062,7 @@ export class Consumer {
     ttlMs: number,
     opts: {
       retake?: () => boolean;
-      deadline?: GateDeadline;
+      deadline?: number;
     } & GateCallOptions = {},
   ): Promise<void> {
     if (!gate) {
@@ -1177,7 +1097,7 @@ export class Consumer {
     gate: GateLock | undefined,
     until: number,
     retake: () => boolean,
-    gateDeadline: GateDeadline,
+    gateDeadline: number,
     run: GateRun | undefined,
     detached = false,
   ): Promise<void> {
@@ -1202,8 +1122,8 @@ export class Consumer {
    */
   #finalGate(
     run: GateRun | undefined,
-    act: (deadline: GateDeadline, detached?: boolean) => Promise<void>,
-    deadline: GateDeadline,
+    act: (deadline: number, detached?: boolean) => Promise<void>,
+    deadline: number,
     detached = false,
   ): Promise<void> {
     const first = act(deadline, detached);
@@ -1221,7 +1141,7 @@ export class Consumer {
   async #releaseGate(
     task: ClaimedTask,
     gate: GateLock | undefined,
-    deadline: GateDeadline,
+    deadline: number,
     detached?: boolean,
   ): Promise<void> {
     if (!gate) {
@@ -1246,7 +1166,7 @@ export class Consumer {
     task: ClaimedTask,
     action: 'extending' | 'releasing' | 'taking back',
     call: (signal: AbortSignal) => Promise<boolean>,
-    deadline: GateDeadline,
+    deadline: number,
     { run, detached }: GateCallOptions = {},
   ): Promise<boolean | undefined> {
     const { logger } = this.#deps;
@@ -1261,7 +1181,10 @@ export class Consumer {
     try {
       const io = new AbortController();
       const abort = () => io.abort();
-      const timer = setTimeout(abort, Math.max(1, msLeft(deadline)));
+      const timer = setTimeout(
+        abort,
+        Math.max(1, deadline - performance.now()),
+      );
       timer.unref();
       if (this.#cut.aborted) {
         abort();
@@ -1291,7 +1214,7 @@ export class Consumer {
     }
     // The wait this call gets: what is left of its deadline (none once a task's end has used up
     // its one gate bound).
-    const waitMs = Math.max(0, Math.round(msLeft(deadline)));
+    const waitMs = Math.max(0, Math.round(deadline - performance.now()));
     const { late, cancel } = untilDeadline(deadline, detached, this.#cut);
     try {
       const result = await Promise.race([answer, late]);
@@ -1325,10 +1248,7 @@ export class Consumer {
    * Wait for `calls` until `deadline`, or the stop deadline, at most; whatever is still pending
    * then goes on alone. Resolves true when they settled in time.
    */
-  async #within(
-    calls: Promise<void>,
-    deadline: GateDeadline,
-  ): Promise<boolean> {
+  async #within(calls: Promise<void>, deadline: number): Promise<boolean> {
     const { late, cancel } = untilDeadline(deadline, false, this.#cut);
     try {
       return (await Promise.race([calls, late])) !== TIMED_OUT;
@@ -1350,7 +1270,7 @@ export class Consumer {
   ): Promise<T | typeof TIMED_OUT> {
     const { stopGraceMs, logger } = this.#deps;
     const answer = queueIo(
-      this.#deps.timing.operationTimeoutMs ?? 30_000,
+      this.#deps.timing.operationTimeoutMs,
       call,
       lease ? AbortSignal.any([this.#cut, lease]) : this.#cut,
     );
@@ -1376,43 +1296,21 @@ export class Consumer {
     }
   }
 
-  // The worker's shutdown stopped the task before or while it ran. `opts.handlerError`: what its
-  // handler rejected with, for the log line. It is usually the shutdown itself (the remaining
-  // variants were skipped), not a failure, and the task is given back all the same.
-  async #giveBackAtShutdown(
-    task: ClaimedTask,
-    coordination: TaskCoordination | undefined,
-    opts: {
-      gateDeadline?: GateDeadline;
-      run?: GateRun;
-      handlerError?: unknown;
-    } = {},
-  ): Promise<void> {
-    const failure =
-      opts.handlerError === undefined
-        ? ''
-        : ` (stopped with: ${causeText(opts.handlerError)})`;
-    await this.#giveBack(
-      task,
-      coordination,
-      `resize worker: task ${task.taskId} was stopped by a worker shutdown`,
-      `resize worker: shutdown — task ${task.taskId} is back in the queue${failure}`,
-      opts,
-    );
-  }
-
-  // The task was not processed, so it goes back with no event, no backoff and, where the queue
-  // can release it, without counting the delivery. A queue without `release` retries it at once
-  // through `fail`, which records `reason`; the delivery then counts, but it is never dead-lettered
-  // here. Its gate lock (when it has one) is held for gateTtlMs, as a freshly queued task holds
-  // it, so a long deploy does not reopen the gate. `done`, when given, is logged at info once the
-  // task is back.
+  // The worker's shutdown stopped the task before or while it ran, so it goes back with no event, no
+  // backoff and, where the queue can release it, without counting the delivery. A queue without
+  // `release` retries it at once through `fail`; the delivery then counts, but it is never
+  // dead-lettered here. Its gate lock (when it has one) is held for gateTtlMs, as a freshly queued
+  // task holds it, so a long deploy does not reopen the gate. `opts.handlerError`: what its handler
+  // rejected with, for the log line. It is usually the shutdown itself (the remaining variants were
+  // skipped), not a failure.
   async #giveBack(
     task: ClaimedTask,
     coordination: TaskCoordination | undefined,
-    reason: string,
-    done?: string,
-    opts: { gateDeadline?: GateDeadline; run?: GateRun } = {},
+    opts: {
+      gateDeadline?: number;
+      run?: GateRun;
+      handlerError?: unknown;
+    } = {},
   ): Promise<void> {
     const { tasks, logger } = this.#deps;
     // The hold comes first, while the task is not back yet. It only extends the lock, never takes
@@ -1440,17 +1338,30 @@ export class Consumer {
         (ioSignal) =>
           tasks.release
             ? tasks.release(task, { signal: ioSignal })
-            : tasks.fail(task, { retryAt: new Date() }, reason, {
-                signal: ioSignal,
-              }),
+            : tasks.fail(
+                task,
+                { retryAt: new Date() },
+                `resize worker: task ${task.taskId} was stopped by a worker shutdown`,
+                { signal: ioSignal },
+              ),
         opts.run?.lease,
       );
-      if (held === true && opts.run) {
+      if (held !== true) {
+        return;
+      }
+      if (opts.run) {
         opts.run.terminal = true;
       }
-      if (held !== TIMED_OUT && held && done) {
-        logNeverThrow(logger, done, undefined, 'info');
-      }
+      const failure =
+        opts.handlerError === undefined
+          ? ''
+          : ` (stopped with: ${causeText(opts.handlerError)})`;
+      logNeverThrow(
+        logger,
+        `resize worker: shutdown — task ${task.taskId} is back in the queue${failure}`,
+        undefined,
+        'info',
+      );
     } catch (err) {
       logNeverThrow(
         logger,

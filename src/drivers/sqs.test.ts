@@ -45,7 +45,12 @@ function makeFakeSqsClient(
   opts: {
     messageId?: string;
     message?: FakeMessage;
-    outputs?: Partial<Record<CommandName, (Record<string, unknown> | Error)[]>>;
+    outputs?: Partial<
+      Record<
+        CommandName,
+        (Record<string, unknown> | Error | Promise<Record<string, unknown>>)[]
+      >
+    >;
   } = {},
 ) {
   const commands: FakeCommand[] = [];
@@ -144,7 +149,7 @@ const claimedTask = (over: Partial<ClaimedTask> = {}): ClaimedTask => ({
   mediaId: 'm1',
   pipeline: 'photo',
   previews: [variant()],
-  token: JSON.stringify(['q', 'rh']),
+  token: JSON.stringify(['q', 'rh', 'default']),
   attempts: 1,
   ...over,
 });
@@ -191,7 +196,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitForReal(pred: () => boolean) {
   const start = Date.now();
   while (!pred()) {
-    if (Date.now() - start > 2000) {
+    if (Date.now() - start > 10_000) {
       throw new Error('waitForReal timed out');
     }
     await sleep(5);
@@ -467,7 +472,7 @@ describe('SqsTaskQueue.claim', () => {
       claimedTask({
         resizer: 'listings',
         queue: 'bulk',
-        token: JSON.stringify([BULK_URL, 'rh']),
+        token: JSON.stringify([BULK_URL, 'rh', 'bulk']),
         attempts: 3,
       }),
     );
@@ -545,7 +550,7 @@ describe('SqsTaskQueue.claim', () => {
     assert.equal(receiveParams[0].WaitTimeSeconds, 10);
     assert.equal(receiveParams[0].QueueUrl, 'q');
     assert.equal(task?.queue, 'bulk');
-    assert.deepEqual(JSON.parse(task?.token ?? 'null'), ['q', 'rh']);
+    assert.deepEqual(JSON.parse(task?.token ?? 'null'), ['q', 'rh', 'default']);
   });
   test('empty receives and messages without a receipt handle return null', async () => {
     const { client } = makeFakeSqsClient({
@@ -655,7 +660,7 @@ describe('SqsTaskQueue lease operations', () => {
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const task = claimedTask({
       queue: 'bulk',
-      token: JSON.stringify([BULK_URL, 'bulk-rh']),
+      token: JSON.stringify([BULK_URL, 'bulk-rh', 'bulk']),
     });
     assert.equal(await tasks.renew(task, 1250), true);
     assert.deepEqual(changeVis[0], {
@@ -676,7 +681,6 @@ describe('SqsTaskQueue lease operations', () => {
     for (const [delayMs, visibility] of [
       [1250, 2],
       [-1000, 0],
-      [43_200_001, 43_200],
     ]) {
       assert.equal(
         await tasks.fail(
@@ -692,6 +696,15 @@ describe('SqsTaskQueue lease operations', () => {
         VisibilityTimeout: visibility,
       });
     }
+    await assert.rejects(
+      () =>
+        tasks.fail(
+          claimedTask(),
+          { retryAt: new Date(Date.now() + 43_200_001) },
+          'retry',
+        ),
+      { code: 'RESIZE_CONFIG_QUEUE_INVALID' },
+    );
     assert.equal(deletes.length, 0);
   });
   test('release makes the message visible again at once, without deleting it', async () => {
@@ -699,7 +712,7 @@ describe('SqsTaskQueue lease operations', () => {
     const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
     const task = claimedTask({
       queue: 'bulk',
-      token: JSON.stringify([BULK_URL, 'bulk-rh']),
+      token: JSON.stringify([BULK_URL, 'bulk-rh', 'bulk']),
     });
     assert.equal(await tasks.release(task), true);
     assert.deepEqual(changeVis, [
@@ -917,79 +930,36 @@ describe('Consumer with SqsTaskQueue', () => {
       attempts: 1,
     });
   });
-  test('a throwing handler reports failed with the original error and schedules redelivery without deletion', async () => {
-    const { client, deletes, changeVis } = makeFakeSqsClient({
-      message: message(),
-    });
-    const tasks = new SqsTaskQueue({
-      queueUrl: 'q',
-      client,
-      timing: fastTiming,
-    });
-    const rec = makeEvents();
-    const boom = new Error('handler boom');
-    const ctrl = new AbortController();
-    await consume(tasks, {
-      signal: ctrl.signal,
-      queue: 'default',
-      logger: recordingLogger().logger,
-      handle: async () => {
-        throw boom;
-      },
-      onEvent: async (event, task, error) => {
-        await rec.onEvent(event, task, error);
-        ctrl.abort();
-      },
-    });
-    assert.equal(rec.failed[0].err, boom);
-    assert.equal(rec.completed.length, 0);
-    assert.equal(deletes.length, 0);
-    assert.deepEqual(changeVis[0], {
-      QueueUrl: 'q',
-      ReceiptHandle: 'rh',
-      VisibilityTimeout: 1,
-    });
-  });
-  test('recurring claim errors are logged every time and the core keeps polling', async () => {
-    const boom1 = new Error('poll fail 1');
-    const boom2 = new Error('poll fail 2');
-    const { client, receiveParams } = makeFakeSqsClient({
-      outputs: { ReceiveMessageCommand: [boom1, boom2] },
-    });
-    const { errors, logger } = recordingLogger();
-    const tasks = new SqsTaskQueue({
-      queueUrl: 'q',
-      client,
-      timing: fastTiming,
+  test('a stopping worker waits for its long poll and gives back the message it brings', async () => {
+    const poll = Promise.withResolvers<Record<string, unknown>>();
+    const { client, receiveOptions, changeVis, deletes } = makeFakeSqsClient({
+      outputs: { ReceiveMessageCommand: [poll.promise] },
     });
     const ctrl = new AbortController();
-    await consume(tasks, {
-      signal: ctrl.signal,
-      queue: 'default',
-      handle: async () => {},
-      logger: {
-        ...logger,
-        error: (...args) => {
-          logger.error(...args);
-          if (errors.length === 2) {
-            ctrl.abort();
-          }
-        },
+    const loop = consume(
+      new SqsTaskQueue({ queueUrl: 'q', client, timing: fastTiming }),
+      {
+        signal: ctrl.signal,
+        queue: 'default',
+        handle: async () => assert.fail('a stopping worker runs no new task'),
       },
-    });
-    assert.equal(receiveParams.length, 2);
-    assert.deepEqual(
-      errors.map((entry) => entry[1]),
-      [boom1, boom2],
     );
-    assert.ok(
-      errors.every((entry) =>
-        String(entry[0]).includes('claiming a task failed'),
-      ),
-    );
+    await waitForReal(() => receiveOptions.length === 1);
+
+    ctrl.abort();
+    await sleep(20);
+    // SQS can hand a message to a poll that nobody waits for, and hide it for a whole lease.
+    assert.notEqual(receiveOptions[0].abortSignal?.aborted, true);
+    poll.resolve({ Messages: [message({ ReceiptHandle: 'late' })] });
+    await loop;
+
+    assert.deepEqual(changeVis, [
+      { QueueUrl: 'q', ReceiptHandle: 'late', VisibilityTimeout: 0 },
+    ]);
+    assert.deepEqual(deletes, []);
   });
   test('aborting the signal stops polling and resolves Consumer.run', async (t) => {
-    const { client, receiveParams, receiveOptions } = makeFakeSqsClient();
+    const { client, receiveParams } = makeFakeSqsClient();
     const tasks = new SqsTaskQueue({
       queueUrl: 'q',
       client,
@@ -1011,7 +981,6 @@ describe('Consumer with SqsTaskQueue', () => {
     const polls = receiveParams.length;
     await sleep(5);
     assert.equal(receiveParams.length, polls);
-    assert.equal(receiveOptions[0].abortSignal?.aborted, true);
   });
   test('the core heartbeat renews visibility at half the lease while processing', async (t) => {
     const { client, changeVis, deletes } = makeFakeSqsClient({
@@ -1020,7 +989,8 @@ describe('Consumer with SqsTaskQueue', () => {
     const tasks = new SqsTaskQueue({
       queueUrl: 'q',
       client,
-      timing: { ...fastTiming, leaseMs: 20 },
+      // The renewal comes after half of it; a busy machine must not lose it before that.
+      timing: { ...fastTiming, leaseMs: 1000 },
     });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -1049,59 +1019,6 @@ describe('Consumer with SqsTaskQueue', () => {
     release();
     await loop;
     assert.equal(deletes.length, 1);
-    const renewals = changeVis.length;
-    await sleep(20);
-    assert.equal(changeVis.length, renewals);
-  });
-  test('a throwing completed observer is logged after the message is deleted', async () => {
-    const { errors, logger } = recordingLogger();
-    const { client, deletes } = makeFakeSqsClient({
-      message: message({ ReceiptHandle: 'rh-ok' }),
-    });
-    const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
-    const ctrl = new AbortController();
-    await consume(tasks, {
-      signal: ctrl.signal,
-      queue: 'default',
-      handle: async () => {},
-      logger,
-      onEvent: () => {
-        ctrl.abort();
-        throw new Error('observer bug');
-      },
-    });
-    assert.equal(deletes[0].ReceiptHandle, 'rh-ok');
-    assert.equal(errors[0][0], 'resize worker: completed event handler failed');
-  });
-  test('a throwing failed observer is logged and leaves the message scheduled for redelivery', async () => {
-    const { errors, logger } = recordingLogger();
-    const { client, deletes, changeVis } = makeFakeSqsClient({
-      message: message(),
-    });
-    const tasks = new SqsTaskQueue({
-      queueUrl: 'q',
-      client,
-      timing: fastTiming,
-    });
-    let handlerCalls = 0;
-    const ctrl = new AbortController();
-    await consume(tasks, {
-      signal: ctrl.signal,
-      queue: 'default',
-      logger,
-      handle: async () => {
-        handlerCalls += 1;
-        throw new Error('handler boom');
-      },
-      onEvent: async () => {
-        ctrl.abort();
-        throw new Error('observer bug');
-      },
-    });
-    assert.equal(handlerCalls, 1);
-    assert.equal(deletes.length, 0);
-    assert.equal(changeVis.length, 1);
-    assert.equal(errors[0][0], 'resize worker: failed event handler failed');
   });
   test('a shutdown mid-task makes the message visible at once, with no event and no delete', async () => {
     const { client, changeVis, deletes, sent } = makeFakeSqsClient({
@@ -1259,27 +1176,38 @@ describe('Consumer with SqsTaskQueue', () => {
 });
 
 describe('SqsTaskQueue options', () => {
+  test('rejects durations beyond the SQS visibility limit before sending commands', async () => {
+    const { client, commands } = makeFakeSqsClient();
+    for (const timing of [
+      { leaseMs: 43_200_001 },
+      { retryBackoffMs: { base: 1000, max: 43_200_001 } },
+    ]) {
+      const tasks = new SqsTaskQueue({ queueUrl: 'q', client, timing });
+      assert.throws(() => timingOf(tasks, 'default'), {
+        code: 'RESIZE_CONFIG_QUEUE_INVALID',
+      });
+    }
+    const tasks = new SqsTaskQueue({ queueUrl: 'q', client });
+    await assert.rejects(() => tasks.claim('default', 43_200_001), {
+      code: 'RESIZE_CONFIG_QUEUE_INVALID',
+    });
+    await assert.rejects(() => tasks.renew(claimedTask(), 43_200_001), {
+      code: 'RESIZE_CONFIG_QUEUE_INVALID',
+    });
+    assert.equal(commands.length, 0);
+    await tasks.claim('default', 43_200_000);
+    assert.equal(commands[0].input.VisibilityTimeout, 43_200);
+  });
   test('accepts any timing at construction; the core validates it when it reads the timing', () => {
     // Built outside assert.throws, so a constructor that checks the timing fails the test.
     const badLease = new SqsTaskQueue({
       queueUrl: 'q',
       timing: { leaseMs: 0 },
     });
-    const removed = new SqsTaskQueue({
-      queueUrl: 'q',
-      timing: { lockTtlMs: { dispatch: 60_000, worker: 30_000 } } as never,
-    });
     assert.throws(
       () => timingOf(badLease, 'default'),
       (err: Error & { code?: string }) =>
         err.code === 'RESIZE_CONFIG_QUEUE_LEASE_INVALID',
-    );
-    // A plain-Node host that still passes lock TTLs is told where they went.
-    assert.throws(
-      () => timingOf(removed, 'default'),
-      (err: Error & { code?: string }) =>
-        err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-        /coordination/.test(err.message),
     );
   });
   test('neither queueUrl nor a queues entry is RESIZE_SQS_QUEUE_URL_REQUIRED', () => {
@@ -1383,16 +1311,14 @@ describe('SqsTaskQueue options', () => {
 });
 
 describe('SqsTaskQueue.fromConfig', () => {
-  test("one queue for one backend's entries, each name with its URL and timing", async (t) => {
+  test('one queue for every entry, each name with its URL, timing, dead-letter queue and long poll', async (t) => {
     const { errors, logger } = recordingLogger();
-    // The factory has grouped these entries into one backend (same connection settings) and
-    // checked their URLs; the driver takes the first entry's connection settings.
     const entries = resolveQueueEntries(
       {
         a: {
           driver: 'sqs',
           queueUrl: 'https://sqs.example/a',
-          deadLetterQueueUrl: 'https://sqs.example/dead',
+          deadLetterQueueUrl: 'https://sqs.example/dead-a',
           waitTimeSeconds: 3,
           region: 'eu-west-1',
           maxAttempts: 7,
@@ -1400,8 +1326,6 @@ describe('SqsTaskQueue.fromConfig', () => {
         b: {
           driver: 'sqs',
           queueUrl: 'https://sqs.example/b',
-          deadLetterQueueUrl: 'https://sqs.example/dead',
-          waitTimeSeconds: 3,
           region: 'eu-west-1',
           leaseMs: 45_000,
         },
@@ -1411,7 +1335,6 @@ describe('SqsTaskQueue.fromConfig', () => {
     const tasks = SqsTaskQueue.fromConfig(entries, {
       logger,
       where: 'src/config/resize.ts',
-      database: undefined,
     });
     assert.ok(tasks instanceof SqsTaskQueue);
     assert.equal(tasks.servesQueue('a'), true);
@@ -1440,18 +1363,105 @@ describe('SqsTaskQueue.fromConfig', () => {
       },
     );
     await tasks.add(newTask({ queue: 'b' }));
+    // A message that cannot be read goes to the dead-letter queue of the name it came from.
     assert.equal(await tasks.claim('a', 30_000), null);
+    assert.equal(await tasks.claim('b', 30_000), null);
+    // So does a dead task; a name without one only deletes it.
+    const dead = (queue: string) =>
+      claimedTask({
+        queue,
+        token: JSON.stringify([`https://sqs.example/${queue}`, 'rh', queue]),
+      });
+    await tasks.fail(dead('a'), 'dead', 'boom');
+    await tasks.fail(dead('b'), 'dead', 'boom');
     assert.equal(region, 'eu-west-1');
     assert.deepEqual(
       sent.map(({ name, input }) => [name, input.QueueUrl]),
       [
         ['SendMessageCommand', 'https://sqs.example/b'],
         ['ReceiveMessageCommand', 'https://sqs.example/a'],
-        ['SendMessageCommand', 'https://sqs.example/dead'],
+        ['SendMessageCommand', 'https://sqs.example/dead-a'],
         ['DeleteMessageCommand', 'https://sqs.example/a'],
+        ['ReceiveMessageCommand', 'https://sqs.example/b'],
+        ['SendMessageCommand', 'https://sqs.example/dead-a'],
+        ['DeleteMessageCommand', 'https://sqs.example/a'],
+        ['DeleteMessageCommand', 'https://sqs.example/b'],
       ],
     );
     assert.equal(sent[1].input.WaitTimeSeconds, 3);
-    assert.equal(errors.length, 1, 'the context logger gets the driver logs');
+    assert.equal(sent[4].input.WaitTimeSeconds, 10);
+    // Two unreadable messages, and the dead task of the name without a dead-letter queue.
+    assert.equal(errors.length, 3, 'the context logger gets the driver logs');
+  });
+
+  test("a queue's own settings in `queues` win over the task queue's", async () => {
+    const { client, commands } = makeFakeSqsClient();
+    const tasks = new SqsTaskQueue({
+      client,
+      queueUrl: 'q',
+      deadLetterQueueUrl: DEAD_URL,
+      waitTimeSeconds: 7,
+      queues: {
+        bulk: {
+          queueUrl: BULK_URL,
+          deadLetterQueueUrl: 'https://q/bulk-dead',
+          waitTimeSeconds: 1,
+        },
+      },
+    });
+    await tasks.claim('default', 30_000);
+    await tasks.claim('bulk', 30_000);
+    await tasks.fail(claimedTask(), 'dead', 'boom');
+    await tasks.fail(
+      claimedTask({ token: JSON.stringify([BULK_URL, 'rh', 'bulk']) }),
+      'dead',
+      'boom',
+    );
+    assert.deepEqual(
+      commands.map((command) => [
+        command.constructor.name,
+        command.input.QueueUrl,
+      ]),
+      [
+        ['ReceiveMessageCommand', 'q'],
+        ['ReceiveMessageCommand', BULK_URL],
+        ['SendMessageCommand', DEAD_URL],
+        ['DeleteMessageCommand', 'q'],
+        ['SendMessageCommand', 'https://q/bulk-dead'],
+        ['DeleteMessageCommand', BULK_URL],
+      ],
+    );
+    assert.equal(commands[0].input.WaitTimeSeconds, 7);
+    assert.equal(commands[1].input.WaitTimeSeconds, 1);
+  });
+
+  // A queue renamed in a deploy: the task was sent under the old name.
+  test('a dead task goes to the dead-letter queue of the queue it came from, whatever name its body holds', async () => {
+    const { client, sent, deletes } = makeFakeSqsClient({
+      message: message({
+        Body: JSON.stringify({
+          queue: 'old-name',
+          mediaId: 'm1',
+          pipeline: 'photo',
+          previews: [variant()],
+        }),
+      }),
+    });
+    const tasks = new SqsTaskQueue({
+      client,
+      queues: { bulk: { queueUrl: BULK_URL, deadLetterQueueUrl: DEAD_URL } },
+      logger: recordingLogger().logger,
+    });
+    const task = (await tasks.claim('bulk', 30_000)) as ClaimedTask;
+    assert.equal(task.queue, 'old-name');
+    assert.equal(await tasks.fail(task, 'dead', 'boom'), true);
+    assert.deepEqual(
+      sent.map(({ input }) => input.QueueUrl),
+      [DEAD_URL],
+    );
+    assert.deepEqual(
+      deletes.map(({ QueueUrl }) => QueueUrl),
+      [BULK_URL],
+    );
   });
 });

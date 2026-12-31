@@ -1,7 +1,10 @@
 // Pure validation of a complete resize config. It reads no framework state; the framework
 // adapter (src/framework/config.ts) loads the config from the app and checks mediaModelName.
+
+import defaultResizeConfig from './config/resize.ts';
 import { ResizeConfigError } from './errors.ts';
 import { mergeImageConfig } from './factory/image.ts';
+import { isPositiveSafeInteger, isRecord } from './helpers/checks.ts';
 import { MAX_TIMER_MS } from './helpers/sleep.ts';
 import type {
   QueueTimingOptions,
@@ -12,12 +15,6 @@ import type {
 const invalid = (message: string, code: string): never => {
   throw new ResizeConfigError(message, { code });
 };
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isPositiveSafeInteger = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
 const overTimerLimit = (value: unknown): boolean =>
   typeof value === 'number' && value > MAX_TIMER_MS;
@@ -33,34 +30,35 @@ const FAIL_ON_LEVELS: ReadonlySet<unknown> = new Set([
   'warning',
 ] satisfies ResizeFailOn[]);
 
-// Removed image settings. Framework merging keeps unknown keys, so an upgraded
-// host would otherwise lose these settings silently (e.g. webpAvifOnly: jpeg output returns).
-const REMOVED_KEYS: Record<string, string> = {
-  webpAvifOnly: 'profiles.<name>.formats',
-  formats: 'profiles.<name>.formats',
-  maxSize: 'profiles.<name>.width / height',
-  'encode.sharpen.fit': 'encode.sharpen.inside',
-  'encode.quality': 'encode.formats.<format>.quality',
-  'encode.effort': 'encode.formats.<format>.effort',
-  'encode.mozjpeg': 'encode.formats.jpeg.mozjpeg',
-  'encode.chromaSubsampling': 'encode.formats.jpeg.chromaSubsampling',
-  'encode.flattenBackground': 'encode.flatten.background',
-  // Moved out of the image config: queue timing is a task-queue option, and `worker.concurrency`
-  // is the top-level `concurrency`.
-  queue:
-    'the task queue timing (e.g. new MongoTaskQueue({ model, timing: { leaseMs } }) or mongoParts(connection, { mediaModel, timing })); framework hosts define each queue in `queues` of src/config/resize.ts',
-  worker:
-    '`concurrency`, and runWorker({ sharp }) for Sharp tuning; framework hosts keep `worker` in src/config/resize.ts',
+// Every setting there is: the defaults, and the optional ones without a default.
+const SETTINGS = {
+  ...defaultResizeConfig,
+  limits: { ...defaultResizeConfig.limits, previewMemoryBytes: 0 },
+  cleanup: false,
+  cleanupRetentionMs: 0,
 };
 
-function hasSetting(value: unknown, path: string): boolean {
-  for (const key of path.split('.')) {
-    if (!isRecord(value) || !Object.hasOwn(value, key)) {
-      return false;
-    }
-    value = value[key];
+/**
+ * Refuse a key that is no setting, at any depth. Framework merging keeps such keys, so a misspelled
+ * or removed one would leave its setting at the default without a word. The keys of
+ * `encode.formats` are the host's own.
+ */
+function refuseUnknownKeys(value: unknown, known: unknown, path = ''): void {
+  if (!isRecord(value) || !isRecord(known) || path === 'encode.formats.') {
+    return;
   }
-  return true;
+  for (const [key, own] of Object.entries(value)) {
+    if (own === undefined) {
+      continue;
+    }
+    if (!Object.hasOwn(known, key)) {
+      invalid(
+        `resize config: \`${path}${key}\` is not a setting — use ${Object.keys(known).join(', ')}`,
+        'RESIZE_CONFIG_INVALID',
+      );
+    }
+    refuseUnknownKeys(own, known[key], `${path}${key}.`);
+  }
 }
 
 /** Validate the complete framework-resolved config before it is consumed. */
@@ -71,24 +69,7 @@ function validateRequiredResizeConfigFields(
     return invalid('resize config must be an object', 'RESIZE_CONFIG_INVALID');
   }
   const root = config;
-  for (const [path, replacement] of Object.entries(REMOVED_KEYS)) {
-    if (hasSetting(root, path)) {
-      invalid(
-        `resize config: \`${path}\` is no longer supported — use \`${replacement}\``,
-        'RESIZE_CONFIG_REMOVED_KEY',
-      );
-    }
-  }
-  // Options in code, not config keys. Framework merging keeps unknown keys, so one here would never
-  // run, and nothing would say so.
-  for (const option of ['engine', 'decoders']) {
-    if (root[option] !== undefined) {
-      invalid(
-        `resize config: \`${option}\` is not a config key — pass it in code, as the \`${option}\` option: new Resizer({ ${option} }), createResizer(config, { ${option} }) or new FrameworkResizer({ ${option} })`,
-        'RESIZE_CONFIG_INVALID',
-      );
-    }
-  }
+  refuseUnknownKeys(root, SETTINGS);
   const upload = root.upload;
   if (!isRecord(upload)) {
     return invalid(
@@ -171,6 +152,16 @@ function validateRequiredResizeConfigFields(
   ) {
     invalid(
       'resize config: all limits must be positive safe integers',
+      'RESIZE_CONFIG_INVALID',
+    );
+  }
+  const { previewMemoryBytes } = limits as Record<string, unknown>;
+  if (
+    previewMemoryBytes !== undefined &&
+    !isPositiveSafeInteger(previewMemoryBytes)
+  ) {
+    invalid(
+      'resize config: `limits.previewMemoryBytes` must be a positive safe integer when set',
       'RESIZE_CONFIG_INVALID',
     );
   }

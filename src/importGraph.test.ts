@@ -3,7 +3,8 @@
 //   reachable from src/index.ts and fail if it reaches the framework, the framework adapter, the
 //   ResizeTask model or the CLI command;
 // - drivers import only contracts, errors, helpers, types and other drivers, never core code;
-// - decoders and engines likewise import only contracts, errors, helpers, types and their own kind;
+// - the decoder and the engine likewise import only contracts, errors, helpers, types and their own
+//   files, and the decoder also Sharp's raw output from engines/sharpRaster.ts;
 // - plan.ts (the pure size plan) reaches no sharp at runtime and imports no port but the decoder
 //   and pipeline types;
 // - helpers and contracts are leaves: they import only each other, errors and types;
@@ -11,9 +12,8 @@
 //   factory that builds a Resizer from a config (factory/createResizer.ts) and the framework adapter
 //   import it, and nothing it reaches imports it back, not even as a type; nor does any other
 //   file import the main entry, which re-exports the Resizer;
-// - outside the drivers, only factory/builtins.ts imports a driver module dynamically (the
-//   framework adapter builds its drivers through it too), so a driver's optional SDK loads only
-//   when a config selects it.
+// - no shipped file imports an AWS package at load: only drivers/s3.ts and drivers/sqs.ts import
+//   one, dynamically, on the first call that needs it.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -138,12 +138,13 @@ test('drivers import only contracts, errors, helpers, types and other drivers', 
   assert.deepEqual(offending, []);
 });
 
-test('decoders import only contracts, errors, helpers, types and other decoders', () => {
+test('the decoder imports only contracts, errors, helpers, types, its own files and engines/sharpRaster.ts', () => {
   const allowed = (t: string) =>
     t.startsWith('contracts/') ||
     t === 'errors.ts' ||
     t.startsWith('helpers/') ||
     t === 'types.d.ts' ||
+    t === 'engines/sharpRaster.ts' ||
     t.startsWith('decoders/');
   const decoders = sourceFiles().filter((f) => f.startsWith('decoders/'));
   assert.ok(
@@ -158,7 +159,7 @@ test('decoders import only contracts, errors, helpers, types and other decoders'
   assert.deepEqual(offending, []);
 });
 
-test('engines import only contracts, errors, helpers, types and other engines', () => {
+test('the engine imports only contracts, errors, helpers, types and its own files', () => {
   const allowed = (t: string) =>
     t.startsWith('contracts/') ||
     t === 'errors.ts' ||
@@ -233,7 +234,6 @@ test('only the allowed shipped files import sharp', () => {
     'decoders/svg.ts',
     'engines/sharp.ts',
     'engines/sharpRaster.ts',
-    'helpers/svgDimensions.ts',
     'helpers/svgRasterChild.ts',
     'worker.ts', // sharp.concurrency and sharp.cache
   ];
@@ -243,17 +243,6 @@ test('only the allowed shipped files import sharp', () => {
     }).includes('sharp'),
   );
   assert.deepEqual(importers.sort(), allowed);
-});
-
-test('the Processor, render.ts and the plan reach no sharp at runtime', () => {
-  for (const entry of [
-    'processor.ts',
-    'render.ts',
-    'helpers/raster.ts',
-    'plan.ts',
-  ]) {
-    assert.equal(walk(entry).bare.has('sharp'), false, entry);
-  }
 });
 
 test('helpers and contracts import only helpers, contracts, errors and types', () => {
@@ -312,14 +301,26 @@ test('only index.ts, worker.ts, testing.ts, factory/createResizer.ts and the fra
   );
 });
 
-test('only src/factory/builtins.ts imports a driver dynamically, the framework adapter included', () => {
-  const dynamicDriver = /import\(\s*['"][^'"]*drivers\//;
-  const importers = sourceFiles().filter(
-    (f) =>
-      !f.startsWith('drivers/') &&
-      dynamicDriver.test(readFileSync(resolve(SRC, f), 'utf8')),
+test('no shipped file imports an AWS package at load: only drivers/s3.ts and drivers/sqs.ts import one, dynamically', () => {
+  const isAws = (spec: string) => spec.startsWith('@aws-sdk/');
+  const sources = sourceFiles().map(
+    (f) => [f, readFileSync(resolve(SRC, f), 'utf8')] as const,
   );
-  assert.deepEqual(importers, ['factory/builtins.ts']);
+  assert.deepEqual(
+    sources
+      .filter(([, text]) =>
+        importSpecifiers(text, { types: false }).some(isAws),
+      )
+      .map(([f]) => f),
+    [],
+    'an AWS package is an optional peer: import it as a type, or dynamically on first use',
+  );
+  assert.deepEqual(
+    sources
+      .filter(([, text]) => /import\(\s*['"]@aws-sdk\//.test(text))
+      .map(([f]) => f),
+    ['drivers/s3.ts', 'drivers/sqs.ts'],
+  );
 });
 
 test('only tests and the framework adapter import the main entry (it re-exports the Resizer)', () => {

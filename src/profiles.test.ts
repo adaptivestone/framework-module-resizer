@@ -2,12 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { MediaLike, MediaStore } from './drivers.ts';
-import {
-  createResizer,
-  formatPictureUrls,
-  type ProfileCatalog,
-} from './index.ts';
-import { processorOf } from './resizer.ts';
+import { ResizeSetupError } from './errors.ts';
+import { createResizer, type ProfileCatalog } from './index.ts';
+import { metricsOf, processorOf } from './resizer.ts';
 import {
   docMedia,
   MemoryTaskQueue,
@@ -33,7 +30,6 @@ const profiles = {
     width: 50,
     height: 50,
     formats: ['webp'],
-    stale: 'same-source-and-pipeline',
   },
 } as const satisfies ProfileCatalog;
 
@@ -142,7 +138,63 @@ test('an unconfirmed queue never silently falls back to inline processing', asyn
   assert.deepEqual(file.previews, []);
 });
 
-test('url prefers any ready format over a stale favorite and never returns an obsolete source', async () => {
+test('a failed queue request names the code of the queue as its reason, else a general one', async () => {
+  const queue = new MemoryTaskQueue({ timing: { enqueueTimeoutMs: 20 } });
+  const { images } = await world(queue);
+  const add = queue.add;
+  for (const [behaviour, reason, retryable] of [
+    [
+      async () => ({ status: 'unconfirmed' }),
+      'RESIZE_ENQUEUE_UNCONFIRMED',
+      true,
+    ],
+    [
+      async () => ({ status: 'unconfirmed', causeCode: '' }),
+      'RESIZE_ENQUEUE_UNCONFIRMED',
+      true,
+    ],
+    [
+      async () => ({
+        status: 'unconfirmed',
+        retryable: false,
+        causeCode: 'RESIZE_MONGO_MODEL_MISSING',
+      }),
+      'RESIZE_MONGO_MODEL_MISSING',
+      false,
+    ],
+    [
+      async () => {
+        throw new Error('socket hang up');
+      },
+      'RESIZE_ENQUEUE_QUEUE_FAILED',
+      true,
+    ],
+    [
+      async () => {
+        throw new ResizeSetupError('no package', {
+          code: 'RESIZE_PEER_MISSING',
+        });
+      },
+      'RESIZE_PEER_MISSING',
+      true,
+    ],
+    [() => new Promise(() => {}), 'RESIZE_QUEUE_TIMEOUT', true],
+  ] as const) {
+    queue.add = behaviour as typeof add;
+    const { issues } = await images.ensure('a', 'article');
+    assert.deepEqual(issues, [
+      {
+        profile: 'article',
+        format: 'webp',
+        status: 'unconfirmed',
+        reason,
+        retryable,
+      },
+    ]);
+  }
+});
+
+test('url returns the first ready format, never one of other settings or of an old source', async () => {
   const { media, storage, file } = await world();
   const build = (quality: number) =>
     createResizer(
@@ -156,7 +208,6 @@ test('url prefers any ready format over a stale favorite and never returns an ob
             mode: 'inside',
             width: 40,
             formats: ['webp', 'jpeg'],
-            stale: 'same-source-and-pipeline',
           },
         },
       },
@@ -165,14 +216,14 @@ test('url prefers any ready format over a stale favorite and never returns an ob
   await initial.ensure('a', 'card');
   const current = await build(70);
   const [webp, jpeg] = current.read(file, 'card');
-  assert.equal(webp.status, 'stale');
-  assert.equal(jpeg.status, 'ready');
+  assert.equal(webp.status, 'missing');
+  assert.ok(jpeg.status === 'ready');
   assert.equal(current.url(file, 'card'), jpeg.url);
   const webpOnly = {
     ...file,
     previews: file.previews?.filter((row) => row.format === 'webp'),
   };
-  assert.equal(current.url(webpOnly, 'card'), webp.url);
+  assert.equal(current.url(webpOnly, 'card'), undefined);
   assert.ok(file.original);
   file.original.sourceRevision = 'replaced';
   assert.equal(current.url(file, 'card'), undefined);
@@ -203,11 +254,18 @@ test('typed read needs no store, queue or renderer and reports every requested f
   };
   const view = images.read(file, names);
   assert.deepEqual(statuses(view), ['ready', 'ready', 'ready']);
-  const picture = formatPictureUrls(view);
-  assert.equal(picture.sizes.avatar?.jpeg?.width, 80);
-  assert.equal(picture.sizes.avatar?.webp?.height, 80);
-  assert.equal(picture.sizes.article?.webp?.width, 50);
-  assert.equal(picture.sizes.article?.webp?.height, 40);
+  assert.deepEqual(
+    view.map((entry) =>
+      entry.status === 'ready'
+        ? [entry.profile, entry.format, entry.width, entry.height]
+        : entry,
+    ),
+    [
+      ['avatar', 'webp', 80, 80],
+      ['avatar', 'jpeg', 80, 80],
+      ['article', 'webp', 50, 40],
+    ],
+  );
   storage.publicUrl = () => {
     throw Error('broken URL configuration');
   };
@@ -229,14 +287,32 @@ test('typed read needs no store, queue or renderer and reports every requested f
   });
 });
 
-test('only an explicitly compatible quality change may serve stale rows', async () => {
+test('read returns plain numbers for dimensions a hydrated document holds as Double', async () => {
+  const { images, file } = await world();
+  assert.ok((await images.ensure('a', 'article', { mode: 'inline' })).ready);
+  const double = (value?: number) =>
+    ({ valueOf: () => value }) as unknown as number;
+  const previews = file.previews?.map((row) => ({
+    ...row,
+    actualWidth: double(row.actualWidth),
+    actualHeight: double(row.actualHeight),
+  }));
+  const [entry] = images.read({ ...file, previews }, ['article']);
+  assert.equal(entry?.status, 'ready');
+  assert.deepEqual(
+    entry.status === 'ready' && [entry.width, entry.height],
+    [50, 40],
+  );
+});
+
+test('a changed quality, pipeline version or source makes stored previews missing', async () => {
   const { images, file, build } = await world();
   const names = ['avatar', 'article'] as const;
   await images.ensure('a', names, { mode: 'inline' });
   const other = await build(70);
   assert.deepEqual(
     other.read(file, names).map((row) => row.status),
-    ['missing', 'missing', 'stale'],
+    ['missing', 'missing', 'missing'],
   );
   const changed = await build(70, '2');
   assert.equal(changed.read(file, ['article'])[0].status, 'missing');
@@ -244,6 +320,26 @@ test('only an explicitly compatible quality change may serve stale rows', async 
   file.original.sourceRevision = 'new-bytes-at-the-same-address';
   assert.equal(other.read(file, ['article'])[0].status, 'missing');
   assert.equal(images.read(file, ['article'])[0].status, 'missing');
+});
+
+test('a read counts once, by its worst entry', async () => {
+  const lines: string[] = [];
+  const log = { ...logger, info: (line?: string) => lines.push(String(line)) };
+  const { images, file, build } = await world(undefined, log);
+  await images.ensure('a', 'article', { mode: 'inline' });
+  metricsOf(images).flush();
+  images.read(file, 'article');
+  images.read(file, []);
+  images.read(file, ['article', 'avatar']); // one is missing
+  images.read({ id: 'a' }, 'article'); // unavailable: no original
+  metricsOf(images).flush();
+  const other = await build(70);
+  other.read(file, 'article'); // stale
+  metricsOf(other).flush();
+  assert.deepEqual(
+    lines.slice(1).map((line) => / s: (.*)$/.exec(line)?.[1]),
+    ['reads 4 (ready 2, suppressed 1, failed 1)', 'reads 1 (suppressed 1)'],
+  );
 });
 
 test('a projection missing counters after invalidation queues the live generation once', async () => {
@@ -290,7 +386,15 @@ test('generation recovery never schedules a different original or loses the host
   const old = { ...file };
   file.original = await images.uploadOriginal({ body });
   const stale = await images.readAndQueue(old, 'article');
-  assert.equal(stale.results[0].status, 'superseded');
+  assert.deepEqual(stale.issues, [
+    {
+      profile: 'article',
+      format: 'webp',
+      status: 'superseded',
+      reason: 'superseded',
+      retryable: false,
+    },
+  ]);
   media.loadMedia = async () => {
     throw new Error('unavailable');
   };
@@ -327,6 +431,33 @@ test('driver diagnostics keep errors out of reports and limit repeated URL warni
   assert.ok(!JSON.stringify(report).includes(loadError.message));
   assert.deepEqual(warnings, [urlError]);
   assert.deepEqual(errors, [loadError]);
+});
+
+test('an inline request logs the error that its report can only call a driver failure', async () => {
+  const lines: unknown[][] = [];
+  const { images, storage } = await world(undefined, {
+    ...logger,
+    error: (...args: unknown[]) => lines.push(args),
+  });
+  const denied = new Error('not authorized to perform: s3:GetObject');
+  storage.download = async () => {
+    throw denied;
+  };
+
+  const { issues } = await images.ensure('a', 'article', { mode: 'inline' });
+
+  assert.deepEqual(issues, [
+    {
+      profile: 'article',
+      format: 'webp',
+      status: 'failed',
+      reason: 'driver',
+      retryable: true,
+    },
+  ]);
+  assert.deepEqual(lines, [
+    ['resize ensure: the inline request for media a failed', denied],
+  ]);
 });
 
 test('lazy demand is canonical on the worker and superseded requests cannot render', async () => {
@@ -373,8 +504,13 @@ test('missing records and absent queues are explicit outcomes', async () => {
   );
   const [result] = (await images.ensure('a', ['article'], { mode: 'queue' }))
     .results;
-  assert.equal(result.status, 'unconfirmed');
-  assert.equal(result.retryable, false);
+  assert.deepEqual(result, {
+    profile: 'article',
+    format: 'webp',
+    status: 'unconfirmed',
+    reason: 'RESIZE_ENQUEUE_NO_QUEUE',
+    retryable: false,
+  });
 });
 
 test('profile geometry, pipeline and encoder are validated at construction', async () => {
@@ -721,13 +857,13 @@ test('invalid geometry, removed keys and the old factory shape fail at setup', a
   }
   // @ts-expect-error driver instances and profiles now belong to the second argument
   await assert.rejects(createResizer(options), /second argument/);
-  // @ts-expect-error a global output list is ambiguous with per-profile formats
+  // @ts-expect-error a global output list is not a setting: each profile has its own
   await assert.rejects(createResizer({ formats: ['webp'] }, options), {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
+    code: 'RESIZE_CONFIG_INVALID',
   });
   await assert.rejects(
-    // @ts-expect-error removed keys must fail even after merging defaults
+    // @ts-expect-error an unknown key must fail even after merging defaults
     createResizer({ encode: { sharpen: { fit: true } } }, options),
-    /sharpen.inside/,
+    /`encode.sharpen.fit` is not a setting — use cover, inside/,
   );
 });

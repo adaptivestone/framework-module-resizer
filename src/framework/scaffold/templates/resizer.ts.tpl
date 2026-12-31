@@ -6,5 +6,5 @@ export const resizer = new FrameworkResizer({
   profiles: { card: { mode: 'cover', width: 360, height: 270 } },
 });
 
-// After verify(): resizer.url(file, 'card').
+// Read: resizer.url(file, 'card').
 // Generate: await resizer.ensure(String(file.id), 'card').

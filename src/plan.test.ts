@@ -23,7 +23,7 @@ function rules(
   override: DeepPartial<ResizeConfig> = {},
   pipeline: Parameters<typeof planRules>[2] = {},
 ): PlanRules {
-  return planRules(makeImageConfig(override), scope, pipeline, ['gif', 'webp']);
+  return planRules(makeImageConfig(override), scope, pipeline);
 }
 
 function info(
@@ -179,7 +179,7 @@ test('each plan carries the preview identity of its scope', () => {
   const [plan] = planVariants(
     info(100, 100),
     [request],
-    planRules(makeImageConfig(), listings, {}, ['gif', 'webp']),
+    planRules(makeImageConfig(), listings, {}),
   );
   assert.equal(plan.variant, request);
   assert.equal(plan.identity, getPreviewIdentity(listings, '@20x20', 'webp'));
@@ -270,6 +270,24 @@ test("with beforeSteps the box is at least the source's own size", () => {
     width: 6000,
     height: 4000,
   });
+});
+
+test("a vector box stays within the pixel budget, and not below the source's own size when that fits", () => {
+  const boxOf = (width: number, height: number, scale: number) => {
+    const vector = info(width, height, { vector: true });
+    const plans = planVariants(
+      vector,
+      [size(Math.ceil(width * scale), undefined)],
+      rules(),
+    );
+    return decodeBox(vector, plans, {
+      atLeastOwnSize: true,
+      pixelBudget: 1_000_000,
+    });
+  };
+  assert.deepEqual(boxOf(100, 100, 2), { width: 200, height: 200 });
+  assert.deepEqual(boxOf(200, 2000, 5), { width: 315, height: 3156 });
+  assert.deepEqual(boxOf(1000, 1000, 1.1), { width: 1000, height: 1000 });
 });
 
 test('the box follows the capped sizes, not the requested ones', () => {

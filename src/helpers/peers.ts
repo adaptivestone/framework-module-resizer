@@ -1,7 +1,5 @@
-// The AWS drivers need optional peers, so a driver is imported only when the config selects it,
-// and a missing peer becomes an error that names the config and the packages to install. Before
-// any import, probePeers asks the module resolver whether the peers are there, which loads
-// nothing, so a backend whose SDK is missing can be left out without touching its driver.
+// The AWS drivers need optional peers, so a driver imports its SDK on the first call that needs
+// it, and a missing peer becomes an error that names the config and the packages to install.
 import { ResizeSetupError } from '../errors.ts';
 
 const isModuleNotFound = (err: unknown): err is Error & { code: string } =>
@@ -36,9 +34,22 @@ export function missingPackageOf(err: unknown): string | undefined {
   )?.[1];
 }
 
+/** `load`, run once for all callers. A run that rejects is forgotten: the next call runs again. */
+export function once<T>(load: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | undefined;
+  return () => {
+    running ??= load().catch((err: unknown) => {
+      running = undefined;
+      throw err;
+    });
+    return running;
+  };
+}
+
 /**
- * Import a driver module. A missing package among `peers` is ResizeSetupError RESIZE_PEER_MISSING
- * naming `driver` and `where` (the config that selects it); any other failure stays as it is.
+ * Import what a driver needs. A missing package among `peers` is ResizeSetupError
+ * RESIZE_PEER_MISSING naming `driver` and `where` (what selects it); any other failure stays as it
+ * is.
  */
 export async function importDriver<T>(
   load: () => Promise<T>,
@@ -55,28 +66,4 @@ export async function importDriver<T>(
     }
     throw err;
   }
-}
-
-/**
- * The RESIZE_PEER_MISSING error of the first of `peers` that `resolve` cannot find (the same
- * error importDriver throws), or undefined when every peer resolves. `resolve` is the caller's
- * import.meta.resolve, which loads nothing; any other resolution failure counts as found, so the
- * driver's own import reports it.
- */
-export function probePeers(
-  peers: readonly string[],
-  driver: string,
-  where: string,
-  resolve: (specifier: string) => string,
-): ResizeSetupError | undefined {
-  for (const peer of peers) {
-    try {
-      resolve(peer);
-    } catch (err) {
-      if (isModuleNotFound(err)) {
-        return peerMissing(driver, peer, peers, where, err);
-      }
-    }
-  }
-  return undefined;
 }

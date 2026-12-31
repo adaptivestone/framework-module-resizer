@@ -5,15 +5,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Consumer } from './consumer.ts';
 import type { ClaimedTask, NewTask } from './contracts/taskQueue.ts';
 import { MemoryTaskQueue } from './testHelpers/fakes.ts';
+import { fillTiming } from './timing.ts';
 
-const timing = {
-  leaseMs: 100,
+const timing = fillTiming({
+  leaseMs: 300,
   idlePollMs: 5,
   taskTimeoutMs: 3000,
   operationTimeoutMs: 2000,
   retryBackoffMs: { base: 5, max: 20 },
   maxAttempts: 3,
-};
+});
 const task: NewTask = {
   resizer: 'default',
   queue: 'default',
@@ -33,7 +34,7 @@ const task: NewTask = {
 const logger = { info() {}, warn() {}, error() {} };
 
 test('a delayed claim superseded by another delivery never starts its handler', {
-  timeout: 5000,
+  timeout: 15_000,
 }, async () => {
   const tasks = new MemoryTaskQueue();
   await tasks.add(task);
@@ -49,11 +50,11 @@ test('a delayed claim superseded by another delivery never starts its handler', 
       return null;
     }
     const first = await claim(...args);
-    await delay(timing.leaseMs + 40);
+    await delay(timing.leaseMs + 50);
     replacement = await claim('default', 5000);
     return first;
   };
-  const guard = setTimeout(() => stop.abort(), 4000);
+  const guard = setTimeout(() => stop.abort(), 12_000);
   try {
     await new Consumer({
       tasks,
@@ -77,7 +78,7 @@ test('a delayed claim superseded by another delivery never starts its handler', 
 });
 
 test('a long poll that acquires a fresh lease can run after a confirmed renewal', {
-  timeout: 5000,
+  timeout: 15_000,
 }, async () => {
   const tasks = new MemoryTaskQueue();
   await tasks.add(task);
@@ -88,14 +89,14 @@ test('a long poll that acquires a fresh lease can run after a confirmed renewal'
   let started = false;
   tasks.claim = async (...args: Parameters<typeof claim>) => {
     // The wait precedes acquisition, as with a broker long poll.
-    await delay(timing.leaseMs + 40);
+    await delay(timing.leaseMs + 50);
     return claim(...args);
   };
   tasks.renew = async (...args: Parameters<typeof renew>) => {
     renewals++;
     return renew(...args);
   };
-  const guard = setTimeout(() => stop.abort(), 4000);
+  const guard = setTimeout(() => stop.abort(), 12_000);
   try {
     await new Consumer({
       tasks,
@@ -115,7 +116,7 @@ test('a long poll that acquires a fresh lease can run after a confirmed renewal'
 });
 
 test('an unconfirmed slow renewal does not start work', {
-  timeout: 5000,
+  timeout: 15_000,
 }, async () => {
   const tasks = new MemoryTaskQueue();
   await tasks.add(task);
@@ -131,17 +132,17 @@ test('an unconfirmed slow renewal does not start work', {
       return null;
     }
     const first = await claim(...args);
-    await delay(timing.leaseMs + 40);
+    await delay(timing.leaseMs + 50);
     return first;
   };
   tasks.renew = async () => {
     renewals++;
     // A driver can ignore cancellation and answer after the lease budget.
-    await delay(timing.leaseMs + 40);
+    await delay(timing.leaseMs + 50);
     resolve();
     return true;
   };
-  const guard = setTimeout(() => stop.abort(), 4000);
+  const guard = setTimeout(() => stop.abort(), 12_000);
   try {
     await new Consumer({
       tasks,

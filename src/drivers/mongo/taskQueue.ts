@@ -32,7 +32,6 @@ import {
 import { randomHex } from '../../helpers/random.ts';
 import { canonicalizeVariants } from '../../helpers/variants.ts';
 import type {
-  EnqueueReceipt,
   MissingPreview,
   QueueTimingOptions,
   ResizeLogger,
@@ -161,6 +160,7 @@ interface GateDoc {
   status: string;
   cooldownUntil?: Date | null;
   previews?: MissingPreview[];
+  demandVersion?: number;
 }
 
 export class MongoTaskQueue extends TaskQueue {
@@ -260,7 +260,8 @@ export class MongoTaskQueue extends TaskQueue {
   #model(): TaskModel | null {
     const model = this.#getModel();
     if (!model) {
-      this.#logger.error(
+      logNeverThrow(
+        this.#logger,
         'resize mongo queue: the ResizeTask model is not registered — scaffold src/models/ResizeTask.ts',
       );
       return null;
@@ -302,7 +303,13 @@ export class MongoTaskQueue extends TaskQueue {
         // would be queued.
         const active = (await model.findOne(
           { ...gate, active: true },
-          { _id: 1, status: 1, cooldownUntil: 1, previews: 1 },
+          {
+            _id: 1,
+            status: 1,
+            cooldownUntil: 1,
+            previews: 1,
+            demandVersion: 1,
+          },
           {
             readPreference: 'primary',
             ...(opts?.signal ? { signal: opts.signal } : {}),
@@ -333,9 +340,13 @@ export class MongoTaskQueue extends TaskQueue {
                   {
                     $addToSet: { previews: { $each: additional } },
                     $inc: { demandVersion: 1 },
+                    // The new demand gets every attempt: those before say nothing about it, such as
+                    // the crashes on an original that was replaced since.
+                    $set: { attempts: 0 },
                   },
                   {
                     returnDocument: 'after',
+                    writeConcern: { w: 'majority' },
                     ...(opts?.signal ? { signal: opts.signal } : {}),
                   },
                 );
@@ -346,12 +357,16 @@ export class MongoTaskQueue extends TaskQueue {
                 }
                 return { status: 'added', taskId: String(active._id) };
               }
-              // The primary read already observed the complete runnable payload. Dispatch uses
-              // the same conflict checks as findActive, without reading this row a second time.
+              const confirmed = await confirmRunnable(model, active, opts);
+              // The task ended since the read: the next round takes over its gate.
+              if (!confirmed) {
+                continue;
+              }
+              // The complete runnable payload: dispatch accepts what it holds.
               return {
                 status: 'in-flight',
                 taskId: String(active._id),
-                previews,
+                previews: canonicalizeVariants(confirmed.previews ?? []),
               };
             }
             return { status: 'in-flight', taskId: String(active._id) };
@@ -546,12 +561,13 @@ export class MongoTaskQueue extends TaskQueue {
     );
   }
 
-  // Due at once, and the claim's attempt taken back. The task keeps the gate and its times.
+  // Due at once, and the claim's attempt taken back, unless new demand set the count to 0 since. The
+  // task keeps the gate and its times.
   async release(
     task: ClaimedTask,
     opts?: QueueOperationOptions,
   ): Promise<boolean> {
-    return this.#fenced(
+    const released = await this.#fenced(
       task,
       {
         $set: {
@@ -563,42 +579,9 @@ export class MongoTaskQueue extends TaskQueue {
         $inc: { attempts: -1 },
       },
       opts,
+      this.#claimedDemand(task),
     );
-  }
-
-  // The gate while it is pending or processing. A dead task still holding the gate is not
-  // reported: nothing will run it.
-  async findActive(
-    query: {
-      resizer: string;
-      mediaId: string;
-      pipeline: string;
-      queue: string;
-    },
-    opts?: QueueOperationOptions,
-  ): Promise<EnqueueReceipt[]> {
-    const model = this.#model();
-    if (!model) {
-      return [];
-    }
-    const doc = (await model.findOne(
-      {
-        resizer: query.resizer,
-        fileId: query.mediaId,
-        pipeline: query.pipeline,
-        queue: query.queue,
-        active: true,
-        status: { $in: ['pending', 'processing'] },
-      },
-      null,
-      {
-        readPreference: 'primary',
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      },
-    )) as TaskDoc | null;
-    return doc
-      ? [{ taskId: String(doc._id), previews: doc.previews ?? [] }]
-      : [];
+    return released || this.#continueDemand(task, opts);
   }
 
   // The lease token and status are the fence: an expired-but-unclaimed lease may still finish
@@ -697,6 +680,54 @@ async function insertActive(
   }
 }
 
+/** The filter of a task that a worker will run. */
+const RUNNABLE = {
+  active: true,
+  status: { $in: ['pending', 'processing'] },
+};
+
+/**
+ * The demand of `row`, a runnable task just read from the primary, that can no longer roll back on a
+ * failover; null when the task has ended meanwhile. A majority read shows it at no cost for a row
+ * that is not brand new. It trails the primary, so on its own it would show a finished task as
+ * active. Otherwise a write that changes nothing waits until the row's earlier writes are on a
+ * majority.
+ */
+async function confirmRunnable(
+  model: TaskModel,
+  row: GateDoc,
+  opts?: QueueOperationOptions,
+): Promise<GateDoc | null> {
+  const signal = opts?.signal ? { signal: opts.signal } : {};
+  try {
+    const held = await model.findOne(
+      { _id: row._id, demandVersion: row.demandVersion, ...RUNNABLE },
+      { _id: 1, previews: 1 },
+      {
+        readPreference: 'primary',
+        readConcern: { level: 'majority' },
+        ...signal,
+      },
+    );
+    if (held) {
+      return held;
+    }
+  } catch {
+    // A server can refuse majority reads (enableMajorityReadConcern: false). The write decides, and
+    // reports an abort or a lost connection.
+  }
+  return await model.findOneAndUpdate(
+    { _id: row._id, ...RUNNABLE },
+    { $set: { active: true } },
+    {
+      returnDocument: 'after',
+      timestamps: false,
+      writeConcern: { w: 'majority' },
+      ...signal,
+    },
+  );
+}
+
 // A gate row that add() may take over: a completed row (a worker from before the gate leaves it
 // active), or a dead row whose cooldown has passed (such a worker sets none). takeOverRule is the
 // rule as a filter for the retiring update; canTakeOver applies it to the row add() has read.
@@ -791,8 +822,8 @@ interface ConnectionLike {
 
 /**
  * Reject unless the model's collection has the gate index: without it concurrent adds can each
- * store a task (no index), or every add after a completed task is in flight with no id (a unique
- * index without the partial filter). A model that exposes no collection is not checked. It lists
+ * store a task (no index), or every add after a completed task is unconfirmed (a unique index
+ * without the partial filter). A model that exposes no collection is not checked. It lists
  * the indexes on the primary, as the gate read does.
  *
  * With `background` (the check of the first added task), a NamespaceNotFound answer rejects with
@@ -883,7 +914,7 @@ function missingGateCost(onGateKeys: IndexInfo[]): string {
     return 'concurrent adds can each store a duplicate active task';
   }
   return unique.some((index) => index.partialFilterExpression === undefined)
-    ? 'every add after a completed task is in flight with no id and nothing is queued'
+    ? 'every add after a completed task is unconfirmed and nothing is queued'
     : 'one active task per media, pipeline and queue is not guaranteed';
 }
 

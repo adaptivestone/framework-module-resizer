@@ -3,21 +3,15 @@
 // queues that share one row store (oldest-first claims, fenced leases, retry times and dead tasks).
 // MemoryTaskQueue behaves like the database queue: it gates by task (one active task per Resizer,
 // media, pipeline and queue, and a dead task holds the gate until its cooldown ends), filters
-// claims by Resizer, gives tasks back with `release` and answers findActive. PlainTaskQueue has
+// claims by Resizer, gives tasks back with `release`. PlainTaskQueue has
 // the SQS shape and stores every task; ReleasingTaskQueue adds `release` to it. observedQueue
-// wraps one so a test can stop an idle worker once its work is handled. fakeQueueDriver is a queue
-// driver factory over PlainTaskQueue; fakeDatabaseParts are database parts whose task queue is a
-// MemoryTaskQueue; memoryStorage keeps files in a map; memoryStorageDriver and
-// fakeDatabaseDriver are the storage and database drivers a test registers by name;
-// silentLogger drops every message; recordingMetrics keeps every metrics call; refKey reads the
+// wraps one so a test can stop an idle worker once its work is handled. fakeDatabaseParts are
+// database parts whose task queue is a MemoryTaskQueue; memoryStorage keeps files in a map;
+// memoryStorageDriver is the storage driver a test registers by name;
+// silentLogger drops every message; recordedMetrics keeps the lines of a Metrics; refKey reads the
 // key of a fake storage ref; asS3Client types a recording fake as the S3 SDK client.
 import type { S3Client } from '@aws-sdk/client-s3';
-import type {
-  DatabaseDriver,
-  DatabaseParts,
-  QueueDriver,
-  StorageDriver,
-} from '../contracts/drivers.ts';
+import type { DatabaseParts, StorageDriver } from '../contracts/drivers.ts';
 import type { LockStore } from '../contracts/locks.ts';
 import type {
   LoadedMedia,
@@ -25,11 +19,6 @@ import type {
   MediaInvalidation,
   MediaStore,
 } from '../contracts/media.ts';
-import type {
-  MetricContext,
-  MetricLabels,
-  ResizeMetrics,
-} from '../contracts/metrics.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
 import {
   type ClaimedTask,
@@ -44,8 +33,8 @@ import { storedDims } from '../freshness.ts';
 import { generationKeys } from '../helpers/mediaRevision.ts';
 import { randomHex } from '../helpers/random.ts';
 import { canonicalizeVariants } from '../images.ts';
+import { Metrics } from '../metrics.ts';
 import type {
-  EnqueueReceipt,
   MediaLike,
   Preview,
   QueueTimingOptions,
@@ -78,45 +67,13 @@ export const silentLogger: ResizeLogger = {
   error() {},
 };
 
-/** One call a recordingMetrics() sink received; labels and context default to {}. */
-export interface MetricCall {
-  kind: 'count' | 'timing';
-  name: string;
-  value: number;
-  labels: MetricLabels;
-  context: MetricContext;
-}
-
-/** A metrics sink that keeps every call in `calls` and counts its flush() calls in `flushes`. */
-export function recordingMetrics(): ResizeMetrics & {
-  calls: MetricCall[];
-  flushes: number;
-} {
-  const calls: MetricCall[] = [];
-  const sink = {
-    calls,
-    flushes: 0,
-    count: (
-      name: string,
-      value: number,
-      labels: MetricLabels = {},
-      context: MetricContext = {},
-    ) => {
-      calls.push({ kind: 'count', name, value, labels, context });
-    },
-    timing: (
-      name: string,
-      value: number,
-      labels: MetricLabels = {},
-      context: MetricContext = {},
-    ) => {
-      calls.push({ kind: 'timing', name, value, labels, context });
-    },
-    flush: () => {
-      sink.flushes += 1;
-    },
+/** A Resizer's metrics that write their lines to `lines`. */
+export function recordedMetrics(): { metrics: Metrics; lines: string[] } {
+  const lines: string[] = [];
+  const info = (line: string) => {
+    lines.push(line);
   };
-  return sink;
+  return { metrics: new Metrics('default', { ...silentLogger, info }), lines };
 }
 
 /** In-memory locks (no expiry). Owners are honoured: only the holder extends or releases a lock. */
@@ -316,7 +273,7 @@ export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
       (async (args) => {
         const doc = docs.get(args.mediaId);
         if (!doc) {
-          return { status: 'gone', removed: [], generations: {} };
+          return { status: 'gone', removed: [] };
         }
         const keys = generationKeys({
           resizer: args.resizer,
@@ -349,11 +306,7 @@ export function fakeMedia(parts: FakeMediaOptions = {}): FakeMediaStore {
           }
         }
         schedule(doc, removed, args.resizer, args.cleanup?.notBefore);
-        return {
-          status: 'committed',
-          removed,
-          generations: { ...doc.resizeGenerations },
-        };
+        return { status: 'committed', removed };
       }),
     pendingCleanup:
       parts.pendingCleanup ??
@@ -635,6 +588,11 @@ export class MemoryTaskQueue extends RowQueue {
             gate.demandVersion = (gate.demandVersion ?? 0) + 1;
             return { status: 'added', taskId: gate.id };
           }
+          return {
+            status: 'in-flight',
+            taskId: gate.id,
+            previews: gate.task.previews,
+          };
         }
         return { status: 'in-flight', taskId: gate.id };
       }
@@ -703,24 +661,10 @@ export class MemoryTaskQueue extends RowQueue {
   async release(task: ClaimedTask): Promise<boolean> {
     return this.giveBack(task);
   }
-
-  /** The gate, while it is pending or processing; a dead task is never reported. */
-  async findActive(query: {
-    resizer: string;
-    mediaId: string;
-    pipeline: string;
-    queue: string;
-  }): Promise<EnqueueReceipt[]> {
-    const gate = this.#gate(query);
-    if (!gate || (gate.status !== 'pending' && gate.status !== 'processing')) {
-      return [];
-    }
-    return [{ taskId: gate.id, previews: gate.task.previews }];
-  }
 }
 
 /**
- * The SQS shape: no gate, no claim filter and no findActive. Every `add` stores a row, and any
+ * The SQS shape: no gate and no claim filter. Every `add` stores a row, and any
  * worker may claim any Resizer's task.
  */
 export class PlainTaskQueue extends RowQueue {}
@@ -783,34 +727,9 @@ export function sigtermOnceClaimed(
   };
 }
 
-/**
- * A queue driver with the given `validate` (none by default): its `fromConfig` builds a
- * PlainTaskQueue serving exactly the names of the entries it is given, each with its entry's
- * timing, and keeps each queue it built in `built`.
- */
-export function fakeQueueDriver(
-  validate?: QueueDriver['validate'],
-): QueueDriver & { built: PlainTaskQueue[] } {
-  const built: PlainTaskQueue[] = [];
-  return {
-    ...(validate ? { validate } : {}),
-    built,
-    fromConfig: (entries) => {
-      const tasks = new PlainTaskQueue({
-        queues: entries.map((entry) => entry.name),
-        queueTiming: Object.fromEntries(
-          entries.map((entry) => [entry.name, entry.timing]),
-        ),
-      });
-      built.push(tasks);
-      return tasks;
-    },
-  };
-}
-
 /** What DatabaseParts.taskQueue is given. */
 export type DatabaseTaskQueueOptions = Parameters<
-  NonNullable<DatabaseParts['taskQueue']>
+  DatabaseParts['taskQueue']
 >[0];
 
 /** Database parts as fakeDatabaseParts() builds them, with its records. */
@@ -925,25 +844,4 @@ export function docMedia(
       return invalidate(args);
     },
   });
-}
-
-/**
- * A database driver whose `fromConfig` builds fakeDatabaseParts() over docMedia(docs); each parts
- * object it built is kept in `built`.
- */
-export function fakeDatabaseDriver(): DatabaseDriver & {
-  docs: Map<string, MediaLike>;
-  built: FakeDatabaseParts[];
-} {
-  const docs = new Map<string, MediaLike>();
-  const built: FakeDatabaseParts[] = [];
-  return {
-    docs,
-    built,
-    fromConfig: () => {
-      const parts = fakeDatabaseParts(docMedia(docs));
-      built.push(parts);
-      return parts;
-    },
-  };
 }

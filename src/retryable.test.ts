@@ -7,24 +7,18 @@ import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, type TestContext, test } from 'node:test';
 import sharp from 'sharp';
 import { Catalog } from './catalog.ts';
 import defaultResizeConfig from './config/resize.ts';
-import type { SourceDecoder } from './contracts/decoder.ts';
 import type { LoadedMedia } from './contracts/media.ts';
 import type { ResizeStorage } from './contracts/storage.ts';
-import { createDecoderSet, DecoderSet } from './decoderSet.ts';
 import { SharpDecoder } from './decoders/sharp.ts';
-import { SvgDecoder } from './decoders/svg.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import { S3Storage } from './drivers/s3.ts';
-import { SharpEngine } from './engines/sharp.ts';
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import {
   ResizeConfigError,
   ResizeError,
-  ResizeGenerateError,
   ResizeMediaError,
   ResizeSecurityError,
   ResizeSetupError,
@@ -33,14 +27,11 @@ import {
 import { writeExpectation } from './helpers/mediaRevision.ts';
 import { importDriver } from './helpers/peers.ts';
 import { requireMediaId } from './images.ts';
+import { Metrics } from './metrics.ts';
 import { PipelineRegistry } from './pipelines.ts';
 import { validateResizeConfig } from './resizeConfig.ts';
-import {
-  processorOf,
-  Resizer,
-  type ResizerOptions,
-  resetResizerForTests,
-} from './resizer.ts';
+import { processorOf, Resizer, resetResizerForTests } from './resizer.ts';
+import { RESIZE_ERROR_CODES } from './testHelpers/errorCodes.ts';
 import { errorTableRows } from './testHelpers/errorTable.ts';
 import {
   asS3Client,
@@ -71,44 +62,20 @@ const jpeg = await sharp(png).jpeg().toBuffer();
 const cutJpeg = jpeg.subarray(0, jpeg.length >> 1); // passes inspect, fails at render
 const svg = (attrs: string) =>
   Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"${attrs}/>`);
-const pdfInfo = {
-  format: 'pdf',
-  contentType: 'application/pdf',
-  width: 4,
-  height: 4,
-};
-const decoder = (over = {}) =>
-  ({
-    formats: ['pdf'],
-    inspect: async () => pdfInfo,
-    render: async () => {
-      throw new Error('render failed');
-    },
-    ...over,
-  }) as unknown as SourceDecoder;
-const rejectingWith = (code: string) =>
-  decoder({
-    inspect: async () => {
-      throw new ResizeMediaError('no', { code, retryable: false });
-    },
-  });
-const refusing = rejectingWith('RESIZE_SOURCE_FORMAT_UNSUPPORTED');
-const crashing = decoder({
-  inspect: async () => {
-    throw new Error('crash');
-  },
-});
-const uploader = (
-  decoders: DecoderSet,
-  {
-    config = {},
-    storage = memoryStorage().storage,
-  }: { config?: DeepPartial<ResizeConfig>; storage?: unknown } = {},
-) =>
+/** What Sharp reads in every header for the rest of the test. */
+const headers = (t: TestContext, meta: { format: string; width?: number }) =>
+  t.mock.method(sharp.prototype, 'metadata', async () => meta);
+const uploader = ({
+  config = {},
+  storage = memoryStorage().storage,
+}: {
+  config?: DeepPartial<ResizeConfig>;
+  storage?: unknown;
+} = {}) =>
   new Uploader({
     storage: storage as ResizeStorage,
-    decoders,
     config: makeImageConfig(config),
+    metrics: new Metrics('default', silentLogger),
   });
 const upload = (
   body: unknown,
@@ -120,28 +87,25 @@ const upload = (
     config?: DeepPartial<ResizeConfig>;
     storage?: unknown;
   } = {},
-) => uploader(createDecoderSet(), opts).upload({ body, visibility } as never);
-const uploadThrough = (
-  one: SourceDecoder,
-  config?: DeepPartial<ResizeConfig>,
-) =>
-  uploader(new DecoderSet([one]), { config }).upload({
-    body: png,
-    visibility: 'private',
-  });
+) => uploader(opts).upload({ body, visibility } as never);
 let names = 0;
-const renderInline = async (
-  input: { media?: MediaLike; pipeline?: string } = {},
-  parts: Partial<ResizerOptions> = {},
-) => {
+const renderInline = async ({
+  media: given,
+  pipeline = 'default',
+  body = png,
+}: {
+  media?: MediaLike;
+  pipeline?: string;
+  body?: Buffer;
+}) => {
   const { storage } = memoryStorage();
   const storageRef = await storage.upload({
     key: 'k',
-    body: png,
+    body,
     contentType: 'image/png',
     visibility: 'private',
   });
-  const media = input.media ?? {
+  const media = given ?? {
     id: 'm',
     original: {
       storageRef,
@@ -161,20 +125,14 @@ const renderInline = async (
     storage,
     media: docMedia(new Map([['m', media]])),
     config,
-    ...parts,
   });
   await resizer.ready();
   const variants = new Catalog(
     previewProfiles,
     resizer.config,
     new PipelineRegistry(),
-    parts.engine ?? new SharpEngine(),
   ).select(['preview'])[0].variants;
-  return processorOf(resizer).generate(
-    media,
-    input.pipeline ?? 'default',
-    variants,
-  );
+  return processorOf(resizer).generate(media, pipeline, variants);
 };
 // deleteMedia() of media m, whose document the load finds or not, on a storage with or without
 // delete().
@@ -213,7 +171,11 @@ const put = {
 // A variable, so tsc does not try to resolve it.
 const notAPackage = 'a-package-that-is-not-there';
 
-const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
+const rows: [
+  code: string,
+  retryable: boolean,
+  trigger: (t: TestContext) => unknown,
+][] = [
   // The class defaults.
   [
     'RESIZE_ERROR',
@@ -255,14 +217,6 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     false,
     () => {
       throw new ResizeSecurityError('m');
-    },
-  ],
-  // false only when every variant failed with false: processor.test.ts.
-  [
-    'RESIZE_GENERATE_FAILED',
-    true,
-    () => {
-      throw new ResizeGenerateError({ mediaId: 'm', failed: 1, requested: 1 });
     },
   ],
   [
@@ -320,12 +274,15 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   [
     'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
     false,
-    () => new DecoderSet([refusing]).identify(png, limits),
+    (t) => {
+      headers(t, { format: 'exr' });
+      return new SharpDecoder().inspect(png, limits);
+    },
   ],
   [
     'RESIZE_SVG_DIMENSIONS_UNSUPPORTED',
     false,
-    () => new SvgDecoder().inspect(svg(' width="1" height="100000"'), limits),
+    () => new SharpDecoder().inspect(svg(' width="1" height="100000"'), limits),
   ],
   // A task or generate(), true: time or a deploy can fix it.
   [
@@ -337,19 +294,6 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     'RESIZE_S3_EMPTY_BODY',
     true,
     () => s3.download({ bucket: 'pub', key: 'k' }),
-  ],
-  [
-    'RESIZE_DECODER_MISSING',
-    true,
-    () => new DecoderSet([refusing]).identify(png, limits, 'tiff'),
-  ],
-  [
-    'RESIZE_DECODER_INVALID',
-    true,
-    () =>
-      new DecoderSet([
-        decoder({ inspect: async () => ({ format: 'pdf' }) }),
-      ]).identify(png, limits),
   ],
   ['RESIZE_PIPELINE_UNKNOWN', true, () => renderInline({ pipeline: 'nope' })],
   [
@@ -366,28 +310,13 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   [
     'RESIZE_SOURCE_DECODE_FAILED',
     true,
-    () =>
-      renderInline(
-        {},
-        {
-          decoders: [
-            decoder({
-              formats: ['png'],
-              inspect: async () => ({
-                ...pdfInfo,
-                format: 'png',
-                contentType: 'image/png',
-              }),
-            }),
-          ],
-        },
-      ),
+    () => renderInline({ body: Buffer.from('text') }),
   ],
   [
     'RESIZE_SVG_RENDER_FAILED',
     true,
     () =>
-      new SvgDecoder().render(
+      new SharpDecoder().render(
         svg(' width="4" height="4"'),
         { width: 4, height: 4 },
         {
@@ -397,6 +326,7 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
             contentType: 'image/svg+xml',
             width: 4,
             height: 4,
+            vector: true,
           },
           frames: 1,
           signal: AbortSignal.abort(),
@@ -486,16 +416,30 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     false,
     () => upload(png, { config: { upload: { formats: ['jpeg'] } } }),
   ],
-  ['RESIZE_ORIGINAL_FORMAT_UNSUPPORTED', false, () => uploadThrough(refusing)],
+  [
+    'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED',
+    false,
+    (t) => {
+      headers(t, { format: 'exr' });
+      return upload(png);
+    },
+  ],
   [
     'RESIZE_ORIGINAL_METADATA_MISSING',
     false,
-    () => uploadThrough(rejectingWith('RESIZE_SOURCE_METADATA_MISSING')),
+    (t) => {
+      headers(t, { format: 'png' });
+      return upload(png);
+    },
   ],
   [
     'RESIZE_ORIGINAL_SVG_PUBLIC',
     false,
-    () => upload(svg(' width="4" height="4"'), { visibility: 'public' }),
+    () =>
+      upload(svg(' width="4" height="4"'), {
+        visibility: 'public',
+        config: { upload: { formats: ['svg'] } },
+      }),
   ],
   [
     'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
@@ -506,7 +450,7 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     'RESIZE_ORIGINAL_TOO_SMALL',
     false,
     () =>
-      uploader(createDecoderSet()).upload({
+      uploader().upload({
         body: png,
         visibility: 'private',
         accept: { minWidth: 65 },
@@ -517,23 +461,18 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     false,
     () => upload(cutJpeg, { config: { upload: { verify: 'decode' } } }),
   ],
-  [
-    'RESIZE_ORIGINAL_PUBLIC_REFUSED',
-    false,
-    () =>
-      uploader(new DecoderSet([decoder()]), {
-        config: { upload: { formats: ['pdf'] } },
-      }).upload({ body: png, visibility: 'public' }),
-  ],
   // An upload, true: the bytes may be fine.
-  ['RESIZE_ORIGINAL_INSPECT_FAILED', true, () => uploadThrough(crashing)],
+  // Only the magic bytes: Sharp fails without a word on the bytes.
+  ['RESIZE_ORIGINAL_INSPECT_FAILED', true, () => upload(png.subarray(0, 8))],
   [
     'RESIZE_ORIGINAL_VERIFY_FAILED',
     true,
-    () =>
-      uploadThrough(decoder(), {
-        upload: { verify: 'decode', formats: ['pdf'] },
-      }),
+    (t) => {
+      t.mock.method(SharpDecoder.prototype, 'render', async () => {
+        throw new Error('timeout: 5% complete');
+      });
+      return upload(png, { config: { upload: { verify: 'decode' } } });
+    },
   ],
   [
     'RESIZE_ORIGINAL_UPLOAD_FAILED',
@@ -550,17 +489,13 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   [
     'RESIZE_ADOPT_MAX_BYTES_INVALID',
     false,
-    () =>
-      uploader(createDecoderSet()).adopt({
-        storageRef: { key: 'k' },
-        maxBytes: 0,
-      }),
+    () => uploader().adopt({ storageRef: { key: 'k' }, maxBytes: 0 }),
   ],
   [
     'RESIZE_UPLOAD_ACCEPT_INVALID',
     false,
     () =>
-      uploader(createDecoderSet()).upload({
+      uploader().upload({
         body: png,
         visibility: 'private',
         accept: { formats: ['jpg'] },
@@ -570,7 +505,7 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
     'RESIZE_ORIGINAL_DOWNLOAD_FAILED',
     true,
     () =>
-      uploader(createDecoderSet(), {
+      uploader({
         storage: {
           download: async () => {
             throw new Error('x');
@@ -593,9 +528,9 @@ const rows: [code: string, retryable: boolean, trigger: () => unknown][] = [
   ['RESIZE_STORAGE_DELETE_MISSING', false, () => deleteMedia(null, false)],
 ];
 for (const [code, retryable, trigger] of rows) {
-  test(`${code} is retryable: ${retryable}`, async () => {
+  test(`${code} is retryable: ${retryable}`, async (t) => {
     await assert.rejects(
-      async () => trigger(),
+      async () => trigger(t),
       (err: ResizeError) => {
         assert.equal(err.code, code);
         assert.equal(err.retryable, retryable);
@@ -621,7 +556,7 @@ for (const [cause, storage, namespace] of refusals) {
   test(`RESIZE_ORIGINAL_UPLOAD_FAILED is retryable: false when its cause is ${cause}`, async () => {
     await assert.rejects(
       async () =>
-        uploader(createDecoderSet(), { storage }).upload({
+        uploader({ storage }).upload({
           body: png,
           visibility: 'private',
           ...(namespace === undefined ? {} : { namespace }),
@@ -640,7 +575,7 @@ for (const [cause, storage, namespace] of refusals) {
 // Reached by a task, where a real run belongs in another test file. That test asserts this value;
 // here the file must at least hold the code.
 const elsewhere: [code: string, retryable: boolean, file: string][] = [
-  ['RESIZE_SOURCE_METADATA_MISSING', false, 'uploader.test.ts'],
+  ['RESIZE_SOURCE_METADATA_MISSING', false, 'decoders/sharp.test.ts'],
   ['RESIZE_SVG_RENDER_TIMEOUT', false, 'helpers/svgRaster.test.ts'],
   ['RESIZE_TASK_MAX_ATTEMPTS', false, 'consumer.test.ts'],
   ['RESIZE_TASK_TIMEOUT', true, 'consumer.test.ts'],
@@ -649,14 +584,14 @@ const elsewhere: [code: string, retryable: boolean, file: string][] = [
   ['RESIZE_SVG_RENDER_UNAVAILABLE', true, 'helpers/svgRaster.test.ts'],
   ['RESIZE_PIPELINE_STEP_INVALID', true, 'processor.test.ts'],
   ['RESIZE_STORAGE_DOWNLOAD_INVALID', true, 'processor.test.ts'],
-  ['RESIZE_SVG_PUBLIC_PREVIEW', true, 'render.test.ts'], // a custom engine's output: a deploy can fix it
-  ['RESIZE_ENGINE_INVALID', true, 'render.test.ts'],
   ['RESIZE_PREVIEW_STORAGE_REF_INVALID', true, 'processor.test.ts'],
   ['RESIZE_MEDIA_CLEANUP_INVALID', false, 'deleteMedia.test.ts'],
   ['RESIZE_MEDIA_COMMIT_RESULT_INVALID', false, 'processor.test.ts'],
-  // The one exception to "a deploy included" (design C1): a deploy that fixes the store would help,
-  // but every retry until then costs a render, an upload and an orphaned file.
-  ['RESIZE_MEDIA_ROW_NOT_KEPT', false, 'processor.test.ts'],
+  [
+    'RESIZE_MEDIA_ROW_NOT_KEPT',
+    true,
+    'drivers/mongo/media.mongo.integration.test.ts',
+  ],
 ];
 test('each code asserted elsewhere is in the test file named', () => {
   for (const [code, , file] of elsewhere) {
@@ -682,26 +617,21 @@ const NOT_READ = [
   'RESIZE_CONFIG_QUEUE_INVALID',
   'RESIZE_CONFIG_QUEUE_LEASE_INVALID',
   'RESIZE_CONFIG_QUEUE_UNKNOWN',
-  'RESIZE_CONFIG_REMOVED_KEY',
   'RESIZE_CONFIG_STORAGE_MISSING',
   'RESIZE_CONFIG_UPLOAD_FORMATS_INVALID',
   'RESIZE_CONFIG_UPLOAD_INVALID',
   'RESIZE_CONFIG_UPLOAD_MAX_BYTES_INVALID',
-  'RESIZE_DRIVER_CONFLICT',
   'RESIZE_DRIVER_INVALID',
   'RESIZE_DUPLICATE_RESIZER',
   'RESIZE_ENGINE_FORMAT_UNSUPPORTED',
-  'RESIZE_ENQUEUE_CONFIRM_FAILED',
   'RESIZE_ENQUEUE_LOCK_CONTENDED',
   'RESIZE_ENQUEUE_LOCK_FAILED',
   'RESIZE_ENQUEUE_NO_QUEUE',
   'RESIZE_ENQUEUE_QUEUE_FAILED',
   'RESIZE_ENQUEUE_UNCONFIRMED',
-  'RESIZE_ENQUEUE_VARIANT_CONFLICT',
   'RESIZE_FS_PRIVATE_ROOT_PUBLIC',
   'RESIZE_LOCKS_REQUIRED',
   'RESIZE_MEDIA_REQUIRED',
-  'RESIZE_METRICS_INVALID',
   'RESIZE_MEDIA_COMMIT_MISSING',
   'RESIZE_MONGO_INDEX_MISSING',
   'RESIZE_MONGO_LOCK_MODEL_OUTDATED',
@@ -711,10 +641,8 @@ const NOT_READ = [
   'RESIZE_MONGO_MODEL_REQUIRED',
   'RESIZE_MONGO_NOT_CONNECTED',
   'RESIZE_NAME_INVALID',
-  'RESIZE_NOT_READY',
   'RESIZE_QUEUE_INVALID',
   'RESIZE_QUEUE_NOT_SERVED',
-  'RESIZE_QUEUE_ROUTES_INVALID',
   'RESIZE_QUEUE_SHARED_RESIZER_UNLISTED',
   'RESIZE_SQS_QUEUE_UNKNOWN',
   'RESIZE_SQS_QUEUE_URL_REQUIRED',

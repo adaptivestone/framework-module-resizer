@@ -1,6 +1,6 @@
-// SVG → PNG in a child process with a hard time limit. librsvg renders inside one native call
-// that sharp's `.timeout()` cannot interrupt: a few hundred bytes of filtered shapes can hold a
-// libuv thread for minutes. The child is killed (SIGKILL) at the deadline or when the caller's
+// The size of an SVG, and a PNG of it, from a child process with a hard time limit. librsvg works
+// inside one native call that nothing can interrupt: a few KB of markup can hold a libuv thread for
+// minutes, or crash the process. The child is killed (SIGKILL) at the deadline or when the caller's
 // signal aborts; the parent settles only after the process has exited, so none is left behind.
 import childProcess from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -8,17 +8,18 @@ import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ResizeMediaError, ResizeSetupError } from '../errors.ts';
 
-const PNG_SIGNATURE = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
-
 // How much of the child's stderr an error message carries (its end: the actual failure).
 const STDERR_TAIL = 2000;
+
+// An upload of an SVG starts a process, of about 60 MB, so many at once take turns.
+const MAX_PROCESSES = 4;
+let running = 0;
+const waiting: (() => void)[] = [];
 
 /** The host cannot start the render process at all: a setup problem, not a media one. */
 function unavailable(detail: string, cause?: unknown): ResizeSetupError {
   return new ResizeSetupError(
-    `resize: SVG rendering is unavailable: ${detail}. SVG originals are rendered in a child process: the host must allow child processes (under Node's permission model, --allow-child-process) and ship svgRasterChild.js next to svgRaster.js`,
+    `resize: SVG rendering is unavailable: ${detail}. SVG originals are measured and rendered in a child process: the host must allow child processes (under Node's permission model, --allow-child-process) and ship svgRasterChild.js next to svgRaster.js`,
     { code: 'RESIZE_SVG_RENDER_UNAVAILABLE', cause },
   );
 }
@@ -39,39 +40,97 @@ export function svgRasterChildPath(
   return path;
 }
 
-// Resolved on the first render, not at import: importing the package must not touch the disk.
+// Resolved on the first use, not at import: importing the package must not touch the disk.
 let childScript: string | undefined;
 
-export interface SvgRasterOptions {
-  /** Render density in dpi; 72 renders the SVG at its own size. */
-  density: number;
+interface SvgProcessOptions {
   limitInputPixels: number;
-  /** Kill the render after this long. */
+  /** Kill the process after this long. */
   timeoutMs: number;
-  /** Kill the render when this aborts (the task's lease was lost, the worker stops). */
+  /** Kill the process when this aborts (the task's lease was lost, the worker stops). */
   signal?: AbortSignal;
-  mediaId?: string;
 }
 
-/** Render `svg` to a lossless PNG at `density`, in a child process with a hard time limit. */
+export interface SvgRasterOptions extends SvgProcessOptions {
+  /** The raster's sides. The drawing is scaled to them as a vector. */
+  width: number;
+  height: number;
+  /** The dpi to open the SVG with; default 72. A source sized in mm, in or pt is never denser. */
+  density?: number;
+}
+
+/** Render `svg` to a lossless PNG of the given size. */
 export function rasterizeSvg(
   svg: Buffer,
-  { density, limitInputPixels, timeoutMs, signal, mediaId }: SvgRasterOptions,
+  { density = 72, ...options }: SvgRasterOptions,
 ): Promise<Buffer> {
-  const forMedia = mediaId === undefined ? '' : ` for media ${mediaId}`;
-  const failed = (detail: string, cause?: unknown) =>
-    new ResizeMediaError(`resize: SVG rendering failed${forMedia}: ${detail}`, {
-      mediaId,
-      code: 'RESIZE_SVG_RENDER_FAILED',
-      cause,
-    });
+  return inTurn(() => runChild(svg, { density, ...options }));
+}
+
+export interface SvgSize {
+  /** The size of the header, in whole pixels. */
+  width: number;
+  height: number;
+  /** The size in the markup, which can be fractional. */
+  natural: { width: number; height: number };
+}
+
+/** The size of `svg`. Rejects with Sharp's message for bytes that Sharp does not read as an SVG. */
+export async function measureSvg(
+  svg: Buffer,
+  options: SvgProcessOptions,
+): Promise<SvgSize> {
+  const answer = await inTurn(() =>
+    runChild(svg, { measure: true, ...options }),
+  );
+  const { error, ...size } = JSON.parse(answer.toString()) as SvgSize & {
+    error?: string;
+  };
+  if (error !== undefined) {
+    throw new Error(error);
+  }
+  return size;
+}
+
+/** Runs `job` once fewer than MAX_PROCESSES others run. */
+async function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  if (running < MAX_PROCESSES) {
+    running++;
+  } else {
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  }
+  try {
+    return await job();
+  } finally {
+    const next = waiting.shift();
+    // A waiting job takes over this one's place.
+    if (next) {
+      next();
+    } else {
+      running--;
+    }
+  }
+}
+
+function failed(detail: string, cause?: unknown): ResizeMediaError {
+  return new ResizeMediaError(`resize: the SVG process failed: ${detail}`, {
+    code: 'RESIZE_SVG_RENDER_FAILED',
+    cause,
+  });
+}
+
+/** Runs the child script on `svg` and resolves to what it wrote, after the process has exited. */
+function runChild(
+  svg: Buffer,
+  {
+    signal,
+    ...args
+  }: SvgProcessOptions &
+    ({ measure: true } | { width: number; height: number; density: number }),
+): Promise<Buffer> {
+  const { timeoutMs } = args;
   if (signal?.aborted) {
-    return Promise.reject(
-      failed(
-        'aborted before it started (the abort signal fired)',
-        signal.reason,
-      ),
-    );
+    return Promise.reject(failed('aborted before it started', signal.reason));
   }
 
   return new Promise((resolve, reject) => {
@@ -79,11 +138,11 @@ export function rasterizeSvg(
     try {
       childScript ??= svgRasterChildPath();
       // No shell: the node binary itself, with the child script and its options as arguments.
-      // The PNG comes back on fd 3, a pipe of its own: stdout is discarded, so nothing a host
+      // The answer comes back on fd 3, a pipe of its own: stdout is discarded, so nothing a host
       // preload (NODE_OPTIONS --require/--import, inherited on purpose) prints can corrupt it.
       child = childProcess.spawn(
         process.execPath,
-        [childScript, JSON.stringify({ density, limitInputPixels, timeoutMs })],
+        [childScript, JSON.stringify(args)],
         { stdio: ['pipe', 'ignore', 'pipe', 'pipe'] },
       );
     } catch (err) {
@@ -92,56 +151,55 @@ export function rasterizeSvg(
         err instanceof ResizeSetupError
           ? err
           : unavailable(
-              `the render process could not start (${err instanceof Error ? err.message : String(err)})`,
+              `the process could not start (${err instanceof Error ? err.message : String(err)})`,
               err,
             ),
       );
       return;
     }
-    const png: Buffer[] = [];
+    // Without a free file descriptor (EMFILE) there is no `stdio`, only the error event below.
+    const pipe = child.stdio?.[3];
+    const answer: Buffer[] = [];
     let stderr = '';
     let killedFor: 'timeout' | 'abort' | undefined;
-    let settled = false;
 
     const kill = (reason: 'timeout' | 'abort') => {
       if (killedFor === undefined) {
         killedFor = reason;
         child.kill('SIGKILL');
+        // 'close' waits for the pipes, and a process that a host preload started can hold them open.
+        for (const stream of child.stdio ?? []) {
+          stream?.destroy();
+        }
       }
     };
     const timer = setTimeout(() => kill('timeout'), timeoutMs);
     const onAbort = () => kill('abort');
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const settle = (error: Error | undefined, result?: Buffer) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
+    // A second call changes nothing.
+    const settle = (result: Buffer | Error) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      if (error) {
-        reject(error);
+      if (result instanceof Error) {
+        reject(result);
       } else {
-        resolve(result as Buffer);
+        resolve(result);
       }
     };
 
-    child.stdio[3]?.on('data', (chunk: Buffer) => png.push(chunk));
+    pipe?.on('data', (chunk: Buffer) => answer.push(chunk));
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString('utf8')).slice(-STDERR_TAIL);
     });
     // A child that dies early closes its pipes (EPIPE); its exit status reports why.
     child.stdin?.on('error', () => {});
-    child.stdio[3]?.on('error', () => {});
+    pipe?.on('error', () => {});
     child.on('error', (err) => {
-      // The process could not start at all (ENOENT, EACCES): 'close' may never follow.
+      // The process could not start at all (ENOENT, EMFILE): 'close' may never follow.
       if (child.pid === undefined) {
         settle(
-          unavailable(
-            `the render process could not start (${err.message})`,
-            err,
-          ),
+          unavailable(`the process could not start (${err.message})`, err),
         );
       }
     });
@@ -150,20 +208,15 @@ export function rasterizeSvg(
       if (killedFor === 'timeout') {
         settle(
           new ResizeMediaError(
-            `resize: SVG rendering${forMedia} exceeded limits.processingTimeoutSeconds (${timeoutMs / 1000}s) — the render process was killed`,
-            // Rendering the same SVG cannot get faster on a retry.
-            { mediaId, code: 'RESIZE_SVG_RENDER_TIMEOUT', retryable: false },
+            `resize: the SVG process exceeded limits.processingTimeoutSeconds (${timeoutMs / 1000}s) and was killed`,
+            // The same SVG cannot get faster on a retry.
+            { code: 'RESIZE_SVG_RENDER_TIMEOUT', retryable: false },
           ),
         );
         return;
       }
       if (killedFor === 'abort') {
-        settle(
-          failed(
-            'the abort signal fired; the render process was killed',
-            signal?.reason,
-          ),
-        );
+        settle(failed('the abort signal fired; it was killed', signal?.reason));
         return;
       }
       if (code !== 0) {
@@ -172,15 +225,8 @@ export function rasterizeSvg(
         settle(failed(`${status}: ${stderr.trim() || 'no error output'}`));
         return;
       }
-      const output = Buffer.concat(png);
-      if (
-        output.length <= PNG_SIGNATURE.length ||
-        !output.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
-      ) {
-        settle(failed('the render process produced no PNG'));
-        return;
-      }
-      settle(undefined, output);
+      // Such as when a preload of the host ends the process.
+      settle(answer.length === 0 ? failed('no answer') : Buffer.concat(answer));
     });
 
     child.stdin?.end(svg);

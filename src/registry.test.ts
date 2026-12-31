@@ -52,65 +52,58 @@ test('list() returns every item in registration order', () => {
   assert.deepEqual(registry.list(), [a, b]);
 });
 
-test('shared() builds once per key and hands every caller the same promise', async () => {
+test('shared() builds once per key and hands every caller the same part', () => {
   const registry = new Registry<{ name: string }>();
   let builds = 0;
   const part = {};
-  const build = async () => {
+  const build = () => {
     builds += 1;
     return part;
   };
-  const first = registry.shared('k', build);
-  const second = registry.shared('k', build);
-  assert.equal(first, second);
-  assert.equal(await first, part);
-  assert.equal(await second, part);
+  assert.equal(registry.shared('k', build), part);
+  assert.equal(registry.shared('k', build), part);
   assert.equal(builds, 1);
+  // A part that is undefined is kept too.
+  let empty = 0;
+  const none = () => {
+    empty += 1;
+    return undefined;
+  };
+  assert.equal(registry.shared('none', none), undefined);
+  assert.equal(registry.shared('none', none), undefined);
+  assert.equal(empty, 1);
 });
 
-test('a rejected shared build is forgotten, so the next call builds again', async () => {
+test('a shared build that throws keeps nothing, so the next call builds again', () => {
   const registry = new Registry<{ name: string }>();
   let builds = 0;
-  const build = async () => {
+  const build = () => {
     builds += 1;
     if (builds === 1) {
       throw new Error('the first build fails');
     }
     return builds;
   };
-  await assert.rejects(registry.shared('k', build), /the first build fails/);
-  assert.equal(await registry.shared('k', build), 2);
-  assert.equal(await registry.shared('k', build), 2);
+  assert.throws(() => registry.shared('k', build), /the first build fails/);
+  assert.equal(registry.shared('k', build), 2);
+  assert.equal(registry.shared('k', build), 2);
   assert.equal(builds, 2);
 });
 
-test('reset() forgets every item and shared part', async () => {
+test('reset() forgets every item and shared part', () => {
   const registry = new Registry<{ name: string }>();
   let builds = 0;
-  const build = async () => {
+  const build = () => {
     builds += 1;
     return builds;
   };
   registry.register({ name: 'a' });
-  assert.equal(await registry.shared('k', build), 1);
+  assert.equal(registry.shared('k', build), 1);
   registry.reset();
   assert.deepEqual(registry.list(), []);
-  assert.equal(await registry.shared('k', build), 2);
+  assert.equal(registry.shared('k', build), 2);
   // A forgotten name can be registered again.
   const again = { name: 'a' };
   registry.register(again);
   assert.equal(registry.get('a'), again);
-});
-
-test('sharedValue() records the first value per key and returns it; recordedValue() reads it without recording; reset() forgets it', () => {
-  const registry = new Registry<{ name: string }>();
-  const first = { kind: 'first' };
-  const second = { kind: 'second' };
-  assert.equal(registry.recordedValue('k'), undefined);
-  assert.equal(registry.sharedValue('k', first), first);
-  assert.equal(registry.recordedValue('k'), first);
-  assert.equal(registry.sharedValue('k', second), first);
-  assert.equal(registry.sharedValue('other', second), second);
-  registry.reset();
-  assert.equal(registry.sharedValue('k', second), second);
 });

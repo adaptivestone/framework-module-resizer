@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { defaultQueueOptions } from '../config/resize.ts';
-import type { QueueDriver, QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError } from '../errors.ts';
-import { validateSqsEntries } from '../helpers/queueSections.ts';
-import { fakeQueueDriver } from '../testHelpers/fakes.ts';
-import { resolveQueueEntries, validateQueueDrivers } from './queues.ts';
+import { resolveQueueEntries } from './queues.ts';
 
 const WHERE = 'src/config/resize.ts (or its resize.<NODE_ENV>.ts override)';
 
@@ -23,7 +20,7 @@ const configError =
 describe('resolveQueueEntries', () => {
   test('no map is no entries; the entries come back in the map order, each with its section', () => {
     assert.deepEqual(resolveQueueEntries(undefined, WHERE), []);
-    const bulk = { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' };
+    const bulk = { driver: 'database', maxAttempts: 2 };
     const entries = resolveQueueEntries(
       { default: { driver: 'database' }, bulk },
       WHERE,
@@ -69,13 +66,16 @@ describe('resolveQueueEntries', () => {
     );
   });
 
-  test('an entry needs an object with a driver name, any non-empty name', () => {
+  test("an entry needs an object with driver 'database' or 'sqs'", () => {
     const noDriver = `resize config: \`queues.bulk\` in ${WHERE} needs driver 'database' or 'sqs'`;
     for (const entry of [
       {},
       { driver: '' },
       { driver: ' ' },
       { driver: 1 },
+      { driver: 'redis' },
+      // A name inherited from Object.prototype is not a driver.
+      { driver: 'toString' },
       'database',
       null,
     ]) {
@@ -85,52 +85,32 @@ describe('resolveQueueEntries', () => {
         JSON.stringify(entry),
       );
     }
-    // Which names are registered is the drivers' question (validateQueueDrivers).
-    assert.equal(
-      resolveQueueEntries({ bulk: { driver: 'redis' } }, WHERE)[0].section
-        .driver,
-      'redis',
-    );
   });
 
-  test('queues.<name>.lockTtlMs and queues.<name>.queues are RESIZE_CONFIG_REMOVED_KEY naming the entry', () => {
-    for (const value of [{ failed: 600_000 }, undefined]) {
-      assert.throws(
-        () =>
-          resolveQueueEntries(
-            { bulk: { driver: 'database', lockTtlMs: value } },
-            WHERE,
-          ),
-        configError(
-          'RESIZE_CONFIG_REMOVED_KEY',
-          '`queues.bulk.lockTtlMs`',
-          WHERE,
-          'coordination in the same file',
-          'lockTtlMs.failed → cooldownMs',
-          'lockTtlMs.dispatch → gateTtlMs',
-          'drop lockTtlMs.worker',
-        ),
-        JSON.stringify(value),
-      );
-    }
+  test('two drivers in one map are RESIZE_CONFIG_INVALID, naming both entries', () => {
     assert.throws(
       () =>
         resolveQueueEntries(
           {
-            default: {
-              driver: 'sqs',
-              queueUrl: 'https://sqs.example/resize',
-              queues: { bulk: 'https://sqs.example/bulk' },
-            },
+            default: { driver: 'database' },
+            thumbs: { driver: 'database' },
+            bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
           },
           WHERE,
         ),
-      configError(
-        'RESIZE_CONFIG_REMOVED_KEY',
-        '`queues.default.queues`',
+      (err: unknown) =>
+        err instanceof ResizeConfigError &&
+        err.code === 'RESIZE_CONFIG_INVALID' &&
+        err.message ===
+          `resize config: \`queues.default\` (driver 'database') and \`queues.bulk\` (driver 'sqs') in ${WHERE} name two drivers — every queue of a process uses one driver`,
+    );
+    // An entry set to undefined is not counted.
+    assert.equal(
+      resolveQueueEntries(
+        { default: { driver: 'database' }, bulk: undefined },
         WHERE,
-        'its own entry',
-      ),
+      ).length,
+      1,
     );
   });
 
@@ -190,125 +170,86 @@ describe('resolveQueueEntries', () => {
   });
 });
 
-describe('validateQueueDrivers', () => {
-  const entries = (queues: Record<string, unknown>): QueueEntry[] =>
-    resolveQueueEntries(queues, WHERE);
-  const builtIns = (): Record<string, QueueDriver> => ({
-    database: fakeQueueDriver(),
-    sqs: fakeQueueDriver(validateSqsEntries),
+describe('the SQS entries of resolveQueueEntries', () => {
+  const sqs = (over: Record<string, unknown>) => ({
+    driver: 'sqs',
+    queueUrl: 'https://sqs.example/bulk',
+    ...over,
   });
-  const none = new Set<QueueDriver['validate']>();
 
-  test("an unregistered driver is RESIZE_CONFIG_INVALID with today's text, custom names listed after the built-in ones", () => {
-    const redis = entries({
-      default: { driver: 'database' },
-      bulk: { driver: 'redis' },
-    });
-    assert.throws(
-      () => validateQueueDrivers(redis, builtIns(), WHERE, none),
-      configError(
-        'RESIZE_CONFIG_INVALID',
-        `resize config: \`queues.bulk\` in ${WHERE} needs driver 'database' or 'sqs'`,
+  test('SQS entries reject visibility durations above the service limit', () => {
+    for (const timing of [
+      { leaseMs: 43_200_001 },
+      { retryBackoffMs: { base: 1000, max: 43_200_001 } },
+    ]) {
+      assert.throws(
+        () => resolveQueueEntries({ bulk: sqs(timing) }, WHERE),
+        configError(
+          'RESIZE_CONFIG_QUEUE_INVALID',
+          "queue 'bulk'",
+          'SQS visibility limit',
+        ),
+      );
+    }
+    assert.doesNotThrow(() =>
+      resolveQueueEntries(
+        { bulk: { driver: 'database', leaseMs: 43_200_001 } },
+        WHERE,
       ),
     );
-    assert.throws(
-      () =>
-        validateQueueDrivers(
-          redis,
-          { ...builtIns(), plain: fakeQueueDriver() },
-          WHERE,
-          none,
-        ),
-      configError(
-        'RESIZE_CONFIG_INVALID',
-        `\`queues.bulk\` in ${WHERE} needs driver 'database', 'sqs' or 'plain'`,
-      ),
-    );
-    // A name inherited from Object.prototype is not a registered driver.
-    assert.throws(
-      () =>
-        validateQueueDrivers(
-          entries({ bulk: { driver: 'toString' } }),
-          builtIns(),
-          WHERE,
-          none,
-        ),
-      configError('RESIZE_CONFIG_INVALID', '`queues.bulk`'),
-    );
-    // Every entry's driver is checked before any driver's own checks run.
-    let ran = 0;
-    assert.throws(
-      () =>
-        validateQueueDrivers(
-          entries({ default: { driver: 'plain' }, bulk: { driver: 'redis' } }),
-          {
-            plain: fakeQueueDriver(() => {
-              ran += 1;
-            }),
-          },
-          WHERE,
-          none,
-        ),
-      configError('RESIZE_CONFIG_INVALID', "needs driver 'plain'"),
-    );
-    assert.equal(ran, 0);
   });
 
-  test("each driver's validate runs once on all its entries, unless that same function was already run", () => {
-    const calls: Array<{ names: string[]; where: string }> = [];
-    const validate: QueueDriver['validate'] = (given, ctx) => {
-      calls.push({ names: given.map((entry) => entry.name), where: ctx.where });
-    };
-    const drivers = { ...builtIns(), plain: fakeQueueDriver(validate) };
-    const mixed = entries({
-      a: { driver: 'plain' },
-      b: { driver: 'database' },
-      c: { driver: 'plain' },
-    });
-    validateQueueDrivers(mixed, drivers, WHERE, none);
-    assert.deepEqual(calls, [{ names: ['a', 'c'], where: WHERE }]);
-    validateQueueDrivers(mixed, drivers, WHERE, new Set([validate]));
-    assert.equal(calls.length, 1);
-    // A driver without validate, and a registered driver no entry selects, are fine.
-    validateQueueDrivers(
-      entries({ b: { driver: 'database' } }),
-      drivers,
-      WHERE,
-      none,
-    );
-    assert.equal(calls.length, 1);
-    // The built-in SQS checks run through the same path.
+  const refused = (queues: Record<string, unknown>, message: string) =>
     assert.throws(
-      () =>
-        validateQueueDrivers(
-          entries({ bulk: { driver: 'sqs' } }),
-          drivers,
-          WHERE,
-          none,
-        ),
-      configError('RESIZE_CONFIG_INVALID', '`queues.bulk.queueUrl`'),
+      () => resolveQueueEntries(queues, WHERE),
+      (err: unknown) =>
+        err instanceof ResizeConfigError &&
+        err.code === 'RESIZE_CONFIG_INVALID' &&
+        err.message === `resize config: ${message}`,
     );
-    validateQueueDrivers(
-      entries({ bulk: { driver: 'sqs' } }),
-      drivers,
-      WHERE,
-      new Set([validateSqsEntries]),
+
+  test('each SQS entry needs its own non-empty queueUrl', () => {
+    for (const queueUrl of [undefined, '']) {
+      refused(
+        { bulk: sqs({ queueUrl }) },
+        `\`queues.bulk.queueUrl\` in ${WHERE} is required for the 'sqs' driver`,
+      );
+    }
+    refused(
+      { default: sqs({}), bulk: sqs({}) },
+      `\`queues.default\` and \`queues.bulk\` in ${WHERE} have the same queueUrl https://sqs.example/bulk — give each queue name its own SQS queue`,
     );
   });
 
-  test('a host driver registered under sqs has its own validate run, even when validateSqsEntries is marked as run', () => {
-    const sqs = fakeQueueDriver(() => {
-      throw new ResizeConfigError('custom', { code: 'X_INVALID' });
+  test('all SQS entries have one region and one endpoint', () => {
+    for (const [key, a, b] of [
+      ['region', 'eu-west-1', 'us-east-1'],
+      ['region', undefined, 'us-east-1'],
+      ['endpoint', 'http://localhost:4566', undefined],
+    ] as const) {
+      refused(
+        {
+          default: sqs({ queueUrl: 'u1', [key]: a }),
+          bulk: sqs({ queueUrl: 'u2', [key]: b }),
+        },
+        `\`queues.default\` and \`queues.bulk\` in ${WHERE} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+      );
+    }
+  });
+
+  test('SQS entries keep their own URL, dead-letter queue, long poll and timing', () => {
+    const region = 'eu-west-1';
+    const bulk = sqs({
+      region,
+      deadLetterQueueUrl: 'https://sqs.example/dead',
+      waitTimeSeconds: 20,
+      maxAttempts: 3,
     });
-    assert.throws(
-      () =>
-        validateQueueDrivers(
-          entries({ bulk: { driver: 'sqs', queueUrl: 'u' } }),
-          { ...builtIns(), sqs },
-          WHERE,
-          new Set([validateSqsEntries]),
-        ),
-      configError('X_INVALID', 'custom'),
+    const entries = resolveQueueEntries(
+      { default: sqs({ queueUrl: 'u1', region }), bulk },
+      WHERE,
     );
+    assert.strictEqual(entries[1].section, bulk);
+    assert.equal(entries[1].timing.maxAttempts, 3);
   });
 });

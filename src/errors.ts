@@ -1,4 +1,4 @@
-// Hosts `instanceof` these instead of guessing from an empty `created` array.
+// Hosts `instanceof` these instead of parsing messages.
 //
 // EVERY error this module throws extends `ResizeError`, so ONE check separates "the resize
 // module rejected this" from "sharp blew up" / "S3 timed out" / "mongo went away". The subclass
@@ -7,7 +7,6 @@
 //   ResizeConfigError   — host config is invalid; crash at boot, a retry cannot fix it
 //   ResizeMediaError    — this record is unusable; skip it in the request path (the task queue
 //                         still retries it unless it carries `retryable: false`)
-//   ResizeGenerateError — the operation produced nothing
 //   ResizeOriginalError — uploaded original bytes are invalid/unsupported/outside policy
 //   ResizeStorageError  — storage I/O failed; a retry may help unless `retryable` is false
 //   ResizeSecurityError — a refusal (traversal, cross-bucket); never retry, log loudly
@@ -145,50 +144,6 @@ export class ResizeNoOriginalError extends ResizeMediaError {
       // A retry would load the same row without an original again.
       { mediaId, code: 'RESIZE_NO_ORIGINAL', retryable: false },
     );
-  }
-}
-
-/** Rendering or checking the requested variants failed. */
-export class ResizeGenerateError extends ResizeError {
-  readonly mediaId: string;
-  readonly failed: number;
-  readonly requested: number;
-  readonly missing: string[];
-
-  constructor(opts: {
-    mediaId: string;
-    failed: number;
-    requested: number;
-    /**
-     * Overrides the default text. The QUEUED worker hits the same condition but needs its own
-     * wording — "failing for retry/dead-letter" is the operational context an operator reading
-     * the dead-letter queue actually needs, and it must not be flattened into the eager phrasing.
-     */
-    message?: string;
-    code?: string;
-    missing?: string[];
-    /** Default `true`: the failed variants may still succeed. */
-    retryable?: boolean;
-    /**
-     * What went wrong, usually the first failed variant: a queued task's row and log lines print
-     * it, and inline generation's caller can read it. The message stays free of it, for a host that
-     * answers with `err.message`.
-     */
-    cause?: unknown;
-  }) {
-    super(
-      opts.message ??
-        `resize generate: media ${opts.mediaId} produced 0 previews with ${opts.failed} variant error(s) of ${opts.requested} requested`,
-      {
-        code: opts.code ?? 'RESIZE_GENERATE_FAILED',
-        retryable: opts.retryable ?? true,
-        cause: opts.cause,
-      },
-    );
-    this.mediaId = opts.mediaId;
-    this.failed = opts.failed;
-    this.requested = opts.requested;
-    this.missing = opts.missing ?? [];
   }
 }
 

@@ -147,7 +147,6 @@ test('FrameworkMediaStore invalidates an empty scope atomically', async () => {
   assert.equal(result.status, 'committed');
   assert.deepEqual(result.removed, []);
   assert.equal(calls.length, 1);
-  assert.deepEqual(Object.values(result.generations), [1]);
 });
 
 test('FrameworkMediaStore verifies revision fields and numeric original dimensions', () => {

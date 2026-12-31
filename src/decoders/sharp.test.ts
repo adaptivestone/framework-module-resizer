@@ -7,7 +7,6 @@ import { ResizeError } from '../errors.ts';
 import { makeImageConfig } from '../testHelpers/resizeConfig.ts';
 import type { ResizeFailOn } from '../types.d.ts';
 import { SharpDecoder } from './sharp.ts';
-import { SvgDecoder } from './svg.ts';
 
 const limits = makeImageConfig().limits;
 
@@ -20,11 +19,6 @@ test('multiple TIFF pages are not classified as an animation', async () => {
   const source = await new SharpDecoder().inspect(tiff, limits);
   assert.equal(source.pages, 2);
   assert.equal(source.animated, false);
-});
-
-test('public originals: the Sharp decoder allows them, and the SVG decoder does not', () => {
-  assert.equal(new SharpDecoder().publicOriginals, true);
-  assert.equal(new SvgDecoder().publicOriginals, undefined);
 });
 
 // 64×48 stored, EXIF orientation 6: displayed 48×64.
@@ -70,10 +64,6 @@ const animatedGif = await sharp(
   .gif({ delay: [100, 200, 300], loop: 3 })
   .toBuffer();
 
-const svg = Buffer.from(
-  '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>',
-);
-
 /** The pixel at (x, y) of frame `frame` in a raster, as an array of its channels. */
 function pixelAt(
   raster: {
@@ -99,12 +89,20 @@ function assertNear(actual: number[], expected: number[], tolerance = 2) {
   }
 }
 
-test('formats are the raster formats Sharp reads from a buffer, without svg and raw', () => {
+test('formats are the formats Sharp reads from a buffer, without raw', () => {
   const { formats } = new SharpDecoder();
-  for (const format of ['jpeg', 'png', 'webp', 'gif', 'tiff', 'heif', 'avif']) {
+  for (const format of [
+    'jpeg',
+    'png',
+    'webp',
+    'gif',
+    'tiff',
+    'heif',
+    'avif',
+    'svg',
+  ]) {
     assert.ok(formats.includes(format), `formats include ${format}`);
   }
-  assert.ok(!formats.includes('svg'));
   assert.ok(!formats.includes('raw'));
 });
 
@@ -140,13 +138,23 @@ test('inspect names an AVIF container avif', async () => {
   assert.equal(info.contentType, 'image/avif');
 });
 
-test('inspect refuses SVG bytes with RESIZE_SOURCE_FORMAT_UNSUPPORTED, retryable false', async () => {
-  await assert.rejects(new SharpDecoder().inspect(svg, limits), (err) => {
-    assert.ok(ResizeError.isResizeError(err));
-    assert.equal(err.code, 'RESIZE_SOURCE_FORMAT_UNSUPPORTED');
-    assert.equal(err.retryable, false);
-    return true;
-  });
+test('inspect refuses a format that is not in the list, and a header without a size', async (t) => {
+  const reads = t.mock.method(sharp.prototype, 'metadata');
+  for (const [meta, code] of [
+    // A format that a build of libvips can name although Sharp does not list it.
+    [
+      { format: 'exr', width: 1, height: 1 },
+      'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
+    ],
+    [{ format: 'png' }, 'RESIZE_SOURCE_METADATA_MISSING'],
+    [{ format: 'svg' }, 'RESIZE_SOURCE_METADATA_MISSING'],
+  ] as const) {
+    reads.mock.mockImplementation(async () => meta);
+    await assert.rejects(new SharpDecoder().inspect(wideJpeg, limits), {
+      code,
+      retryable: false,
+    });
+  }
 });
 
 test("inspect rethrows Sharp's own error for bytes Sharp cannot read", async () => {
@@ -176,6 +184,31 @@ test('inspect applies limits.inputPixels', async () => {
     new SharpDecoder().inspect(orientedJpeg, { ...limits, inputPixels: 100 }),
     /pixel limit/,
   );
+});
+
+test('a WebP of more than 10,000 frames is refused before libvips looks at them', async () => {
+  const webp = await sharp(animatedGif, { animated: true }).webp().toBuffer();
+  const head = webp.subarray(0, webp.indexOf('ANMF'));
+  const frame = webp.subarray(webp.lastIndexOf('ANMF'));
+  const withFrames = (count: number) => {
+    const body = Buffer.concat([head, ...Array(count).fill(frame)]);
+    body.writeUInt32LE(body.length - 8, 4);
+    return body;
+  };
+  const decoder = new SharpDecoder();
+  const { pages } = await decoder.inspect(withFrames(10_000), limits);
+  assert.equal(pages, 10_000);
+  const flat = withFrames(10_001);
+  // libwebp finds the frames also inside the first one, when its size covers the rest of the file.
+  const nested = Buffer.from(flat);
+  nested.writeUInt32LE(nested.length - head.length - 8, head.length + 4);
+  for (const webp of [flat, nested]) {
+    await assert.rejects(decoder.inspect(webp, limits), {
+      code: 'RESIZE_SOURCE_TOO_LARGE',
+      retryable: false,
+      message: 'resize: a WebP of 10001 frames is over the limit of 10000',
+    });
+  }
 });
 
 test('render decodes upright at the box as 8-bit sRGB', async () => {
@@ -385,7 +418,7 @@ async function sample(format: Format): Promise<Buffer> {
 const firstHalf = (bytes: Buffer): Buffer =>
   bytes.subarray(0, Math.floor(bytes.length / 2));
 
-/** `inspect`, then `render` at 16 px: every place a decoder reads the bytes. */
+/** `inspect`, then `render` at 16 px: every place the decoder reads the bytes. */
 async function decode(bytes: Buffer, level: ResizeFailOn = 'error') {
   const decoder = new SharpDecoder();
   const at = { ...limits, failOn: level };
@@ -438,7 +471,7 @@ test('a TIFF with flipped bytes is damaged; a cut one is unreadable bytes, not d
     assert.equal(err.retryable, false);
     return true;
   });
-  // A3: on a worker this message means a format with no decoder, so it is never read as damage.
+  // A3: a newer Sharp may read the format, so this message is never read as damage.
   await assert.rejects(
     new SharpDecoder().inspect(firstHalf(tiff), limits),
     (err: Error) => {

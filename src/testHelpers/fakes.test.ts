@@ -220,6 +220,7 @@ test('retry backoff and release keep the gate; complete opens it', async (t) => 
   assert.deepEqual(await tasks.add(newTask()), {
     status: 'in-flight',
     taskId: 'task-1',
+    previews: newTask().previews,
   });
 
   t.mock.timers.setTime(60_000);
@@ -234,6 +235,7 @@ test('retry backoff and release keep the gate; complete opens it', async (t) => 
   assert.deepEqual(await tasks.add(newTask()), {
     status: 'in-flight',
     taskId: 'task-1',
+    previews: newTask().previews,
   });
   assert.equal(tasks.rows.length, 1);
   assert.equal(tasks.rows[0].status, 'pending');
@@ -275,6 +277,7 @@ test('a dead task holds the gate until its cooldown ends; then one add takes it 
   assert.deepEqual(await tasks.add(newTask()), {
     status: 'in-flight',
     taskId: tasks.rows[1].id,
+    previews: newTask().previews,
   });
   assert.equal(tasks.rows.length, 2);
   const dead = tasks.rows[0];
@@ -282,27 +285,6 @@ test('a dead task holds the gate until its cooldown ends; then one add takes it 
   assert.equal(dead.active, false);
   assert.equal(dead.error, 'x');
   assert.equal(dead.cooldownUntil, 1000);
-});
-
-test('findActive returns only a pending or processing active task', async () => {
-  const tasks = new MemoryTaskQueue({ now: () => 0 });
-  assert.deepEqual(await tasks.findActive(m1), []);
-  await tasks.add(newTask());
-  await tasks.add(newTask({ mediaId: 'm2' }));
-  const receipt = { taskId: 'task-1', previews: newTask().previews };
-  assert.deepEqual(await tasks.findActive(m1), [receipt]);
-  // The task of another queue is not this queue's gate.
-  assert.deepEqual(await tasks.findActive({ ...m1, queue: 'bulk' }), []);
-
-  const claimed = await tasks.claim('default', 1000);
-  assert.ok(claimed);
-  assert.equal(claimed.taskId, 'task-1');
-  assert.deepEqual(await tasks.findActive(m1), [receipt]);
-
-  await tasks.fail(claimed, 'dead', 'x', { cooldownMs: 1000 });
-  // The dead task still holds the gate (its cooldown is running), but nothing will run it.
-  assert.equal((await tasks.add(newTask())).status, 'in-flight');
-  assert.deepEqual(await tasks.findActive(m1), []);
 });
 
 test('claim with resizers takes only their tasks', async () => {
@@ -322,7 +304,7 @@ test('claim with resizers takes only their tasks', async () => {
   assert.equal((await tasks.claim('default', 1000))?.resizer, 'a');
 });
 
-test('PlainTaskQueue stores every add and declares no gate, no claim filter and no findActive', async () => {
+test('PlainTaskQueue stores every add and declares no gate and no claim filter', async () => {
   const tasks = new PlainTaskQueue();
   assert.deepEqual(await tasks.add(newTask()), {
     status: 'added',
@@ -336,7 +318,6 @@ test('PlainTaskQueue stores every add and declares no gate, no claim filter and 
   assert.equal(tasks.added.length, 2);
   assert.equal(tasks.gatesByTask, undefined);
   assert.equal(tasks.claimFilters, undefined);
-  assert.equal(tasks.findActive, undefined);
   // It ignores the claim filter: a worker may receive any Resizer's task.
   const claimed = await tasks.claim('default', 1000, undefined, {
     resizers: ['listings'],

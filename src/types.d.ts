@@ -17,29 +17,21 @@ export type DeepPartial<T> = T extends readonly (infer _U)[]
     : T;
 
 // ---------------------------------------------------------------------------
-// Logging and events a Resizer is given (the framework adapter passes the app's own).
+// The logger a Resizer is given (the framework adapter passes the app's own).
 // ---------------------------------------------------------------------------
 
 export interface ResizeLogger {
   info(msg: string, ...rest: unknown[]): void;
   warn(msg: string, ...rest: unknown[]): void;
   error(msg: string, ...rest: unknown[]): void;
-  // Optional: LogMetrics writes its per-call lines here when asked to (`debug: true`), as
-  // `debug(msg: string)`. Any value is accepted, as before this member was declared: LogMetrics
-  // calls it only when it is a function, and otherwise drops those lines.
-  debug?: unknown;
-}
-
-export interface ResizeEventBus {
-  emit(name: string, ...args: unknown[]): void;
 }
 
 // ---------------------------------------------------------------------------
 // Data shapes
 // ---------------------------------------------------------------------------
 
-// Format ids are deliberately open strings. A host using a custom libvips build or its own engine
-// can enable additional input/output formats in config without changing this package.
+// Format ids are deliberately open strings. A host with a custom libvips build can enable more
+// input and output formats in config without changing this package.
 export type PreviewFormat = string;
 export type OriginalFormat = string;
 
@@ -94,7 +86,7 @@ export interface Preview {
   sourceRevision?: string;
   /** Resizer-wide and pipeline invalidation generations captured before rendering. */
   generation?: string;
-  /** Profile revision excluding encoder quality. Used to decide whether a stale URL can be served. */
+  /** Profile revision excluding encoder quality. 0.8 does not serve a row without it. */
   profileStamp?: string;
   storageRef: StorageRef;
   // The full preview identity: resizer:pipeline:@profile:format.
@@ -156,7 +148,6 @@ export type ResizeProfile = ProfileGeometry & {
   /** Ordered by preference for url(). Defaults to WebP. */
   formats?: readonly PreviewFormat[];
   pipeline?: string;
-  stale?: 'never' | 'same-source-and-pipeline';
 };
 
 export type ProfileCatalog = Readonly<Record<string, ResizeProfile>>;
@@ -166,7 +157,7 @@ export type ProfileRead<Name extends string = string> = {
   format: string;
 } & (
   | {
-      status: 'ready' | 'stale';
+      status: 'ready';
       url: string;
       contentType: string;
       width?: number;
@@ -217,41 +208,15 @@ export interface MissingPreview {
   generation: string;
 }
 
-export interface EnqueueReceipt {
-  taskId: string;
-  previews: MissingPreview[];
-}
-
-// Public URLs keyed by profile name, then format.
-export interface PictureUrls {
-  mediaType?: string;
-  id?: string;
-  sizes: {
-    [sizeKey: string]:
-      | {
-          [format: string]:
-            | {
-                url: string;
-                contentType?: string;
-                width?: number; // the preview's real size, when its row records it
-                height?: number;
-              }
-            | undefined;
-        }
-      | undefined;
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Options of the Resizer's methods, named so hosts can annotate their call sites
 // ---------------------------------------------------------------------------
 
 /**
- * A part given as a function: called once, on first use, sync or async. It lets a Resizer be
- * constructed at import time and build a driver later, e.g. from config that is not loaded yet or
- * from an optional peer imported only when selected.
+ * A part given as a function: called once, on first use, and synchronous. It lets a Resizer be
+ * constructed at import time and build a driver later, e.g. from config that is not loaded yet.
  */
-export type LazyPart<T> = () => T | Promise<T>;
+export type LazyPart<T> = () => T;
 
 // Options for `invalidate`: which of this Resizer's stored previews of a media to remove.
 export interface InvalidateOpts {
@@ -272,13 +237,14 @@ export interface InvalidateOpts {
 // How strict decoding is: Sharp's `failOn`, from least to most strict.
 export type ResizeFailOn = 'none' | 'truncated' | 'error' | 'warning';
 
-// Decode/decompression-bomb guards (`ResizeConfig.limits`). Every decoder receives them.
+// Decode/decompression-bomb guards (`ResizeConfig.limits`).
 export interface ResizeLimits {
-  inputPixels: number; // default 268402689 — sharp limitInputPixels (decoder bomb guard)
-  sourcePixels: number; // default 50_000_000 — rejected BEFORE decode (width*height*frames)
+  inputPixels: number; // default 268402689 — sharp limitInputPixels
+  sourcePixels: number; // default 50_000_000 per source frame, also bounds the decoded stack
   sourceBytes: number; // default 268_435_456 — largest original a worker or adoptOriginal() reads into memory
   resultDimension: number; // default 5000 — cap on each output dimension
   animationFrames: number; // default 64 — cap decoded frames (animation-bomb guard)
+  previewMemoryBytes?: number; // no default — a preview predicted to hold more raw pixels than this is refused with RESIZE_SOURCE_TOO_LARGE, before the decode unless beforeSteps decide its size; not signed
   processingTimeoutSeconds: number; // default 30, at most 3600 — timeout per decode, resize and encode operation, also on a variantStep's rasterToSharp chain from a raster the module handed over or made from one through sharpToRaster (one read back from a .clone() has none)
   failOn: ResizeFailOn; // default 'error' — a source refused at this level is RESIZE_SOURCE_DAMAGED; not signed
 }
@@ -287,12 +253,12 @@ export interface ResizeConfig {
   upload: {
     maxBytes: number;
     formats: OriginalFormat[];
-    verify: 'none' | 'decode'; // default 'none' — 'decode' also decodes a raster original once before storing it
+    verify: 'none' | 'decode'; // default 'decode' — decode a raster original once before storing it; 'none' reads only its header
   };
   animated: boolean; // default false — true keeps GIF/WebP frames
 
-  // Options are passed to the engine's encode (SharpEngine: toFormat). Keys are format ids, so hosts
-  // with additional codecs can configure them without a module code change.
+  // Options are passed to Sharp's toFormat(). Keys are format ids, so hosts with additional codecs
+  // can configure them without a module code change.
   encode: {
     formats: Record<string, Record<string, unknown>>;
     sharpen: Record<ProfileGeometry['mode'], boolean> | false;
@@ -306,7 +272,7 @@ export interface ResizeConfig {
   // concurrency × the worker's Sharp concurrency ≈ CPU cores.
   concurrency: number;
 
-  cleanup?: boolean; // default true; see README Deleting files
+  cleanup?: boolean; // default false; see README Deleting files
   /** Old URLs remain readable for this long; stores persist deferred deletes. Default 24 hours. */
   cleanupRetentionMs?: number;
 }
@@ -323,8 +289,8 @@ export interface QueueTimingOptions {
   maxAttempts: number; // default 5 — deliveries before dead-letter (every lease counts, incl. reclaims)
   idlePollMs: number; // default 1000, at most 2147483647 — sleep after an empty poll
   taskTimeoutMs: number; // default 600000, at most 2147483647 — a task running longer is failed (given back when a worker stop came first)
-  operationTimeoutMs?: number; // default 30000 — maximum wait for one worker queue operation
-  enqueueTimeoutMs?: number; // default 250 — total enqueue I/O budget on a read or ensure
+  operationTimeoutMs: number; // default 30000 — maximum wait for one worker queue operation
+  enqueueTimeoutMs: number; // default 250 — total enqueue I/O budget on a read or ensure
 }
 
 // How a Resizer with a task queue coordinates its queued work, in ms
@@ -343,7 +309,6 @@ export interface CoordinationOptions {
 
 // The framework worker command's settings (`worker` in src/config/resize.ts).
 export interface FrameworkWorkerConfig {
-  enabled: boolean; // default false — permits `npm run cli ResizeWorker` to run
   sharpConcurrency: number; // default 1 — sharp.concurrency()
   sharpCache: boolean; // default false — sharp.cache()
   // No default (no deadline); 0 to 2147483647 — bounds a stop: this many ms after SIGTERM/SIGINT, a
@@ -376,7 +341,7 @@ export type StorageConfig = LocalStorageConfig | S3StorageConfig;
 // The database a Resizer's media store (and its gate locks and database queue) lives in: the
 // config's `database` section.
 export interface MongoDatabaseConfig {
-  driver: 'mongo'; // MongoDatabase (…/drivers/mongo.js)
+  driver: 'mongo'; // the stores of mongoParts() (…/drivers/mongo.js)
   connection: unknown; // a Mongoose connection; the driver checks it
   mediaModel: unknown; // the host's media model on that connection; the driver checks it
 }
@@ -400,25 +365,22 @@ export interface SqsQueueConfig extends Partial<QueueTimingOptions> {
   deadLetterQueueUrl?: string;
   /** Long poll per claim; default 10. */
   waitTimeSeconds?: number;
+  /** The same on every SQS entry: a process has one SQS client. */
   region?: string;
+  /** The same on every SQS entry. */
   endpoint?: string;
 }
 
 // ---------------------------------------------------------------------------
-// The sections a registered custom driver adds. The driver registry (DriverRegistry, beside the
-// driver contracts) fits this structural shape, so the helpers below need no import. Each reads the
-// section type off a registered driver's `fromConfig` parameter (for a queue driver, off its
-// entries' `section`) and adds `{ driver: <the name it is registered under> }`.
+// The `storage` section a registered storage driver adds. The driver registry (DriverRegistry,
+// beside the driver contracts) fits this structural shape, so the helper below needs no import. It
+// reads the section type off the driver's `fromConfig` parameter and adds
+// `{ driver: <the name it is registered under> }`.
 // ---------------------------------------------------------------------------
 
-/** A driver registry as the section helpers read it (internal to this file). */
+/** A driver registry as the section helper reads it (internal to this file). */
 interface DriverRegistryShape {
   storage?: Record<string, { fromConfig(section: never, ctx: never): unknown }>;
-  database?: Record<
-    string,
-    { fromConfig(section: never, ctx: never): unknown }
-  >;
-  queue?: Record<string, { fromConfig(entries: never, ctx: never): unknown }>;
 }
 
 /** The `storage` sections of the storage drivers registered in `D`. */
@@ -430,42 +392,21 @@ export type StorageSectionOf<D extends DriverRegistryShape> = {
     : never) & { driver: K };
 }[keyof NonNullable<D['storage']> & string];
 
-/** The `database` sections of the database drivers registered in `D`. */
-export type DatabaseSectionOf<D extends DriverRegistryShape> = {
-  [K in keyof NonNullable<D['database']> & string]: (NonNullable<
-    D['database']
-  >[K] extends { fromConfig(section: infer S, ctx: never): unknown }
-    ? S
-    : never) & { driver: K };
-}[keyof NonNullable<D['database']> & string];
-
-/** The `queues` entries of the queue drivers registered in `D`. */
-export type QueueSectionOf<D extends DriverRegistryShape> = {
-  [K in keyof NonNullable<D['queue']> & string]: (NonNullable<
-    D['queue']
-  >[K] extends {
-    fromConfig(entries: readonly { section: infer S }[], ctx: never): unknown;
-  }
-    ? S
-    : never) &
-    Partial<QueueTimingOptions> & { driver: K };
-}[keyof NonNullable<D['queue']> & string];
-
 /**
  * The sections of a Resizer's config beside its image settings (createResizer's config). `D` is the
- * registry of the host's own drivers: each adds its sections to the built-in ones.
+ * registry of the host's own storage drivers: each adds its `storage` section to the built-in ones.
  */
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
 export interface ResizerSections<D extends DriverRegistryShape = {}> {
   storage?: StorageConfig | StorageSectionOf<D>;
-  database?: MongoDatabaseConfig | DatabaseSectionOf<D>;
+  database?: MongoDatabaseConfig;
   /**
    * The queue name of this Resizer's tasks (a key of `queues`), or false for inline only. Missing:
    * 'default' when `queues` has entries, else inline only.
    */
   queue?: string | false;
   /** Every queue, by name. */
-  queues?: Record<string, QueueConfig | QueueSectionOf<D>>;
+  queues?: Record<string, QueueConfig>;
   coordination?: CoordinationOptions;
 }
 
@@ -473,8 +414,8 @@ export interface ResizerSections<D extends DriverRegistryShape = {}> {
 // (`configName`). The image settings, `mediaModelName`, `storage` and `queue` belong to that
 // Resizer. `queues`, `worker` and `coordination` are process-wide: the adapter reads them only from
 // src/config/resize.ts and rejects them in any other file. resize.<NODE_ENV>.ts overrides any of
-// them per environment. `D` is the registry of the host's own drivers (the `drivers` option): each
-// adds its `storage` and `queues` sections.
+// them per environment. `D` is the registry of the host's own storage drivers (the `drivers`
+// option): each adds its `storage` section.
 // biome-ignore lint/complexity/noBannedTypes: `{}` is the empty registry, the default when a host registers no driver
 export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
   extends ResizeConfigInput {
@@ -486,7 +427,7 @@ export interface FrameworkResizeConfig<D extends DriverRegistryShape = {}>
    */
   queue?: string | false;
   /** Process-wide: every queue, by name. */
-  queues?: Record<string, QueueConfig | QueueSectionOf<D>>;
+  queues?: Record<string, QueueConfig>;
   /** Process-wide; a missing key takes defaultWorkerOptions. */
   worker?: Partial<FrameworkWorkerConfig>;
   /** Process-wide; default: defaultCoordination. */

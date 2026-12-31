@@ -1,8 +1,9 @@
 // Compile once at startup. Only this catalog can turn a profile name into a
 // render request. In particular a queue payload cannot supply its own geometry.
-import type { ImageEngine } from './contracts/engine.ts';
+import { engine } from './engines/sharp.ts';
 import { ResizeConfigError, ResizeSetupError } from './errors.ts';
 import { expectedOrigin, isFreshRow } from './freshness.ts';
+import { ANIMATED_FORMATS } from './helpers/imageFormat.ts';
 import { generationOf } from './helpers/mediaRevision.ts';
 import { getPreviewIdentity, storedPreviewRows } from './images.ts';
 import type { PipelineRegistry } from './pipelines.ts';
@@ -25,7 +26,6 @@ import type {
 
 export interface CompiledProfile {
   pipeline: string;
-  allowStale: boolean;
   variants: readonly CompiledVariant[];
 }
 
@@ -36,7 +36,6 @@ const PROFILE_FIELDS = new Set([
   'upscale',
   'formats',
   'pipeline',
-  'stale',
 ]);
 
 function invalid(name: string, reason: string): never {
@@ -105,7 +104,6 @@ export class Catalog {
     input: ProfileCatalog,
     config: ResizeConfig,
     pipelines: PipelineRegistry,
-    engine: ImageEngine,
   ) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       invalid('catalog', 'expected a profile map');
@@ -136,13 +134,6 @@ export class Catalog {
       if (!pipelines.has(pipeline)) {
         invalid(name, `unknown pipeline '${pipeline}'`);
       }
-      if (
-        spec.stale !== undefined &&
-        spec.stale !== 'never' &&
-        spec.stale !== 'same-source-and-pipeline'
-      ) {
-        invalid(name, 'invalid stale policy');
-      }
       const steps = pipelines.get(pipeline);
       const geometry = Object.freeze(
         geometryOf(name, spec, config.limits.resultDimension),
@@ -161,27 +152,24 @@ export class Catalog {
         }
         if (!engine.formats.includes(format)) {
           throw new ResizeSetupError(
-            `resize profile '${name}': engine '${engine.id}' does not write '${format}'`,
+            `resize profile '${name}': Sharp does not write '${format}'`,
             { code: 'RESIZE_ENGINE_FORMAT_UNSUPPORTED' },
           );
         }
         this.#formats.add(format);
-        const animated =
-          engine.animatedFormats.includes(format) && config.animated;
-        // Quality is the only setting allowed to differ for a stale response.
         const stamp = shortHash(
           canonicalJson({
             geometry,
             pipeline,
             version: steps.version,
-            engine: engine.id,
-            animated,
+            // Constant, but signed: without it every stored preview is made again.
+            engine: 'sharp',
+            animated: config.animated && ANIMATED_FORMATS.includes(format),
             before: steps.beforeSteps?.length ?? 0,
             after: steps.steps?.length ?? 0,
             settings: qualityIndependentSignature(config, {
               format,
               mode: geometry.mode,
-              animated,
             }),
           }),
         );
@@ -196,27 +184,23 @@ export class Catalog {
               format,
               mode: geometry.mode,
               version: stamp,
-              animated,
             }),
           }),
         );
       }
       this.#profiles.set(name, {
         pipeline,
-        allowStale:
-          spec.stale === 'same-source-and-pipeline' &&
-          steps.serveStale !== false,
         variants,
       });
     }
   }
 
-  /** One variant per profile suffices to size the shared input to vector beforeSteps. */
+  /** Every variant of the pipeline: they size its shared raster, and a format may be animated. */
   forDecode(pipeline: string): CompiledVariant[] {
     const variants: CompiledVariant[] = [];
     for (const profile of this.#profiles.values()) {
       if (profile.pipeline === pipeline) {
-        variants.push(profile.variants[0]);
+        variants.push(...profile.variants);
       }
     }
     return variants;
@@ -259,14 +243,13 @@ export class Catalog {
     return getPreviewIdentity(scope, variant.sizeKey, variant.format);
   }
 
-  /** A fresh row always wins. Only quality changes are eligible for stale serving. */
-  splitStored(
+  /** The stored rows of `scope` made from this original with these settings, by identity. */
+  freshRows(
     media: MediaLike,
     scope: PreviewScope,
     originDims?: { width: number; height: number },
-  ) {
+  ): Map<string, Preview> {
     const fresh = new Map<string, Preview>();
-    const stale = new Map<string, Preview>();
     const revision = media.original?.sourceRevision;
     if (
       !Array.isArray(media.previews) ||
@@ -274,11 +257,11 @@ export class Catalog {
       typeof revision !== 'string' ||
       !revision
     ) {
-      return { fresh, stale };
+      return fresh;
     }
     const origin = expectedOrigin(media.original, originDims);
     if (!origin) {
-      return { fresh, stale };
+      return fresh;
     }
     const generation = generationOf(media, scope);
     for (const row of storedPreviewRows(media, scope)) {
@@ -294,15 +277,11 @@ export class Catalog {
       ) {
         continue;
       }
-      const identity = this.identity(scope, variant);
       if (isFreshRow(row, { origin, encodeSig: variant.recipe })) {
-        fresh.set(identity, row);
-        stale.delete(identity);
-      } else if (!fresh.has(identity)) {
-        stale.set(identity, row);
+        fresh.set(this.identity(scope, variant), row);
       }
     }
-    return { fresh, stale };
+    return fresh;
   }
 
   freshIdentities(
@@ -310,7 +289,7 @@ export class Catalog {
     scope: PreviewScope,
     originDims?: { width: number; height: number },
   ): Set<string> {
-    return new Set(this.splitStored(media, scope, originDims).fresh.keys());
+    return new Set(this.freshRows(media, scope, originDims).keys());
   }
 
   taskVariants(
@@ -321,28 +300,40 @@ export class Catalog {
     const generation = generationOf(media, scope);
     const selected = new Set<CompiledVariant>();
     const otherRecipes = new Set<CompiledVariant>();
+    let missingProfile: string | undefined;
     for (const variant of variants) {
+      // A removed profile or format can be part of an otherwise valid merged task.
+      // Reject malformed payloads before treating them as retired catalog entries.
       if (
-        variant?.sourceRevision &&
-        variant.generation &&
-        (variant.sourceRevision !== media.original?.sourceRevision ||
-          variant.generation !== generation)
+        !variant ||
+        typeof variant.profile !== 'string' ||
+        !/^[A-Za-z0-9_-]+$/.test(variant.profile) ||
+        variant.sizeKey !== `@${variant.profile}` ||
+        typeof variant.format !== 'string' ||
+        !variant.format.trim() ||
+        typeof variant.recipe !== 'string' ||
+        !variant.recipe.trim() ||
+        typeof variant.sourceRevision !== 'string' ||
+        !variant.sourceRevision.trim() ||
+        typeof variant.generation !== 'string' ||
+        !variant.generation.trim()
+      ) {
+        throw invalidTaskProfile(variant?.sizeKey);
+      }
+      if (
+        variant.sourceRevision !== media.original?.sourceRevision ||
+        variant.generation !== generation
       ) {
         continue;
       }
-      const compiled =
-        typeof variant?.sizeKey === 'string'
-          ? this.#find(scope.pipeline, variant.sizeKey, variant.format)
-          : undefined;
-      if (
-        !compiled ||
-        compiled.profile !== variant.profile ||
-        typeof variant.recipe !== 'string' ||
-        !variant.recipe ||
-        !variant.sourceRevision ||
-        !variant.generation
-      ) {
-        throw invalidTaskProfile(variant?.sizeKey);
+      const compiled = this.#find(
+        scope.pipeline,
+        variant.sizeKey,
+        variant.format,
+      );
+      if (!compiled) {
+        missingProfile ??= variant.sizeKey;
+        continue;
       }
       // Mongo can merge demand across a settings change. The worker may only render
       // an explicitly requested local recipe, regardless of the order in the task.
@@ -353,7 +344,10 @@ export class Catalog {
       }
     }
     const unmatched = [...otherRecipes].find((v) => !selected.has(v));
-    const mismatch = unmatched && invalidTaskProfile(unmatched.sizeKey);
+    const mismatchedSize = missingProfile ?? unmatched?.sizeKey;
+    const mismatch = mismatchedSize
+      ? invalidTaskProfile(mismatchedSize)
+      : undefined;
     if (mismatch && !selected.size) {
       throw mismatch;
     }

@@ -6,9 +6,7 @@
 // entry) and types.d.ts (types only).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { RESIZE_ERROR_CODES } from './errorCodes.ts';
 import { localImports, sourceFiles } from './testHelpers/imports.ts';
 
 const CORE_FILES = sourceFiles().filter(
@@ -54,22 +52,16 @@ test('the core list sees the services', () => {
   );
 });
 
-for (const file of CORE_FILES) {
-  test(`${file} imports no process-wide lookup`, async () => {
-    const source = await readFile(
-      new URL(`./${file}`, import.meta.url),
-      'utf8',
-    );
-    const found = valueImports(source).filter((name) =>
-      GLOBAL_LOOKUPS.has(name),
-    );
-    assert.deepEqual(
-      found,
-      [],
-      `${file} must take what it needs from its caller; only entry points look up process-wide state`,
-    );
-  });
-}
+test('no core file imports a process-wide lookup: each takes what it needs from its caller', () => {
+  assert.deepEqual(
+    CORE_FILES.flatMap((file) =>
+      valueImports(read(file))
+        .filter((name) => GLOBAL_LOOKUPS.has(name))
+        .map((name) => `${file} imports ${name}`),
+    ),
+    [],
+  );
+});
 
 // All reads use storedPreviewRows. Keep its usability check private to images.ts.
 test('only images.ts decides which stored rows count', () => {
@@ -98,25 +90,12 @@ test('the worker loop logs only through logNeverThrow', () => {
   }
 });
 
-// One gate per Resizer, media, pipeline and queue replaced the per-identity dispatch and worker
-// locks: the gate, the queue's lease and the media store's one row per identity deduplicate the
-// work.
-test('per-identity locks are gone: no source builds a dispatch or worker lock', () =>
-  assert.deepEqual(
-    sourceFiles().filter((f) =>
-      /resize_dispatch|resize_worker|DISPATCH_LOCK_OWNER|dispatchLockKey|workerLockKey/.test(
-        read(f),
-      ),
-    ),
-    [],
-  ));
-
-// The core owns the lock settings: the Resizer validates its coordination (coordination.ts), and
-// the core's timing check rejects the removed lockTtlMs key. A driver never reads or checks them.
+// The core owns the lock settings: the Resizer validates its coordination (coordination.ts). A
+// driver never reads or checks them.
 test('lock settings are validated only in the core', () => {
   assert.deepEqual(
     sourceFiles().filter(
-      (f) => f.startsWith('drivers/') && /lockTtlMs|gateTtlMs/.test(read(f)),
+      (f) => f.startsWith('drivers/') && /gateTtlMs/.test(read(f)),
     ),
     [],
   );
@@ -124,63 +103,20 @@ test('lock settings are validated only in the core', () => {
     sourceFiles().filter(
       (f) =>
         f !== 'coordination.ts' &&
-        f !== 'errorCodes.ts' &&
         /RESIZE_CONFIG_COORDINATION_INVALID/.test(read(f)),
     ),
     [],
   );
 });
 
-// The metrics sink labels a failure only with a code the module itself raises (anything else is
-// 'other'), so the list of codes must follow the sources: a new code joins it, and a code no
-// source raises any more leaves it. The second scan skips errorCodes.ts, which holds every entry.
-test('every error code a shipped file uses is in RESIZE_ERROR_CODES, and every entry is used', () => {
-  // Comments are stripped first. Limits: a `//` in a string not after `:` cuts the rest of its
-  // line, and a `/*` in a string hides the code up to the next `*/`.
-  const codesIn = (files: string[]): Set<string> => {
-    const codes = new Set<string>();
-    for (const f of files) {
-      const code = read(f)
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/(^|[^:])\/\/.*$/gm, '$1');
-      for (const match of code.matchAll(/'(RESIZE_[A-Z0-9_]+)'/g)) {
-        codes.add(match[1]);
-      }
-    }
-    return codes;
-  };
-  const files = sourceFiles();
-  assert.ok(files.includes('errorCodes.ts'), 'sanity check: the list is seen');
-  assert.deepEqual(
-    [...codesIn(files)].filter((code) => !RESIZE_ERROR_CODES.has(code)),
-    [],
-    'codes missing from RESIZE_ERROR_CODES',
-  );
-  const used = codesIn(files.filter((f) => f !== 'errorCodes.ts'));
-  assert.deepEqual(
-    [...RESIZE_ERROR_CODES].filter((code) => !used.has(code)),
-    [],
-    'RESIZE_ERROR_CODES entries no shipped file uses',
-  );
-  assert.ok(RESIZE_ERROR_CODES.has('RESIZE_METRICS_INVALID'));
-});
-
-// The Processor renders through the decoder port and the plan: the single Sharp path that rendered
-// every variant is gone, and no source kind gets a branch of its own.
-test('generatePreviews is gone', () => {
-  assert.deepEqual(
-    sourceFiles().filter((f) => read(f).includes('generatePreviews')),
-    [],
-  );
-});
-
+// The Processor renders through the decoder and the plan: no source kind gets a branch.
 test('the Processor has no SVG branch', () => {
   assert.equal(read('processor.ts').includes("'svg'"), false);
 });
 
-// SVG markup is untrusted: only the SVG decoder measures and renders it, so no other file reaches
-// the SVG helpers.
-test('only the SVG decoder imports the SVG helpers', () => {
+// SVG markup is untrusted: only decoders/svg.ts measures and renders it, so no other file reaches
+// the SVG helpers. svgRasterChild.ts is the process that svgRaster.ts starts.
+test('only decoders/svg.ts imports the SVG helpers', () => {
   const helpers = ['helpers/svgDimensions.ts', 'helpers/svgRaster.ts'];
   const svgImports = localImports('decoders/svg.ts', { types: true });
   assert.ok(
@@ -189,21 +125,14 @@ test('only the SVG decoder imports the SVG helpers', () => {
   );
   assert.deepEqual(
     sourceFiles()
-      .filter((f) => f !== 'decoders/svg.ts')
+      .filter(
+        (f) => !['decoders/svg.ts', 'helpers/svgRasterChild.ts'].includes(f),
+      )
       .flatMap((f) =>
         localImports(f, { types: true })
           .filter((t) => helpers.includes(t))
           .map((t) => `${f} → ${t}`),
       ),
-    [],
-  );
-});
-
-// A new source kind is a decoder the host passes in `decoders`: no shipped file names a format the
-// package does not read. The test-only PDF decoder (testHelpers/pdfDecoder.ts) proves it.
-test('no shipped file names the pdf format', () => {
-  assert.deepEqual(
-    sourceFiles().filter((f) => /['"`]pdf['"`]/.test(read(f))),
     [],
   );
 });
@@ -235,7 +164,7 @@ test('the module-state scan sees typed collections, var and let', () => {
 
 // Per-process state lives in the core's process registry, which resetResizerForTests() clears: the
 // framework adapter keeps none of its own, except the caches of validated config files, keyed by
-// the config objects, and the sinks to flush at shutdown, keyed by the app's event bus. Each is
+// the config objects, and the metrics to flush at shutdown, keyed by the app's event bus. Each is
 // keyed by what it describes, so it cannot outlive it.
 test('the framework adapter keeps no module-level state except the caches keyed by the config objects and the flush list keyed by the app event bus', () => {
   const allowed = new Set([

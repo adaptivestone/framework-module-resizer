@@ -1,39 +1,31 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { afterEach, describe, mock, test } from 'node:test';
-import { setImmediate as nextTurn } from 'node:timers/promises';
-import { promisify } from 'node:util';
+import { afterEach, describe, test } from 'node:test';
 import {
   resetAppInstance,
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import sharp from 'sharp';
 import defaultResizeConfig from '../config/resize.ts';
-import type { ResizeMetrics } from '../contracts/metrics.ts';
 import type { ResizeStorage } from '../contracts/storage.ts';
-import type { LeasedTask } from '../contracts/taskQueue.ts';
 import { LocalFsStorage } from '../drivers/fs.ts';
 import { MongoTaskQueue } from '../drivers/mongo/taskQueue.ts';
 import { S3Storage } from '../drivers/s3.ts';
 import { SqsTaskQueue } from '../drivers/sqs.ts';
 import { ResizeConfigError, ResizeSetupError } from '../errors.ts';
-import { sqsBackendKey } from '../helpers/queueSections.ts';
-import { LogMetrics, NoopMetrics } from '../metrics.ts';
 import {
-  processorOf,
+  metricsOf,
   resetResizerForTests,
   taskCoordinationOf,
 } from '../resizer.ts';
-import { carrierOf, RoutingTaskQueue } from '../routing.ts';
 import {
   docMedia,
   fakeMedia,
-  fakeQueueDriver,
   MemoryTaskQueue,
   memoryLocks,
   memoryStorageDriver,
   PlainTaskQueue,
+  recordedMetrics,
 } from '../testHelpers/fakes.ts';
 import { makeResizeConfig } from '../testHelpers/resizeConfig.ts';
 import { timingOf } from '../timing.ts';
@@ -42,9 +34,6 @@ import { flushAtShutdown } from './app.ts';
 import { FrameworkLockStore } from './locks.ts';
 import { FrameworkMediaStore } from './media.ts';
 import { FrameworkResizer } from './resizer.ts';
-import { runResizeWorker } from './worker.ts';
-
-const runNode = promisify(execFile);
 
 const storage: ResizeStorage = {
   download: async () => Buffer.alloc(0),
@@ -108,15 +97,11 @@ afterEach(() => {
   resetAppInstance();
 });
 
-test('fills config, logger, events and the media store from the app; an inline-only Resizer has no lock store', async () => {
-  const { asked, logger, events } = installApp();
+test('fills config, logger and the media store from the app; an inline-only Resizer has no lock store', async () => {
+  const { asked, logger } = installApp();
   const seen: unknown[] = [];
-  const emitted: unknown[][] = [];
   logger.info = (msg: unknown) => {
     seen.push(msg);
-  };
-  events.emit = (...args: unknown[]) => {
-    emitted.push(args);
   };
   const r = new FrameworkResizer({ storage });
   r.logger.info('hello');
@@ -128,46 +113,6 @@ test('fills config, logger, events and the media store from the app; an inline-o
   assert.equal(r.locks, undefined);
   await r.media.loadMedia('m1');
   assert.deepEqual(asked, ['File']);
-  // Observers reach the app's event bus.
-  const done: LeasedTask = {
-    taskId: 't1',
-    resizer: 'default',
-    queue: 'default',
-    mediaId: 'm1',
-    pipeline: 'default',
-    previews: [],
-    attempts: 1,
-  };
-  await processorOf(r).notify('completed', done);
-  assert.deepEqual(emitted, [['resize:afterTaskComplete', done]]);
-});
-
-test('the default sink of a FrameworkResizer writes no debug lines', () => {
-  const { logger } = installApp();
-  const debug: unknown[] = [];
-  logger.debug = (msg: unknown) => {
-    debug.push(msg);
-  };
-  const r = new FrameworkResizer({ storage });
-  assert.ok(r.metrics instanceof LogMetrics);
-  r.metrics.count('x', 1);
-  assert.deepEqual(debug, []);
-  // Asked for, they go through the app logger.
-  resetResizerForTests();
-  const verbose = new FrameworkResizer({
-    storage,
-    metrics: new LogMetrics(r.logger, { debug: true }),
-  });
-  verbose.metrics.count('x', 1);
-  assert.equal(debug.length, 1);
-  assert.ok(String(debug[0]).startsWith('resize metric x 1'), String(debug[0]));
-  // The host's sink wins.
-  resetResizerForTests();
-  const sink = new NoopMetrics();
-  assert.equal(
-    new FrameworkResizer({ storage, profiles, metrics: sink }).metrics,
-    sink,
-  );
 });
 
 describe('flushAtShutdown', () => {
@@ -198,96 +143,51 @@ describe('flushAtShutdown', () => {
     return { events, order };
   }
 
-  const withSink = (over: Partial<ResizeMetrics> = {}) => ({
-    flushed: 0,
-    count() {},
-    timing() {},
-    flush() {
-      this.flushed += 1;
-    },
-    ...over,
-  });
-
-  test('flushAtShutdown writes the open window on the shutdown event', () => {
+  test('the open window is written on the shutdown event, before the logger closes', async () => {
     const { events, order } = installBus();
-    const r = new FrameworkResizer({ storage });
-    flushAtShutdown(r.metrics);
-    r.metrics.count('resize.read', 1, { outcome: 'ready' });
+    const r = new FrameworkResizer({ storage, profiles });
+    await r.ready();
+    r.read(withOriginal(), ['card']);
     events.emit('shutdown');
     assert.equal(order.length, 2);
-    assert.match(order[0], /over \d+ s: reads 1 \(ready 1\)/);
+    assert.match(order[0], /^resize: Resizer 'default' over \d+ s: reads 1 \(/);
     assert.equal(order[1], 'logger closed');
   });
 
   test('a second shutdown writes nothing', () => {
     const { events } = installBus();
-    const sink = withSink();
-    flushAtShutdown(sink);
+    const { metrics, lines } = recordedMetrics();
+    flushAtShutdown(metrics);
+    metrics.read('ready');
     events.emit('shutdown');
+    metrics.read('ready');
     events.emit('shutdown');
-    assert.equal(sink.flushed, 1);
-  });
-
-  test('a flush that throws or rejects does not escape', async () => {
-    const { events } = installBus();
-    const after = withSink();
-    const unhandled = mock.fn();
-    process.on('unhandledRejection', unhandled);
-    try {
-      flushAtShutdown(
-        withSink({
-          flush() {
-            throw new Error('flush down');
-          },
-        }),
-      );
-      flushAtShutdown(
-        withSink({
-          flush: async () => Promise.reject(new Error('flush down')),
-        }),
-      );
-      flushAtShutdown(after);
-      assert.doesNotThrow(() => events.emit('shutdown'));
-      await nextTurn();
-      assert.equal(after.flushed, 1);
-      assert.equal(unhandled.mock.callCount(), 0);
-    } finally {
-      process.removeListener('unhandledRejection', unhandled);
-    }
+    assert.equal(lines.length, 1);
+    metrics.flush();
   });
 
   test('a bus without prependOnceListener is ignored', () => {
     installApp();
-    assert.doesNotThrow(() => flushAtShutdown(withSink()));
+    flushAtShutdown(recordedMetrics().metrics);
   });
 
-  test('a sink shared by two Resizers is flushed once', async () => {
-    const { events } = installBus();
-    const sink = withSink();
-    const a = new FrameworkResizer({ storage, profiles, metrics: sink });
-    const b = new FrameworkResizer({ name: 'b', storage, metrics: sink });
-    await a.ready();
-    await b.ready();
-    events.emit('shutdown');
-    assert.equal(sink.flushed, 1);
-  });
-
-  test('twenty sinks add one listener: no MaxListenersExceededWarning', () => {
+  test('twenty Resizers add one listener: no MaxListenersExceededWarning', () => {
     const { events } = installBus();
     const warnings: Error[] = [];
     const onWarning = (warning: Error) => warnings.push(warning);
     process.on('warning', onWarning);
     const before = events.listenerCount('shutdown');
     try {
-      const sinks = Array.from({ length: 20 }, () => withSink());
-      for (const sink of sinks) {
-        flushAtShutdown(sink);
+      const all = Array.from({ length: 20 }, () => recordedMetrics());
+      for (const { metrics } of all) {
+        metrics.read('ready');
+        flushAtShutdown(metrics);
       }
       assert.equal(events.listenerCount('shutdown'), before + 1);
       events.emit('shutdown');
       assert.deepEqual(
-        sinks.map((sink) => sink.flushed),
-        sinks.map(() => 1),
+        all.map(({ lines }) => lines.length),
+        all.map(() => 1),
       );
       assert.deepEqual(warnings, []);
     } finally {
@@ -295,16 +195,14 @@ describe('flushAtShutdown', () => {
     }
   });
 
-  test('a sink registered after a shutdown gets a new listener', () => {
+  test('a Resizer registered after a shutdown gets a new listener', () => {
     const { events } = installBus();
-    const first = withSink();
-    flushAtShutdown(first);
-    events.emit('shutdown');
-    const second = withSink();
-    flushAtShutdown(second);
-    events.emit('shutdown');
-    assert.equal(first.flushed, 1);
-    assert.equal(second.flushed, 1);
+    for (const { metrics, lines } of [recordedMetrics(), recordedMetrics()]) {
+      flushAtShutdown(metrics);
+      metrics.read('ready');
+      events.emit('shutdown');
+      assert.equal(lines.length, 1);
+    }
   });
 
   test('a first call with no events on the app still works', async () => {
@@ -325,19 +223,9 @@ describe('flushAtShutdown', () => {
       config: makeResizeConfig(),
       tasks: false,
       logger: { info() {}, warn() {}, error() {} },
-      events: { emit() {} },
-      metrics: withSink(),
     });
     await r.ready();
     assert.equal(r.tasks, undefined);
-  });
-
-  test('resizer.metrics stays the object the host passed', async () => {
-    installBus();
-    const sink = withSink();
-    const r = new FrameworkResizer({ storage, profiles, metrics: sink });
-    await r.ready();
-    assert.equal(r.metrics, sink);
   });
 
   test('the first ensure() and the first readAndQueue() both register the flush', async () => {
@@ -347,55 +235,32 @@ describe('flushAtShutdown', () => {
     ]) {
       resetResizerForTests();
       resetAppInstance();
-      const { events } = installBus();
-      const sink = withSink();
+      const { events, order } = installBus();
       const before = events.listenerCount('shutdown');
-      const r = new FrameworkResizer({ storage, profiles, metrics: sink });
+      const r = new FrameworkResizer({ storage, profiles });
       // Nothing is registered until the first call, so importing src/resizer.ts stays free.
       assert.equal(events.listenerCount('shutdown'), before);
       await call(r);
       assert.equal(events.listenerCount('shutdown'), before + 1);
+      metricsOf(r).read('ready');
       events.emit('shutdown');
-      assert.equal(sink.flushed, 1);
+      assert.equal(order.length, 2);
+      assert.match(order[0], / s: reads \d \(/);
     }
   });
 });
 
-for (const option of ['engine', 'decoders']) {
-  test(`a \`${option}\` key in a config file is refused by verify(), naming the option`, async () => {
-    installApp({
-      resize: { ...makeResizeConfig({ storage: localStorage }), [option]: [] },
-    });
-    await assert.rejects(
-      new FrameworkResizer().verify(),
+test('FrameworkResizer refuses a removed option', () => {
+  installApp();
+  for (const option of ['engine', 'decoders', 'metrics', 'events']) {
+    assert.throws(
+      () => new FrameworkResizer({ storage, [option]: {} }),
       configError(
         'RESIZE_CONFIG_INVALID',
-        `\`${option}\` is not a config key`,
-        `new FrameworkResizer({ ${option} })`,
+        `the \`${option}\` option was removed`,
       ),
     );
-  });
-}
-
-test('FrameworkResizer passes the engine option to the Resizer', () => {
-  installApp();
-  assert.throws(() => new FrameworkResizer({ storage, engine: {} as never }), {
-    code: 'RESIZE_ENGINE_INVALID',
-  });
-});
-
-test('a FrameworkResizer rejects metrics: null as new Resizer does; only undefined means the default', () => {
-  installApp();
-  assert.throws(
-    () => new FrameworkResizer({ storage, metrics: null as never }),
-    (e: unknown) =>
-      e instanceof ResizeSetupError &&
-      e.code === 'RESIZE_METRICS_INVALID' &&
-      e.retryable === false,
-  );
-  // The name stays free, and an undefined option is the default.
-  const r = new FrameworkResizer({ storage, metrics: undefined });
-  assert.ok(r.metrics instanceof LogMetrics);
+  }
 });
 
 test('storage comes from the config file: local', async () => {
@@ -405,12 +270,7 @@ test('storage comes from the config file: local', async () => {
     }),
   });
   const r = new FrameworkResizer();
-  assert.throws(
-    () => r.storage,
-    (err: unknown) =>
-      err instanceof ResizeSetupError && err.code === 'RESIZE_NOT_READY',
-  );
-  await r.ready();
+  // No ready() before it: the getter builds the storage.
   assert.ok(r.storage instanceof LocalFsStorage);
   assert.equal(
     r.storage.publicUrl({ path: 'a/b.webp', visibility: 'public' }),
@@ -714,7 +574,6 @@ test('explicit options win over the config file', async () => {
     }),
   });
   const logger = { info() {}, warn() {}, error() {} };
-  const events = { emit() {} };
   const media = fakeMedia();
   const locks = memoryLocks();
   const tasks = new MemoryTaskQueue();
@@ -724,7 +583,6 @@ test('explicit options win over the config file', async () => {
     tasks,
     config,
     logger,
-    events,
     media,
     locks,
   });
@@ -999,7 +857,7 @@ test('ensure rejects invalid configuration', async () => {
 
 // --- named queues in src/config/resize.ts: one task queue per backend, routed by name -------
 
-test('two Resizers on two database queue names share one task queue; each name keeps its timing and lane', async () => {
+test('two Resizers on two database queue names share one task queue; each name keeps its own timing', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1028,62 +886,22 @@ test('two Resizers on two database queue names share one task queue; each name k
   await b.verify();
 });
 
-// In a child process with the SQS SDK made missing, so importing the SQS driver would show.
-test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUEUE_NOT_SERVED and touches no queue', async () => {
-  const href = (path: string) =>
-    JSON.stringify(new URL(path, import.meta.url).href);
-  const { stdout } = await runNode(process.execPath, [
-    '--experimental-strip-types',
-    '--input-type=module',
-    '-e',
-    `
-      import { registerHooks } from 'node:module';
-      import { setAppInstance } from '@adaptivestone/framework/helpers/appInstance.js';
-      import { FrameworkResizer } from ${href('./resizer.ts')};
-      import { makeResizeConfig } from ${href('../testHelpers/resizeConfig.ts')};
-      const sqsDriver = [];
-      registerHooks({
-        resolve(specifier, context, nextResolve) {
-          if (specifier === '@aws-sdk/client-sqs') {
-            throw Object.assign(new Error("Cannot find package '@aws-sdk/client-sqs' imported from driver"), { code: 'ERR_MODULE_NOT_FOUND' });
-          }
-          const resolved = nextResolve(specifier, context);
-          if (resolved.url.endsWith('/drivers/sqs.ts')) {
-            sqsDriver.push(resolved.url);
-          }
-          return resolved;
-        },
-      });
-      const configs = {
-        resize: makeResizeConfig({
-          storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
-          queues: {
-            default: { driver: 'database' },
-            bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
-          },
-        }),
-      };
-      const models = [];
-      setAppInstance({
-        getConfig: (name) => configs[name] ?? {},
-        getModel: (name) => {
-          models.push(name);
-          return { findById: async () => null };
-        },
-        logger: { info() {}, warn() {}, error() {} },
-      });
-      const resizer = new FrameworkResizer({profiles:{card:{mode:'inside',width:10,formats:['webp']}}});
-      const { results: demand } = await resizer.readAndQueue({ id:'m1', original:{storageRef:'key',sourceRevision:'a'}, previews:[], resizeGenerations:{} },['card'],'bulk');
-      console.log(JSON.stringify({
-        demand,
-        queue: resizer.tasks.constructor.name,
-        models,
-        sqsDriver,
-      }));
-    `,
-  ]);
-  const seen = JSON.parse(stdout);
-  assert.deepEqual(seen.demand, [
+test('readAndQueue naming a queue that `queues` does not define reports RESIZE_QUEUE_NOT_SERVED and touches no queue', async () => {
+  const { asked } = installApp({
+    resize: makeResizeConfig({ storage: localStorage, queues: databaseQueues }),
+  });
+  const resizer = new FrameworkResizer({ profiles });
+  const { results: demand } = await resizer.readAndQueue(
+    {
+      id: 'm1',
+      original: { storageRef: 'key', sourceRevision: 'a' },
+      previews: [],
+      resizeGenerations: {},
+    },
+    ['card'],
+    'bulk',
+  );
+  assert.deepEqual(demand, [
     {
       profile: 'card',
       format: 'webp',
@@ -1092,39 +910,8 @@ test('readAndQueue naming a queue whose backend lacks its SDK reports RESIZE_QUE
       retryable: false,
     },
   ]);
-  assert.equal(seen.queue, 'MongoTaskQueue'); // the Resizer's own queue, 'default'
-  assert.equal(seen.models.includes('ResizeTask'), false);
-  assert.deepEqual(seen.sqsDriver, []); // so no RESIZE_PEER_MISSING either
-});
-
-test('an old-shape queue section fails first use, verify() and worker start with RESIZE_CONFIG_REMOVED_KEY', async () => {
-  const { logger } = installApp({
-    resize: {
-      ...makeResizeConfig({ storage: localStorage }),
-      queue: { driver: 'database' },
-    },
-    resizeListings: makeResizeConfig({ storage: localStorage }),
-  });
-  logger.error = () => {};
-  const removed = (err: unknown) =>
-    err instanceof ResizeConfigError &&
-    err.code === 'RESIZE_CONFIG_REMOVED_KEY' &&
-    /queues: \{ default: \{ driver: 'database'/.test(err.message) &&
-    /queue: 'default'/.test(err.message);
-  const r = new FrameworkResizer();
-  await assert.rejects(() => r.ready(), removed);
-  await assert.rejects(() => r.verify(), removed);
-  await assert.rejects(
-    r.readAndQueue(withOriginal(), ['card']),
-    ResizeConfigError,
-  );
-  // Another Resizer's queue is looked up in resize.ts, so it fails as well.
-  const listings = new FrameworkResizer({
-    name: 'listings',
-    configName: 'resizeListings',
-  });
-  await assert.rejects(() => listings.verify(), removed);
-  await assert.rejects(() => runResizeWorker(), removed);
+  assert.ok(resizer.tasks instanceof MongoTaskQueue);
+  assert.equal(asked.includes('ResizeTask'), false);
 });
 
 test("a file without queue uses 'default'; without a 'default' entry that is RESIZE_CONFIG_QUEUE_UNKNOWN", async () => {
@@ -1236,7 +1023,7 @@ test('without queues a Resizer is inline only; queue: false is inline only besid
   assert.ok(listings.tasks instanceof MongoTaskQueue);
 });
 
-test('tasks from code never choose a lane from queues: an undefined queue name in the file is no error', async () => {
+test('tasks from code never look a name up in queues: an undefined queue name in the file is no error', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1256,7 +1043,7 @@ test('tasks from code never choose a lane from queues: an undefined queue name i
   resetResizerForTests();
   resetAppInstance();
 
-  // No resize.ts is needed: the lane comes from code, and a missing file has no coordination.
+  // No resize.ts is needed: the queue comes from code, and a missing file has no coordination.
   installApp({
     resize: {},
     resizeListings: makeResizeConfig({ storage: localStorage }),
@@ -1302,7 +1089,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
-      worker: { enabled: 'yes' } as never,
+      worker: { sharpConcurrency: 0 },
     }),
   });
   const red = await sharp({
@@ -1361,7 +1148,7 @@ test('with tasks in code, a broken process section is the degraded mode: stored 
   );
 });
 
-test('a queueName option is readable before first use; a name from the file is RESIZE_NOT_READY until then', async () => {
+test('a queueName option is readable without an app; a name from the file is read on first use', async () => {
   resetAppInstance();
   const byOption = new FrameworkResizer({ queueName: 'bulk' });
   assert.equal(byOption.queueName, 'bulk'); // no app yet
@@ -1369,7 +1156,8 @@ test('a queueName option is readable before first use; a name from the file is R
   assert.throws(
     () => byFile.queueName,
     (err: unknown) =>
-      err instanceof ResizeSetupError && err.code === 'RESIZE_NOT_READY',
+      err instanceof ResizeSetupError &&
+      err.code === 'RESIZE_APP_NOT_INITIALIZED',
   );
   installApp({
     resize: makeResizeConfig({
@@ -1378,14 +1166,13 @@ test('a queueName option is readable before first use; a name from the file is R
       queues: { ...databaseQueues, bulk: { driver: 'database' } },
     }),
   });
-  await byFile.ready();
   assert.equal(byFile.queueName, 'bulk');
   await byOption.ready();
   assert.equal(byOption.queueName, 'bulk');
   assert.equal(byOption.tasks, byFile.tasks);
 });
 
-test('SQS entries with the same connection settings share one SqsTaskQueue; a different dead-letter queue is another backend', async () => {
+test('every SQS entry is on one SqsTaskQueue that all FrameworkResizers share, whatever its dead-letter queue and long poll', async () => {
   const connection = {
     driver: 'sqs' as const,
     region: 'eu-west-1',
@@ -1393,11 +1180,10 @@ test('SQS entries with the same connection settings share one SqsTaskQueue; a di
   };
   const queues: Record<string, QueueConfig> = {
     default: { ...connection, queueUrl: 'https://sqs.example/resize' },
-    // The driver's default long poll, written out: the same backend.
     bulk: {
       ...connection,
       queueUrl: 'https://sqs.example/bulk',
-      waitTimeSeconds: 10,
+      waitTimeSeconds: 3,
     },
     audit: {
       ...connection,
@@ -1410,8 +1196,6 @@ test('SQS entries with the same connection settings share one SqsTaskQueue; a di
     resizeBulk: makeResizeConfig({ storage: localStorage, queue: 'bulk' }),
     resizeAudit: makeResizeConfig({ storage: localStorage, queue: 'audit' }),
   });
-  assert.equal(sqsBackendKey(queues.default), sqsBackendKey(queues.bulk));
-  assert.notEqual(sqsBackendKey(queues.default), sqsBackendKey(queues.audit));
   const media = new FrameworkResizer();
   const bulk = new FrameworkResizer({ name: 'bulk', configName: 'resizeBulk' });
   const audit = new FrameworkResizer({
@@ -1419,157 +1203,27 @@ test('SQS entries with the same connection settings share one SqsTaskQueue; a di
     configName: 'resizeAudit',
   });
   await Promise.all([media, bulk, audit].map((r) => r.ready()));
-  // The two backends route: every Resizer shares one router.
-  assert.ok(media.tasks);
+  assert.ok(media.tasks instanceof SqsTaskQueue);
   assert.equal(bulk.tasks, media.tasks);
   assert.equal(audit.tasks, media.tasks);
-  const shared = await carrierOf(media.tasks, 'default');
-  assert.ok(shared instanceof SqsTaskQueue);
-  assert.equal(await carrierOf(media.tasks, 'bulk'), shared);
-  const other = await carrierOf(media.tasks, 'audit');
-  assert.ok(other instanceof SqsTaskQueue);
-  assert.notEqual(other, shared);
-  assert.equal(media.tasks.servesQueue?.('audit'), true);
+  for (const name of Object.keys(queues)) {
+    assert.equal(media.tasks.servesQueue(name), true, name);
+  }
+  assert.equal(media.tasks.servesQueue('other'), false);
 });
 
-// In a child process, where the SQS driver has not been imported yet: its first import fails.
-test('a per-backend task queue whose build failed is built again on the next call', async () => {
-  const href = (path: string) =>
-    JSON.stringify(new URL(path, import.meta.url).href);
-  const { stdout } = await runNode(process.execPath, [
-    '--experimental-strip-types',
-    '--input-type=module',
-    '-e',
-    `
-      import { registerHooks } from 'node:module';
-      import { setAppInstance } from '@adaptivestone/framework/helpers/appInstance.js';
-      import { FrameworkResizer } from ${href('./resizer.ts')};
-      import { makeResizeConfig } from ${href('../testHelpers/resizeConfig.ts')};
-      let imports = 0;
-      registerHooks({
-        resolve(specifier, context, nextResolve) {
-          if (specifier === '../drivers/sqs.ts' && context.parentURL?.endsWith('/factory/builtins.ts')) {
-            imports += 1;
-            if (imports === 1) {
-              throw Object.assign(new Error('the first import fails'), { code: 'ERR_TEST_TRANSIENT' });
-            }
-          }
-          return nextResolve(specifier, context);
-        },
+test('a task queue whose build failed is built again on the next call, and then shared', async (t) => {
+  const { fromConfig } = SqsTaskQueue;
+  let builds = 0;
+  t.mock.method(SqsTaskQueue, 'fromConfig', ((entries, ctx) => {
+    builds += 1;
+    if (builds === 1) {
+      throw Object.assign(new Error('the first build fails'), {
+        code: 'ERR_TEST_TRANSIENT',
       });
-      const configs = {
-        resize: makeResizeConfig({
-          storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
-          queues: { default: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' } },
-        }),
-      };
-      setAppInstance({
-        getConfig: (name) => configs[name] ?? {},
-        getModel: () => ({ findById: async () => null }),
-        logger: { info() {}, warn() {}, error() {} },
-      });
-      const resizer = new FrameworkResizer();
-      const first = await resizer.ready().then(() => 'resolved', (err) => err.code);
-      await resizer.ready();
-      // A build that succeeded is kept: another Resizer on the backend shares it.
-      const other = new FrameworkResizer({ name: 'other' });
-      await other.ready();
-      console.log(JSON.stringify({
-        first,
-        imports,
-        queue: resizer.tasks.constructor.name,
-        shared: other.tasks === resizer.tasks,
-      }));
-    `,
-  ]);
-  const seen = JSON.parse(stdout);
-  assert.equal(seen.first, 'ERR_TEST_TRANSIENT');
-  assert.equal(seen.imports, 2);
-  assert.equal(seen.queue, 'SqsTaskQueue');
-  assert.equal(seen.shared, true);
-});
-
-test('resetResizerForTests forgets the per-backend task queues', async () => {
-  const file = makeResizeConfig({
-    storage: localStorage,
-    queues: {
-      default: { driver: 'database', maxAttempts: 3 },
-      sqs: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },
-    },
-  });
-  installApp({
-    resize: file,
-    resizeSqs: makeResizeConfig({ storage: localStorage, queue: 'sqs' }),
-  });
-  const first = new FrameworkResizer();
-  const firstSqs = new FrameworkResizer({
-    name: 'sqs',
-    configName: 'resizeSqs',
-  });
-  await Promise.all([first.ready(), firstSqs.ready()]);
-  assert.ok(first.tasks);
-  assert.equal(timingOf(first.tasks, 'default').maxAttempts, 3);
-
-  resetResizerForTests();
-  // The same app with a changed file: the queues are new objects built from it.
-  Object.assign(file, {
-    queues: {
-      default: { driver: 'database', maxAttempts: 4 },
-      sqs: { driver: 'sqs', queueUrl: 'https://sqs.example/resize' },
-    },
-  });
-  const next = new FrameworkResizer();
-  const nextSqs = new FrameworkResizer({
-    name: 'sqs',
-    configName: 'resizeSqs',
-  });
-  await next.verify();
-  await nextSqs.verify();
-  assert.ok(next.tasks);
-  assert.notEqual(next.tasks, first.tasks);
-  assert.equal(timingOf(next.tasks, 'default').maxAttempts, 4);
-  assert.ok(nextSqs.tasks);
-  assert.ok((await carrierOf(nextSqs.tasks, 'sqs')) instanceof SqsTaskQueue);
-  assert.notEqual(nextSqs.tasks, firstSqs.tasks);
-});
-
-// --- the factory under the adapter: routes, host drivers and the merged config --------------
-
-test('a database Resizer beside an unused SQS entry with its SDK: verify() needs no Lock model, and the SQS backend is never built', async (t) => {
-  const built = t.mock.method(SqsTaskQueue, 'fromConfig');
-  const asked: string[] = [];
-  setAppInstance({
-    getConfig: () =>
-      makeResizeConfig({
-        storage: localStorage,
-        queues: {
-          default: { driver: 'database' },
-          bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
-        },
-      }),
-    getModel: (name: string) => {
-      asked.push(name);
-      return name === 'Lock' ? undefined : { findById: async () => null };
-    },
-    logger: { info() {}, warn() {}, error() {} },
-  } as never);
-  const r = new FrameworkResizer();
-  await r.verify();
-  assert.ok(r.tasks instanceof RoutingTaskQueue);
-  assert.ok((await carrierOf(r.tasks, 'default')) instanceof MongoTaskQueue);
-  assert.equal(asked.includes('Lock'), false);
-  assert.equal(built.mock.callCount(), 0);
-});
-
-test('a host driver registered under sqs has its own validate run after the built-in SQS checks of the file', async () => {
-  const seen: string[][] = [];
-  const sqs = {
-    validate(entries: ReadonlyArray<{ name: string }>) {
-      seen.push(entries.map((entry) => entry.name));
-      throw new ResizeConfigError('custom', { code: 'X_INVALID' } as never);
-    },
-    fromConfig: () => new PlainTaskQueue(),
-  };
+    }
+    return fromConfig(entries, ctx);
+  }) as typeof fromConfig);
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1578,26 +1232,103 @@ test('a host driver registered under sqs has its own validate run after the buil
       },
     }),
   });
-  const r = new FrameworkResizer({ drivers: { queue: { sqs } } });
-  await assert.rejects(r.verify(), configError('X_INVALID', 'custom'));
-  assert.deepEqual(seen.at(-1), ['default']);
-  resetResizerForTests();
-  resetAppInstance();
+  const resizer = new FrameworkResizer();
+  await assert.rejects(resizer.ready(), { code: 'ERR_TEST_TRANSIENT' });
+  await resizer.ready();
+  // A build that succeeded is kept: another Resizer shares it.
+  const other = new FrameworkResizer({ name: 'other' });
+  await other.ready();
+  assert.equal(builds, 2);
+  assert.ok(resizer.tasks instanceof SqsTaskQueue);
+  assert.equal(other.tasks, resizer.tasks);
+});
 
-  // The built-in SQS checks run when the file is read, before the host's validate.
+test('resetResizerForTests forgets the shared task queue', async () => {
+  const queues = (maxAttempts: number) => ({
+    default: { driver: 'database' as const, maxAttempts },
+    bulk: { driver: 'database' as const },
+  });
+  const file = makeResizeConfig({ storage: localStorage, queues: queues(3) });
+  installApp({
+    resize: file,
+    resizeBulk: makeResizeConfig({ storage: localStorage, queue: 'bulk' }),
+  });
+  const first = new FrameworkResizer();
+  const firstBulk = new FrameworkResizer({
+    name: 'bulk',
+    configName: 'resizeBulk',
+  });
+  await Promise.all([first.ready(), firstBulk.ready()]);
+  assert.ok(first.tasks);
+  assert.equal(firstBulk.tasks, first.tasks);
+  assert.equal(timingOf(first.tasks, 'default').maxAttempts, 3);
+
+  resetResizerForTests();
+  // The same app with a changed file: the task queue is a new object built from it.
+  Object.assign(file, { queues: queues(4) });
+  const next = new FrameworkResizer();
+  const nextBulk = new FrameworkResizer({
+    name: 'bulk',
+    configName: 'resizeBulk',
+  });
+  await Promise.all([next.ready(), nextBulk.ready()]);
+  assert.ok(next.tasks);
+  assert.notEqual(next.tasks, first.tasks);
+  assert.equal(nextBulk.tasks, next.tasks);
+  assert.equal(timingOf(next.tasks, 'default').maxAttempts, 4);
+});
+
+// --- the factory under the adapter: host drivers and the merged config ----------------------
+
+test('`queues` on two drivers in src/config/resize.ts is RESIZE_CONFIG_INVALID naming both entries', async () => {
+  installApp({
+    resize: makeResizeConfig({
+      storage: localStorage,
+      queues: {
+        default: { driver: 'database' },
+        bulk: { driver: 'sqs', queueUrl: 'https://sqs.example/bulk' },
+      },
+    }),
+  });
+  await assert.rejects(
+    new FrameworkResizer().verify(),
+    configError(
+      'RESIZE_CONFIG_INVALID',
+      `\`queues.default\` (driver 'database') and \`queues.bulk\` (driver 'sqs') in src/config/resize.ts ${OVERRIDE} name two drivers — every queue of a process uses one driver`,
+    ),
+  );
+});
+
+test('an SQS entry without its queueUrl in src/config/resize.ts is RESIZE_CONFIG_INVALID', async () => {
   installApp({
     resize: makeResizeConfig({
       storage: localStorage,
       queues: { default: { driver: 'sqs' } } as never,
     }),
   });
-  const calls = seen.length;
-  const missingUrl = new FrameworkResizer({ drivers: { queue: { sqs } } });
   await assert.rejects(
-    missingUrl.verify(),
+    new FrameworkResizer().verify(),
     configError('RESIZE_CONFIG_INVALID', '`queues.default.queueUrl`'),
   );
-  assert.equal(seen.length, calls);
+});
+
+test('a `drivers` key other than storage is RESIZE_DRIVER_INVALID from the constructor, and the name stays free', () => {
+  installApp();
+  for (const kind of ['queue', 'database']) {
+    assert.throws(
+      () =>
+        new FrameworkResizer({
+          drivers: { [kind]: { own: { fromConfig() {} } } } as never,
+        }),
+      (err: unknown) =>
+        err instanceof ResizeSetupError &&
+        err.code === 'RESIZE_DRIVER_INVALID' &&
+        err.message.includes(
+          `\`drivers.${kind}\` is not a driver kind — \`drivers\` holds storage drivers only`,
+        ),
+    );
+  }
+  assert.equal(new FrameworkResizer({ storage }).name, 'default');
 });
 
 test('a custom storage driver named in the config file', async () => {
@@ -1701,7 +1432,7 @@ test('resizer.media is readable before first use, as before', async () => {
   assert.deepEqual(asked, ['Photo', 'File']);
 });
 
-test('two FrameworkResizers share one queue set built with the app logger; a different queue driver map is RESIZE_DRIVER_CONFLICT from the constructor', async () => {
+test('two FrameworkResizers share one task queue, built once with the app logger', async (t) => {
   const { logger: app } = installApp({
     resize: makeResizeConfig({
       storage: localStorage,
@@ -1716,18 +1447,12 @@ test('two FrameworkResizers share one queue set built with the app logger; a dif
     appWarnings.push(msg);
   };
   const ownWarnings: unknown[] = [];
-  const plain = fakeQueueDriver();
-  const sqs = {
-    fromConfig: (
-      entries: Parameters<typeof plain.fromConfig>[0],
-      ctx: Parameters<typeof plain.fromConfig>[1],
-    ) => {
-      ctx.logger.warn('built');
-      return plain.fromConfig(entries, ctx);
-    },
-  };
+  const { fromConfig } = SqsTaskQueue;
+  const built = t.mock.method(SqsTaskQueue, 'fromConfig', ((entries, ctx) => {
+    ctx.logger.warn('built');
+    return fromConfig(entries, ctx);
+  }) as typeof fromConfig);
   const a = new FrameworkResizer({
-    drivers: { queue: { sqs } },
     logger: {
       info() {},
       warn: (msg: unknown) => {
@@ -1736,75 +1461,12 @@ test('two FrameworkResizers share one queue set built with the app logger; a dif
       error() {},
     },
   });
-  // Another map object holding the same drivers is no conflict.
-  const b = new FrameworkResizer({
-    name: 'b',
-    configName: 'resizeB',
-    drivers: { queue: { sqs } },
-  });
+  const b = new FrameworkResizer({ name: 'b', configName: 'resizeB' });
   await a.ready();
   await b.ready();
-  assert.ok(a.tasks instanceof PlainTaskQueue);
+  assert.ok(a.tasks instanceof SqsTaskQueue);
   assert.equal(b.tasks, a.tasks);
-  assert.equal(plain.built.length, 1);
+  assert.equal(built.mock.callCount(), 1);
   assert.deepEqual(appWarnings, ['built']);
   assert.deepEqual(ownWarnings, []);
-  const conflict = (key: string) => (err: unknown) =>
-    err instanceof ResizeSetupError &&
-    err.code === 'RESIZE_DRIVER_CONFLICT' &&
-    err.retryable === false &&
-    err.message.includes(`\`drivers.queue.${key}\``);
-  assert.throws(
-    () =>
-      new FrameworkResizer({
-        name: 'c',
-        drivers: { queue: { sqs: fakeQueueDriver() } },
-      }),
-    conflict('sqs'),
-  );
-  assert.throws(() => new FrameworkResizer({ name: 'c' }), conflict('sqs'));
-  assert.throws(
-    () =>
-      new FrameworkResizer({
-        name: 'c',
-        drivers: { queue: { sqs, plain: fakeQueueDriver() } },
-      }),
-    conflict('plain'),
-  );
-  // The name stays free.
-  assert.equal(
-    new FrameworkResizer({ name: 'c', drivers: { queue: { sqs } } }).name,
-    'c',
-  );
-  resetResizerForTests();
-
-  // The other order: a Resizer without drivers first.
-  new FrameworkResizer();
-  assert.throws(
-    () => new FrameworkResizer({ name: 'd', drivers: { queue: { sqs } } }),
-    conflict('sqs'),
-  );
-});
-
-test('the queue drivers are recorded only by a construction that succeeds, as they were passed then', () => {
-  installApp();
-  const sqs = fakeQueueDriver();
-  // A construction that fails after the drivers are checked records nothing.
-  assert.throws(
-    () => new FrameworkResizer({ name: '', drivers: { queue: { sqs } } }),
-    (err: unknown) =>
-      err instanceof ResizeSetupError && err.code === 'RESIZE_NAME_INVALID',
-  );
-  assert.equal(new FrameworkResizer({ storage }).name, 'default');
-  resetResizerForTests();
-
-  // A host that changes its map object later changes nothing that is compared.
-  const queue: Record<string, unknown> = { sqs };
-  new FrameworkResizer({ drivers: { queue } as never });
-  queue.sqs = fakeQueueDriver();
-  queue.plain = fakeQueueDriver();
-  assert.equal(
-    new FrameworkResizer({ name: 'b', drivers: { queue: { sqs } } }).name,
-    'b',
-  );
 });

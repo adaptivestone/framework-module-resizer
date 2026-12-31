@@ -203,6 +203,96 @@ describe('S3Storage', () => {
     );
   });
 
+  test('snapshots every supported S3 option from class getters once', async () => {
+    const { client, sent } = fakeClient();
+    const reads: Record<string, number> = {};
+    const read = <T>(key: string, value: T): T => {
+      reads[key] = (reads[key] ?? 0) + 1;
+      return value;
+    };
+    class Options implements S3StorageOptions {
+      cdn: string | undefined;
+      address: string | undefined;
+      constructor(cdn?: string, address?: string) {
+        this.cdn = cdn;
+        this.address = address;
+      }
+      get bucketPublic() {
+        return read('bucketPublic', 'pub');
+      }
+      get bucketPrivate() {
+        return read('bucketPrivate', 'priv');
+      }
+      get publicBaseUrl() {
+        return read('publicBaseUrl', this.cdn);
+      }
+      get region() {
+        return read('region', 'eu-west-1');
+      }
+      get endpoint() {
+        return read('endpoint', this.address);
+      }
+      get forcePathStyle() {
+        return read('forcePathStyle', true);
+      }
+      get cacheControl() {
+        return read('cacheControl', 'public, max-age=42');
+      }
+      get client() {
+        return read('client', client);
+      }
+    }
+    const options = new Options(
+      'https://cdn.example',
+      'http://s3.example:9000',
+    );
+    const storage = new S3Storage(options);
+    options.cdn = 'https://changed.example';
+    options.address = 'http://changed.example';
+    const ref = { bucket: 'pub', key: 'previews/a.webp' };
+    assert.equal(storage.publicUrl(ref), 'https://cdn.example/previews/a.webp');
+    const original = await storage.upload(args('originals/a.jpg', 'private'));
+    assert.deepEqual(original, { bucket: 'priv', key: 'originals/a.jpg' });
+    await storage.upload(args('previews/a.jpg', 'public'));
+    assert.equal(sent[0].input.Bucket, 'priv');
+    assert.equal(sent[1].input.CacheControl, 'public, max-age=42');
+    assert.deepEqual(reads, {
+      bucketPublic: 1,
+      bucketPrivate: 1,
+      publicBaseUrl: 1,
+      region: 1,
+      endpoint: 1,
+      forcePathStyle: 1,
+      cacheControl: 1,
+      client: 1,
+    });
+    assert.equal(
+      new S3Storage(new Options(undefined, 'http://s3.example:9000')).publicUrl(
+        ref,
+      ),
+      'http://s3.example:9000/pub/previews/a.webp',
+    );
+    assert.equal(
+      new S3Storage(new Options()).publicUrl(ref),
+      'https://s3.eu-west-1.amazonaws.com/pub/previews/a.webp',
+    );
+  });
+
+  test('reads a plain options region getter only once', () => {
+    let reads = 0;
+    const storage = new S3Storage({
+      bucketPublic: 'pub',
+      get region() {
+        return ++reads === 1 ? 'eu-west-1' : 'us-east-1';
+      },
+    });
+    assert.equal(reads, 1);
+    assert.equal(
+      storage.publicUrl({ bucket: 'pub', key: 'a.jpg' }),
+      'https://pub.s3.eu-west-1.amazonaws.com/a.jpg',
+    );
+  });
+
   test('public URLs use the configured region, then AWS_REGION captured at construction', () => {
     const previous = process.env.AWS_REGION;
     try {
@@ -251,6 +341,16 @@ describe('S3Storage', () => {
       assert.equal(sent.length, 0);
     });
   }
+
+  test('a bucket with a dot in its name has a path-style URL, which the certificate of AWS covers', () => {
+    assert.equal(
+      new S3Storage({
+        bucketPublic: 'media.example.com',
+        region: 'eu-west-1',
+      }).publicUrl({ bucket: 'media.example.com', key: 'previews/a.jpg' }),
+      'https://s3.eu-west-1.amazonaws.com/media.example.com/previews/a.jpg',
+    );
+  });
 
   test('AWS China regions use the amazonaws.com.cn domain in both URL forms', () => {
     const ref = { bucket: 'pub', key: 'previews/a.jpg' };
@@ -585,27 +685,6 @@ describe('S3Storage', () => {
     assert.deepEqual(sent, []);
   });
 
-  test('the removed publicUrl option throws at construction, because a host would otherwise fall through to bucket URLs', () => {
-    const opts = {
-      bucketPublic: 'pub',
-      publicUrl: 'https://cdn.example.com',
-    } as unknown as S3StorageOptions;
-    assert.throws(
-      () => new S3Storage(opts),
-      (err: unknown) => {
-        assert.ok(err instanceof ResizeConfigError);
-        assert.equal(err.code, 'RESIZE_CONFIG_REMOVED_KEY');
-        assert.match(err.message, /publicBaseUrl/);
-        return true;
-      },
-    );
-    // Nothing is lost when it is undefined, for example from an unset environment variable.
-    new S3Storage({
-      bucketPublic: 'pub',
-      publicUrl: undefined,
-    } as unknown as S3StorageOptions);
-  });
-
   test('signed URL uses the exact persisted private bucket and expiry', async () => {
     const client = new S3Client({
       region: 'us-east-1',
@@ -782,25 +861,6 @@ describe('S3Storage.fromConfig', () => {
         ctx,
       ).publicUrl(ref),
       'https://s3.eu-west-1.amazonaws.com/pub/previews/a.jpg',
-    );
-  });
-
-  test('storage.publicUrl in a config section is refused the same way', () => {
-    assert.throws(
-      () =>
-        S3Storage.fromConfig(
-          {
-            driver: 's3',
-            bucketPublic: 'pub',
-            publicUrl: 'https://cdn',
-          } as unknown as S3StorageConfig,
-          ctx,
-        ),
-      {
-        code: 'RESIZE_CONFIG_REMOVED_KEY',
-        message:
-          /`storage\.publicUrl` in src\/config\/resize\.production\.ts is no longer supported — use `storage\.publicBaseUrl`/,
-      },
     );
   });
 

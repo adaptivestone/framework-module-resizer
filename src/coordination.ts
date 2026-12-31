@@ -2,9 +2,11 @@
 // lasts before a worker starts it (`gateTtlMs`) and how long a dead-lettered task blocks new ones
 // (`cooldownMs`). The Resizer owns it, and only the core validates it: the Resizer fills it in here
 // when it sets up its task queue. Neither the framework adapter nor a driver checks it.
+
 import { defaultCoordination } from './config/resize.ts';
 import type { LockStore } from './contracts/locks.ts';
 import { ResizeConfigError } from './errors.ts';
+import { isPositiveSafeInteger, isRecord } from './helpers/checks.ts';
 import type { CoordinationOptions } from './types.d.ts';
 
 /** The coordination policy with every value set. */
@@ -21,12 +23,6 @@ export interface TaskCoordination {
 }
 
 const KEYS = ['gateTtlMs', 'cooldownMs'] as const;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isPositiveSafeInteger = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
 // A value as a message shows it: strings quoted, so '600000' is told apart from 600000.
 const shown = (value: unknown): string =>

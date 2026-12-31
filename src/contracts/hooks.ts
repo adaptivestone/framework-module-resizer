@@ -3,9 +3,18 @@ import type { Preview } from '../types.d.ts';
 import type { LeasedTask } from './taskQueue.ts';
 
 export interface HookSignatures {
-  onPreviewGenerated: (preview: Preview) => unknown;
-  /** Cleanup is already scheduled. The observer must not delete the file. */
-  onPreviewReplaced: (removed: Preview) => unknown;
+  onPreviewGenerated: (
+    preview: Preview,
+    context: { mediaId: string },
+  ) => unknown;
+  /**
+   * A preview file that nothing uses any more: a write replaced it, or the store refused the write
+   * of a new one. With `cleanup` on the module deletes it: do not delete it here.
+   */
+  onPreviewReplaced: (
+    removed: Preview,
+    context: { mediaId: string },
+  ) => unknown;
   afterTaskComplete: (task: LeasedTask) => unknown;
   onTaskFailed: (task: LeasedTask, error: unknown) => unknown;
   onTaskDeadLettered: (task: LeasedTask, error: unknown) => unknown;

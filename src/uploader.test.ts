@@ -10,27 +10,19 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { gzipSync } from 'node:zlib';
 import {
   resetAppInstance,
   setAppInstance,
 } from '@adaptivestone/framework/helpers/appInstance.js';
 import sharp from 'sharp';
-import type {
-  DecodeBox,
-  Raster,
-  RenderOptions,
-  SourceDecoder,
-  SourceInfo,
-} from './contracts/decoder.ts';
-import type { ResizeMetrics } from './contracts/metrics.ts';
 import type { ResizeStorage, StorageUploadArgs } from './contracts/storage.ts';
-import { createDecoderSet, DecoderSet } from './decoderSet.ts';
-import { SvgDecoder } from './decoders/svg.ts';
+import { SharpDecoder } from './decoders/sharp.ts';
 import { LocalFsStorage } from './drivers/fs.ts';
 import {
-  ResizeError,
+  type ResizeError,
   ResizeMediaError,
   ResizeOriginalError,
   ResizeSecurityError,
@@ -39,177 +31,80 @@ import {
 } from './errors.ts';
 import { FrameworkResizer } from './framework/resizer.ts';
 import { resetResizerForTests } from './resizer.ts';
-import {
-  MemoryTaskQueue,
-  memoryStorage,
-  recordingMetrics,
-  refKey,
-} from './testHelpers/fakes.ts';
+import { MemoryTaskQueue, recordedMetrics } from './testHelpers/fakes.ts';
 import {
   makeImageConfig,
   makeResizeConfig,
 } from './testHelpers/resizeConfig.ts';
-import type { DeepPartial, ResizeConfig } from './types.d.ts';
+import type {
+  AdoptOriginalOpts,
+  DeepPartial,
+  ResizeConfig,
+  UploadOriginalOpts,
+} from './types.d.ts';
 import { Uploader } from './uploader.ts';
 
-const png = await sharp({
-  create: {
-    width: 32,
-    height: 24,
-    channels: 4,
-    background: { r: 12, g: 34, b: 56, alpha: 0.5 },
-  },
-})
-  .png()
-  .toBuffer();
-
-const png64x48 = await sharp({
-  create: {
-    width: 64,
-    height: 48,
-    channels: 3,
-    background: { r: 200, g: 100, b: 50 },
-  },
-})
-  .png()
-  .toBuffer();
-
-const orientedJpeg = await sharp({
-  create: {
-    width: 40,
-    height: 20,
-    channels: 3,
-    background: { r: 1, g: 2, b: 3 },
-  },
-})
+const flat = (width: number, height: number) =>
+  sharp({ create: { width, height, channels: 3, background: '#0c2238' } });
+const png = await flat(32, 24).png().toBuffer();
+const tiff = await flat(32, 24).tiff().toBuffer();
+const webp = await flat(32, 24).webp().toBuffer();
+const avif = await flat(32, 24).avif().toBuffer();
+/** With 11 brands the first box is 60 bytes long, so the file starts with 00 00 00 and a "<". */
+const avifLessThan = (() => {
+  const box = avif.readUInt32BE(0);
+  const brands = Buffer.alloc(60 - box, 'mif2');
+  const file = Buffer.concat([
+    avif.subarray(0, box),
+    brands,
+    avif.subarray(box),
+  ]);
+  file.writeUInt32BE(60, 0);
+  // The place of the picture in the file.
+  const at = file.indexOf('iloc') + 16;
+  file.writeUInt32BE(file.readUInt32BE(at) + brands.length, at);
+  return file;
+})();
+// Stored 40×20, upright 20×40.
+const orientedJpeg = await flat(40, 20)
   .jpeg()
   .withMetadata({ orientation: 6 })
   .toBuffer();
-
-const webp = await sharp(png).webp().toBuffer();
-const avif = await sharp(png).avif().toBuffer();
-
 // Distinct frames prevent the encoder from collapsing the animation into one frame.
 const animation = sharp(
   Buffer.concat([Buffer.alloc(300, 0), Buffer.alloc(300, 255)]),
   { raw: { width: 10, height: 20, channels: 3, pageHeight: 10 } },
 );
-const animatedOriginals = {
-  gif: await animation
-    .clone()
-    .gif({ delay: [100, 100] })
-    .toBuffer(),
-  webp: await animation
-    .clone()
-    .webp({ delay: [100, 100] })
-    .toBuffer(),
-};
+const delay = [100, 100];
+const animatedGif = await animation.clone().gif({ delay }).toBuffer();
+const animatedWebp = await animation.clone().webp({ delay }).toBuffer();
+const svg = (attributes: string, inner = '') =>
+  Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" ${attributes}>${inner}</svg>`,
+  );
+const smallSvg = svg('width="40" height="20"');
+const text = Buffer.from('<html><body>not an image</body></html>');
+/** Only the magic bytes: Sharp takes it for a PNG and fails with an empty message. */
+const pngMagic = png.subarray(0, 8);
 
 /** Noise, so a cut lands in image data and not in one long run of the same bytes. */
-const noisy = () =>
-  sharp({
-    create: {
-      width: 400,
-      height: 300,
-      channels: 3,
-      background: '#808080',
-      noise: { type: 'gaussian', mean: 128, sigma: 60 },
-    },
-  });
-
+const noisy = sharp({
+  create: {
+    width: 400,
+    height: 300,
+    channels: 3,
+    background: '#808080',
+    noise: { type: 'gaussian', mean: 128, sigma: 60 },
+  },
+});
 const cut = (body: Buffer) => body.subarray(0, Math.floor(body.length / 2));
+const cutJpeg = cut(await noisy.clone().jpeg().toBuffer());
+const cutPng = cut(await noisy.clone().png().toBuffer());
+const cutGif = cut(await noisy.clone().gif().toBuffer());
 
-function installApp(config: Record<string, unknown> = {}) {
-  setAppInstance({
-    getConfig: () => makeResizeConfig(config),
-    getModel: () => ({}),
-    logger: { info() {}, warn() {}, error() {} },
-  } as never);
-}
-
-function recordingStorage() {
-  const uploads: Array<{
-    key: string;
-    body: Buffer;
-    contentType: string;
-    visibility: 'public' | 'private';
-  }> = [];
-  const storage: ResizeStorage = {
-    download: async () => Buffer.alloc(0),
-    upload: async (args) => {
-      uploads.push({ ...args, body: Buffer.from(args.body) });
-      return { key: args.key, bucket: 'originals' };
-    },
-    publicUrl: (ref) => `/media/${refKey(ref)}`,
-  };
-  return { storage, uploads };
-}
-
-afterEach(() => {
-  resetResizerForTests();
-  resetAppInstance();
-});
-
-test('an Uploader stores an original with only storage, decoders and config', async () => {
-  const uploads: StorageUploadArgs[] = [];
-  const storage: ResizeStorage = {
-    download: async () => Buffer.alloc(0),
-    upload: async (args) => {
-      uploads.push(args);
-      return { key: args.key };
-    },
-    publicUrl: () => '',
-  };
-  const original = await new Uploader({
-    storage,
-    decoders: createDecoderSet(),
-    config: makeImageConfig(),
-  }).upload({ body: png64x48, visibility: 'private' });
-  assert.match(uploads[0].key, /^originals\/[0-9a-f]{32}\.png$/);
-  assert.deepEqual(
-    {
-      format: original.format,
-      contentType: original.contentType,
-      width: original.width,
-      height: original.height,
-    },
-    { format: 'png', contentType: 'image/png', width: 64, height: 48 },
-  );
-});
-
-/** A plain-object decoder listing `formats` whose inspect resolves with `info` or rejects with `error`. */
-function fakeDecoder(
-  formats: string[],
-  behaviour: { info: SourceInfo } | { error: unknown },
-): SourceDecoder {
-  return {
-    formats,
-    async inspect(): Promise<SourceInfo> {
-      if ('error' in behaviour) {
-        throw behaviour.error;
-      }
-      return behaviour.info;
-    },
-    async render(): Promise<Raster> {
-      throw new Error('render is not part of these tests');
-    },
-  };
-}
-
-const pdfInfo: SourceInfo = {
-  format: 'pdf',
-  contentType: 'application/pdf',
-  width: 120.4,
-  height: 80.6,
+const throwing = (error: unknown) => async (): Promise<never> => {
+  throw error;
 };
-
-/** A plain-object decoder of `info.format` that always reads the bytes and renders with `render`. */
-function renderingDecoder(
-  info: SourceInfo,
-  render: SourceDecoder['render'],
-): SourceDecoder {
-  return { formats: [info.format], inspect: async () => info, render };
-}
 
 /** Thrown values that cannot be read: each throws when printed or asked for its message. */
 function unreadableValues(): unknown[] {
@@ -232,1630 +127,522 @@ function unreadableValues(): unknown[] {
   ];
 }
 
-/** An Uploader over `decoders` with recording storage; `upload.formats` adds 'pdf'. */
-function uploaderWith(decoders: DecoderSet) {
-  const { storage, uploads } = recordingStorage();
-  const uploader = new Uploader({
-    storage,
-    decoders,
-    config: makeImageConfig({ upload: { formats: ['png', 'pdf'] } }),
-  });
-  return { uploader, uploads };
+interface World {
+  config?: DeepPartial<ResizeConfig>;
+  storage?: Partial<ResizeStorage>;
 }
 
-const somePdf = Buffer.from('%PDF-1.7 not really');
-
-describe('uploadOriginal — through the decoders', () => {
-  test('the format, content type and extension come from the decoder that reads the bytes', async () => {
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { info: pdfInfo })]),
-    );
-    const original = await uploader.upload({
-      body: somePdf,
-      visibility: 'private',
-    });
-    assert.match(uploads[0].key, /^originals\/[0-9a-f]{32}\.pdf$/);
-    assert.equal(uploads[0].contentType, 'application/pdf');
-    assert.deepEqual(
-      {
-        format: original.format,
-        contentType: original.contentType,
-        width: original.width,
-        height: original.height,
+/** An Uploader over storage that keeps what it is given, and publishes all but a private ref. */
+function world({ config = {}, storage: over }: World = {}) {
+  const uploads: StorageUploadArgs[] = [];
+  const files = new Map<string, Buffer>();
+  const { metrics, lines } = recordedMetrics();
+  const uploader = new Uploader({
+    storage: {
+      download: async (ref) => files.get((ref as { key: string }).key) as never,
+      upload: async (args) => {
+        uploads.push(args);
+        files.set(args.key, Buffer.from(args.body));
+        return { key: args.key, visibility: args.visibility };
       },
-      {
-        format: 'pdf',
-        contentType: 'application/pdf',
-        width: 120,
-        height: 81,
+      publicUrl: (ref) => {
+        if ((ref as { visibility?: string }).visibility === 'private') {
+          throw new Error('this object is private');
+        }
+        return '/any';
       },
-    );
+      ...over,
+    },
+    metrics,
+    config: makeImageConfig(config),
   });
+  return { uploader, uploads, files, metrics, lines };
+}
 
-  test('a format a decoder identifies but upload.formats lacks is RESIZE_ORIGINAL_FORMAT_DISABLED', async () => {
-    const { storage, uploads } = recordingStorage();
-    const uploader = new Uploader({
+interface Refusal {
+  type?: new (...args: never[]) => ResizeError;
+  code: string;
+  retryable?: boolean;
+  message?: string | RegExp;
+  cause?: unknown;
+}
+
+/** Checks a refusal in full; it is a ResizeOriginalError that no retry can help unless it says so. */
+const refusal =
+  (
+    {
+      type = ResizeOriginalError,
+      retryable = false,
+      code,
+      message,
+      cause,
+    }: Refusal,
+    what = code,
+  ) =>
+  (err: ResizeError) => {
+    assert.equal(err.constructor, type, what);
+    assert.equal(err.code, code, what);
+    assert.equal(err.retryable, retryable, what);
+    if (typeof message === 'string') {
+      assert.equal(err.message, message, what);
+    } else if (message) {
+      assert.match(err.message, message, what);
+    }
+    if (cause !== undefined) {
+      assert.ok(err.cause === cause, `${what}: the cause is that very value`);
+    }
+    return true;
+  };
+
+const same = (error: unknown) => (err: unknown) => {
+  assert.ok(err === error, 'the very error, unchanged');
+  return true;
+};
+
+/** A LocalFsStorage in a directory of its own, removed after the test. */
+async function localFs(t: TestContext) {
+  const rootDir = await mkdtemp(join(tmpdir(), 'resize-original-'));
+  const privateDir = `${rootDir}-private`;
+  t.after(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+    await rm(privateDir, { recursive: true, force: true });
+  });
+  const storage = new LocalFsStorage({ rootDir, publicBaseUrl: '/media' });
+  const uploader = (config: DeepPartial<ResizeConfig> = {}) =>
+    new Uploader({
       storage,
-      decoders: new DecoderSet([fakeDecoder(['pdf'], { info: pdfInfo })]),
-      config: makeImageConfig({ upload: { formats: ['png'] } }),
+      config: makeImageConfig(config),
+      metrics: recordedMetrics().metrics,
     });
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err instanceof ResizeOriginalError &&
-        err.code === 'RESIZE_ORIGINAL_FORMAT_DISABLED',
-    );
-    assert.equal(uploads.length, 0);
-  });
+  return { rootDir, privateDir, uploader };
+}
 
-  test("a decoder's own ResizeError reaches the caller as a ResizeOriginalError with its code and retryable", async () => {
-    const cause = new ResizeMediaError('the test decoder refuses', {
-      code: 'TEST_CODE',
-      retryable: false,
-    });
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err instanceof ResizeOriginalError &&
-        err.code === 'TEST_CODE' &&
-        err.retryable === false &&
-        err.message === 'the test decoder refuses' &&
-        err.cause === cause,
-    );
-    assert.equal(uploads.length, 0);
+test('uploadOriginal on a Resizer stores the original and queues nothing', async (t) => {
+  t.after(() => {
+    resetResizerForTests();
+    resetAppInstance();
   });
-
-  test('a host decoder failure or a timeout is RESIZE_ORIGINAL_INSPECT_FAILED, retryable', async () => {
-    for (const [cause, detail] of [
-      [new Error('the engine crashed'), 'the engine crashed'],
-      [new Error('timeout: 5% complete'), 'timeout: 5% complete'],
-      [new Error('first line\nsecond line'), 'first line'],
-      ['a plain string', 'a plain string'],
-      // A healthy file this build cannot decode must stay retryable.
-      [
-        new Error(
-          'Input buffer has corrupt header: heif: Error while loading plugin: Support for this compression format has not been built in',
-        ),
-        'heif: Error while loading plugin: Support for this compression format has not been built in',
-      ],
-    ] as const) {
-      const { uploader, uploads } = uploaderWith(
-        new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-      );
-      await assert.rejects(
-        uploader.upload({ body: somePdf, visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_INSPECT_FAILED');
-          assert.equal(err.retryable, true);
-          assert.equal(err.cause, cause);
-          assert.equal(
-            err.message,
-            `resize uploadOriginal: the decoder could not read the image: ${detail}`,
-          );
-          return true;
-        },
-      );
-      assert.equal(uploads.length, 0);
-    }
-  });
-
-  test("a host decoder's error that reads like Sharp's is not read as Sharp's verdict on the bytes", async () => {
-    // The words of Sharp's refusal, thrown by a decoder that has nothing to do with Sharp.
-    for (const message of [
-      'Input buffer contains unsupported image format',
-      'pdf: unsupported image format in page 3',
-    ]) {
-      const cause = new Error(message);
-      const { uploader, uploads } = uploaderWith(
-        new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-      );
-      await assert.rejects(
-        uploader.upload({ body: somePdf, visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.equal(err.code, 'RESIZE_ORIGINAL_INSPECT_FAILED');
-          assert.equal(err.retryable, true);
-          assert.equal(err.cause, cause);
-          return true;
-        },
-      );
-      assert.equal(uploads.length, 0);
-    }
-  });
-
-  test('bytes the built-in decoder recognises nothing in stay RESIZE_ORIGINAL_INVALID, behind a host decoder too', async () => {
-    const { uploader, uploads } = uploaderWith(createDecoderSet([]));
-    const refused = (err: ResizeOriginalError) => {
-      assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-      assert.equal(err.retryable, false);
-      assert.equal(
-        err.message,
-        'resize uploadOriginal: bytes are not a supported image: Input buffer contains unsupported image format',
-      );
-      return true;
-    };
-    await assert.rejects(
-      uploader.upload({
-        body: Buffer.from('not an image'),
-        visibility: 'private',
-      }),
-      refused,
-    );
-    const behind = uploaderWith(
-      createDecoderSet([
-        fakeDecoder(['pdf'], {
-          error: new ResizeMediaError('not mine', {
-            code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-            retryable: false,
-          }),
-        }),
-      ]),
-    );
-    await assert.rejects(
-      behind.uploader.upload({
-        body: Buffer.from('not an image'),
-        visibility: 'private',
-      }),
-      refused,
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('the engine line in an upload error is cut at 200 characters', async () => {
-    const { uploader } = uploaderWith(
-      new DecoderSet([
-        fakeDecoder(['pdf'], { error: new Error('x'.repeat(5000)) }),
-      ]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      {
-        message: `resize uploadOriginal: the decoder could not read the image: ${'x'.repeat(200)}`,
-      },
-    );
-  });
-
-  test('a thrown value that cannot be read does not break the upload error', async () => {
-    for (const cause of unreadableValues()) {
-      const { uploader, uploads } = uploaderWith(
-        new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-      );
-      await assert.rejects(
-        uploader.upload({ body: somePdf, visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_INSPECT_FAILED');
-          assert.equal(err.retryable, true);
-          assert.ok(err.cause === cause, 'the cause is that very value');
-          assert.equal(
-            err.message,
-            'resize uploadOriginal: the decoder could not read the image: a thrown value that cannot be printed',
-          );
-          return true;
-        },
-      );
-      assert.equal(uploads.length, 0);
-    }
-  });
-
-  test('a setup error from a decoder reaches the caller unchanged', async () => {
-    const setup = new ResizeSetupError('the test decoder is not wired', {
-      code: 'TEST_SETUP',
-    });
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { error: setup })]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err === setup &&
-        (err as Error).name === 'ResizeSetupError' &&
-        !(err instanceof ResizeOriginalError),
-    );
-    const broken = uploaderWith(
-      new DecoderSet([
-        fakeDecoder(['pdf'], {
-          info: { ...pdfInfo, format: 'not-listed' },
-        }),
-      ]),
-    );
-    await assert.rejects(
-      broken.uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        (err as Error).name === 'ResizeSetupError' &&
-        (err as ResizeSetupError).code === 'RESIZE_DECODER_INVALID' &&
-        !(err instanceof ResizeOriginalError),
-    );
-    assert.equal(uploads.length + broken.uploads.length, 0);
-  });
-
-  test("a host's subclass of ResizeSetupError from a decoder reaches the caller unchanged", async () => {
-    class HostWiringError extends ResizeSetupError {}
-    const setup = new HostWiringError('the host decoder has no licence key', {
-      code: 'HOST_WIRING',
-    });
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { error: setup })]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err === setup &&
-        (err as Error).name === 'HostWiringError' &&
-        !(err instanceof ResizeOriginalError),
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('bytes every decoder refuses are RESIZE_ORIGINAL_FORMAT_UNSUPPORTED', async () => {
-    const refusal = new ResizeMediaError('not a pdf', {
-      code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-      retryable: false,
-    });
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { error: refusal })]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err instanceof ResizeOriginalError &&
-        err.code === 'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED' &&
-        err.retryable === false &&
-        ResizeOriginalError.isResizeError(err.cause) &&
-        err.cause.code === 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test("a decoder's RESIZE_SOURCE_METADATA_MISSING is RESIZE_ORIGINAL_METADATA_MISSING", async () => {
-    const cause = new ResizeMediaError('no width/height', {
-      code: 'RESIZE_SOURCE_METADATA_MISSING',
-      retryable: false,
-    });
-    const { uploader, uploads } = uploaderWith(
-      new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) =>
-        err instanceof ResizeOriginalError &&
-        err.code === 'RESIZE_ORIGINAL_METADATA_MISSING' &&
-        err.retryable === false &&
-        err.cause === cause,
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('an SVG over the pixel limit and the side limit reports RESIZE_ORIGINAL_TOO_MANY_PIXELS, as today', async () => {
-    const { storage, uploads } = recordingStorage();
-    const uploader = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({ limits: { sourcePixels: 1000 } }),
-    });
-    await assert.rejects(
-      uploader.upload({
-        body: Buffer.from(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="100000"/>',
-        ),
-        visibility: 'private',
-      }),
-      (err: unknown) =>
-        err instanceof ResizeOriginalError &&
-        err.code === 'RESIZE_ORIGINAL_TOO_MANY_PIXELS' &&
-        err.retryable === false &&
-        ResizeOriginalError.isResizeError(err.cause) &&
-        err.cause.code === 'RESIZE_SOURCE_TOO_LARGE',
-    );
-    assert.equal(uploads.length, 0);
-  });
+  setAppInstance({
+    getConfig: () => makeResizeConfig({ upload: { formats: ['svg'] } }),
+    getModel: () => ({}),
+    logger: { info() {}, warn() {}, error() {} },
+  } as never);
+  const tasks = new MemoryTaskQueue();
+  const storage: ResizeStorage = {
+    download: async () => png,
+    upload: async ({ key }) => ({ key }),
+    publicUrl: () => '',
+  };
+  const { format, storageRef } = await new FrameworkResizer({
+    storage,
+    tasks,
+  }).uploadOriginal({ body: smallSvg });
+  assert.equal(format, 'svg');
+  assert.match(
+    (storageRef as { key: string }).key,
+    /^originals\/[0-9a-f]{32}\.svg$/,
+  );
+  assert.equal(tasks.added.length, 0);
 });
 
-describe('uploadOriginal — raster bytes and metadata', () => {
-  for (const [format, body] of Object.entries(animatedOriginals)) {
-    test(`${format} animation reports frame dimensions and preserves bytes`, async () => {
-      installApp();
-      const { storage, uploads } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      const original = await r.uploadOriginal({ body, visibility: 'public' });
-      assert.equal(original.width, 10);
-      assert.equal(original.height, 10);
-      assert.deepEqual(uploads[0].body, body);
-    });
+describe('an original as stored', () => {
+  const latin1 = Buffer.from(
+    '<?xml version="1.0" encoding="ISO-8859-1"?><svg xmlns="http://www.w3.org/2000/svg" width="9" height="7"><text>é</text></svg>',
+    'latin1',
+  );
+  const formats = ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg', 'tiff'];
 
-    test(`${format} animation counts each frame once at the pixel limit`, async () => {
-      installApp({ limits: { sourcePixels: 200 } });
-      const { storage } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      await r.uploadOriginal({ body, visibility: 'public' });
-    });
-
-    test(`${format} animation rejects total pixels above the limit before storage`, async () => {
-      installApp({ limits: { sourcePixels: 199 } });
-      const { storage, uploads } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      await assert.rejects(r.uploadOriginal({ body, visibility: 'public' }), {
-        code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
-        message: /image 10x10x2f exceeds limits\.sourcePixels \(199\)/,
-      });
-      assert.equal(uploads.length, 0);
-    });
-
-    test(`${format} animation is measured one frame at a time against limits.inputPixels`, async () => {
-      // One 10×10 frame (100 px) fits 150; the stack (200 px) is bounded at render, by the plan.
-      installApp({ limits: { inputPixels: 150 } });
-      const { storage, uploads } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      const original = await r.uploadOriginal({ body, visibility: 'public' });
-      assert.equal(original.width, 10);
-      assert.equal(original.height, 10);
-      assert.equal(uploads.length, 1);
+  for (const verify of ['none', 'decode'] as const) {
+    test(`the bytes are stored unchanged and measured upright, and adopting them gives the same record: upload.verify '${verify}'`, async () => {
+      for (const [what, body, format, contentType, width, height] of [
+        ['PNG', png, 'png', 'image/png', 32, 24],
+        ['EXIF-rotated JPEG', orientedJpeg, 'jpeg', 'image/jpeg', 20, 40],
+        ['WebP', webp, 'webp', 'image/webp', 32, 24],
+        ['AVIF', avif, 'avif', 'image/avif', 32, 24],
+        ['AVIF like markup', avifLessThan, 'avif', 'image/avif', 32, 24],
+        ['TIFF', tiff, 'tiff', 'image/tiff', 32, 24],
+        ['animated GIF', animatedGif, 'gif', 'image/gif', 10, 10],
+        ['animated WebP', animatedWebp, 'webp', 'image/webp', 10, 10],
+        ['SVG', smallSvg, 'svg', 'image/svg+xml', 40, 20],
+        [
+          'SVG in millimetres',
+          svg('width="210mm" height="297mm" viewBox="0 0 210 297"'),
+          'svg',
+          'image/svg+xml',
+          595,
+          842,
+        ],
+        [
+          'SVG with only a viewBox',
+          svg('viewBox="0 0 240 100"'),
+          'svg',
+          'image/svg+xml',
+          240,
+          100,
+        ],
+        ['ISO-8859-1 SVG', latin1, 'svg', 'image/svg+xml', 9, 7],
+      ] as const) {
+        const { uploader, uploads, files } = world({
+          config: { upload: { verify, formats } },
+        });
+        const stored = await uploader.upload({
+          body: new Uint8Array(body),
+          visibility: 'private',
+        });
+        const [{ key }] = uploads;
+        const extension = format === 'jpeg' ? 'jpg' : format;
+        assert.match(
+          key,
+          new RegExp(`^originals/[0-9a-f]{32}\\.${extension}$`),
+          what,
+        );
+        assert.deepEqual(files.get(key), body, what);
+        assert.equal(uploads[0].contentType, contentType, what);
+        assert.equal(uploads[0].visibility, 'private', what);
+        const record = {
+          storageRef: { key, visibility: 'private' },
+          sourceRevision: stored.sourceRevision,
+          format,
+          contentType,
+          size: body.length,
+          width,
+          height,
+        };
+        assert.deepEqual(stored, record, what);
+        const { storageRef } = stored;
+        const adopted = await uploader.adopt({ storageRef });
+        assert.match(adopted.sourceRevision, /^[0-9a-f]{32}$/, what);
+        assert.notEqual(adopted.sourceRevision, stored.sourceRevision, what);
+        const { sourceRevision } = adopted;
+        assert.deepEqual(adopted, { ...record, sourceRevision }, what);
+        assert.equal(uploads.length, 1, `${what}: adoption stored nothing`);
+      }
     });
   }
 
-  test('stores JPEG bytes unchanged and reports display dimensions without rotating EXIF', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const original = await r.uploadOriginal({
+  test('each upload gets a key of its own, is private unless it says public, and passes its namespace on', async () => {
+    const { uploader, uploads } = world();
+    await uploader.upload({ body: orientedJpeg });
+    await uploader.upload({
       body: orientedJpeg,
-      visibility: 'private',
+      visibility: 'public',
+      namespace: 'avatars',
     });
-
-    assert.equal(original.format, 'jpeg');
-    assert.equal(original.contentType, 'image/jpeg');
-    assert.equal(original.size, orientedJpeg.byteLength);
-    assert.equal(original.width, 20);
-    assert.equal(original.height, 40);
-    assert.equal(
-      (original.storageRef as { bucket?: string }).bucket,
-      'originals',
+    assert.notEqual(uploads[0].key, uploads[1].key);
+    assert.deepEqual(
+      uploads.map(({ visibility }) => visibility),
+      ['private', 'public'],
     );
-    assert.match(
-      (original.storageRef as { key: string }).key,
-      /^originals\/[a-f0-9]{32}\.jpg$/,
-    );
-    assert.deepEqual(uploads[0].body, orientedJpeg);
-    assert.equal(uploads[0].visibility, 'private');
+    assert.ok(!('namespace' in uploads[0]));
+    assert.equal(uploads[1].namespace, 'avatars');
   });
 
-  test('uploads a Uint8Array from another realm but still rejects a bare ArrayBuffer', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
+  test('a Uint8Array from another realm is uploaded, a bare ArrayBuffer is not', async () => {
+    const { uploader, files } = world();
     const body: Uint8Array = runInNewContext('Uint8Array.from(bytes)', {
       bytes: png,
     });
     assert.equal(body instanceof Uint8Array, false);
-    assert.equal((await r.uploadOriginal({ body })).format, 'png');
-    assert.deepEqual(uploads[0].body, png);
+    await uploader.upload({ body });
+    assert.deepEqual([...files.values()], [png]);
     await assert.rejects(
-      r.uploadOriginal({ body: body.buffer as unknown as Uint8Array }),
-      {
-        code: 'RESIZE_ORIGINAL_BODY_INVALID',
-      },
-    );
-    assert.equal(uploads.length, 1);
-  });
-
-  test('accepts Uint8Array PNG and produces a different safe key for each upload', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const first = await r.uploadOriginal({
-      body: new Uint8Array(png),
-      visibility: 'public',
-    });
-    const second = await r.uploadOriginal({ body: png, visibility: 'public' });
-
-    assert.equal(first.format, 'png');
-    assert.equal(first.contentType, 'image/png');
-    assert.equal(first.width, 32);
-    assert.equal(first.height, 24);
-    assert.match(
-      (first.storageRef as { key: string }).key,
-      /^originals\/[a-f0-9]{32}\.png$/,
-    );
-    assert.notEqual(
-      (first.storageRef as { key: string }).key,
-      (second.storageRef as { key: string }).key,
-    );
-    assert.deepEqual(uploads[0].body, png);
-  });
-
-  test('accepts a TIFF enabled only through upload.formats', async () => {
-    installApp({ upload: { formats: ['tiff'] } });
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const body = await sharp(png).tiff().toBuffer();
-
-    const original = await r.uploadOriginal({ body, visibility: 'private' });
-
-    assert.equal(original.format, 'tiff');
-    assert.equal(original.contentType, 'image/tiff');
-    assert.match(
-      (original.storageRef as { key: string }).key,
-      /^originals\/[a-f0-9]{32}\.tiff$/,
-    );
-    assert.deepEqual(uploads[0].body, body);
-  });
-
-  test('round-trips exact original bytes through LocalFsStorage', async () => {
-    installApp();
-    const dir = await mkdtemp(join(tmpdir(), 'resize-original-'));
-    const r = new FrameworkResizer({
-      storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-    });
-    const original = await r.uploadOriginal({
-      body: png,
-      visibility: 'private',
-    });
-    assert.deepEqual(original.storageRef, {
-      path: (original.storageRef as { path: string }).path,
-      visibility: 'private',
-    });
-    assert.deepEqual(
-      await readFile(
-        join(`${dir}-private`, (original.storageRef as { path: string }).path),
-      ),
-      png,
+      uploader.upload({ body: body.buffer as unknown as Uint8Array }),
+      refusal({ code: 'RESIZE_ORIGINAL_BODY_INVALID' }),
     );
   });
 
-  test('recognizes WebP and AVIF containers without rewriting their bytes', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const webpOriginal = await r.uploadOriginal({
-      body: webp,
-      visibility: 'public',
-    });
-    const avifOriginal = await r.uploadOriginal({
-      body: avif,
-      visibility: 'public',
-    });
-    assert.equal(webpOriginal.format, 'webp');
-    assert.equal(webpOriginal.contentType, 'image/webp');
-    assert.equal(avifOriginal.format, 'avif');
-    assert.equal(avifOriginal.contentType, 'image/avif');
-    assert.deepEqual(uploads[0].body, webp);
-    assert.deepEqual(uploads[1].body, avif);
+  test('any ref a driver returns is kept, a falsy one too; none is RESIZE_ORIGINAL_STORAGE_REF_INVALID', async () => {
+    const returning = (ref: unknown) =>
+      world({ storage: { upload: async () => ref as never } }).uploader;
+    for (const ref of [0, { key: 'sha256/opaque-id', bucket: 'objects' }]) {
+      assert.deepEqual(
+        (await returning(ref).upload({ body: png })).storageRef,
+        ref,
+      );
+    }
+    for (const ref of [undefined, null]) {
+      await assert.rejects(
+        returning(ref).upload({ body: png }),
+        refusal({
+          type: ResizeStorageError,
+          code: 'RESIZE_ORIGINAL_STORAGE_REF_INVALID',
+          retryable: true,
+        }),
+      );
+    }
   });
 });
 
-describe('uploadOriginal — private SVG source', () => {
-  test('reads SVG metadata and stores the exact source bytes without queue work', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const tasks = new MemoryTaskQueue();
-    const r = new FrameworkResizer({
-      storage,
-      tasks,
+// Both calls read an original through the same steps, so each verdict is written once and asked of
+// both. An upload here accepts SVG and has `upload.verify: 'decode'`; adoption always decodes.
+describe('what uploadOriginal and adoptOriginal refuse alike', () => {
+  const calls = ['uploadOriginal', 'adoptOriginal'] as const;
+
+  function call(
+    verb: (typeof calls)[number],
+    body: Buffer,
+    config: DeepPartial<ResizeConfig> = {},
+  ) {
+    const upload: DeepPartial<ResizeConfig['upload']> = {
+      formats: ['jpeg', 'png', 'gif', 'webp', 'avif', 'svg'],
+      ...config.upload,
+      verify: verb === 'uploadOriginal' ? 'decode' : 'none',
+    };
+    const { uploader, uploads, files } = world({
+      config: { ...config, upload },
     });
-    const body = Buffer.from(
-      '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="120px" height="80px" viewBox="0 0 240 100"><path d="M0 0h1v1z"/></svg>',
-    );
-    const original = await r.uploadOriginal({ body, visibility: 'private' });
-
-    assert.equal(original.format, 'svg');
-    assert.equal(original.contentType, 'image/svg+xml');
-    assert.equal(original.width, 120);
-    assert.equal(original.height, 80);
-    assert.equal(original.size, body.byteLength);
-    assert.match(
-      (original.storageRef as { key: string }).key,
-      /^originals\/[a-f0-9]{32}\.svg$/,
-    );
-    assert.deepEqual(uploads[0].body, body);
-    assert.equal(tasks.added.length, 0);
-  });
-
-  test('a public JPEG through the built-in decoder is stored as before', async () => {
-    const { storage, uploads } = recordingStorage();
-    const original = await new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-    }).upload({ body: orientedJpeg, visibility: 'public' });
-    assert.equal(original.format, 'jpeg');
-    assert.equal(uploads[0].visibility, 'public');
-    assert.deepEqual(uploads[0].body, orientedJpeg);
-  });
-
-  test('rejects a public SVG original before writing to storage', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const body = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>',
-    );
-    await assert.rejects(
-      () => r.uploadOriginal({ body, visibility: 'public' }),
-      /SVG originals must be stored privately/,
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('uses Sharp dimensions for SVG with a viewBox', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const body = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100"/>',
-    );
-    const original = await r.uploadOriginal({ body, visibility: 'private' });
-    assert.equal(original.format, 'svg');
-    assert.equal(original.width, 240);
-    assert.equal(original.height, 100);
-    assert.deepEqual(uploads[0].body, body);
-  });
-
-  for (const [width, height] of [
-    [1, 100000],
-    [100000, 1],
-    [0.6, 40000],
-    [1, 65535],
-    [1, 2400000],
-  ]) {
-    test(`rejects an unrasterizable ${width}×${height} SVG before storage`, async () => {
-      installApp();
-      const { storage, uploads } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      await assert.rejects(
-        r.uploadOriginal({
-          body: Buffer.from(
-            `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`,
-          ),
-          visibility: 'private',
-        }),
-        (err: unknown) =>
-          err instanceof ResizeOriginalError &&
-          err.code === 'RESIZE_SVG_DIMENSIONS_UNSUPPORTED' &&
-          err.retryable === false,
-      );
-      assert.equal(uploads.length, 0);
-    });
+    const visibility = 'private';
+    files.set('k', body);
+    const result =
+      verb === 'uploadOriginal'
+        ? uploader.upload({ body, visibility })
+        : uploader.adopt({ storageRef: { key: 'k', visibility } });
+    return { result, uploads };
   }
 
-  for (const [width, height] of [
-    [1, 40000],
-    [40000, 1],
-    [0.7, 40000],
-    [1, 65534],
-  ]) {
-    test(`accepts a supported ${width}×${height} SVG and preserves its bytes`, async () => {
-      installApp();
-      const { storage, uploads } = recordingStorage();
-      const r = new FrameworkResizer({ storage });
-      const body = Buffer.from(
-        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`,
-      );
-      const original = await r.uploadOriginal({ body, visibility: 'private' });
-      assert.equal(original.format, 'svg');
-      assert.deepEqual(uploads[0].body, body);
-    });
-  }
+  /** `line` is the message after the name of the call; `message` a whole message, of the decoder's. */
+  type Verdict = Refusal & {
+    body?: Buffer;
+    config?: DeepPartial<ResizeConfig>;
+    line?: string | RegExp;
+  };
 
-  test('rejects unreadable SVG and non-image XML before storage', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    for (const svg of [
-      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g></svg>',
-      '<svg xmlns="http://www.w3.org/2000/svg"/>',
-      '<?xml version="1.0"?><html/>',
-    ]) {
-      await assert.rejects(
-        r.uploadOriginal({ body: Buffer.from(svg), visibility: 'private' }),
-        { code: 'RESIZE_ORIGINAL_INVALID' },
-      );
+  async function refusedByBoth(verdicts: Record<string, Verdict>) {
+    for (const [
+      what,
+      { body = png, config, line, ...verdict },
+    ] of Object.entries(verdicts)) {
+      for (const verb of calls) {
+        const { result, uploads } = call(verb, body, config);
+        const label = `${verb}: ${what}`;
+        await assert.rejects(
+          result,
+          (err: ResizeError) => {
+            refusal(verdict, label)(err);
+            if (line !== undefined) {
+              const prefix = `resize ${verb}: `;
+              assert.equal(err.message.slice(0, prefix.length), prefix, label);
+              const rest = err.message.slice(prefix.length);
+              if (typeof line === 'string') {
+                assert.equal(rest, line, label);
+              } else {
+                assert.match(rest, line, label);
+              }
+            }
+            return true;
+          },
+          label,
+        );
+        assert.equal(uploads.length, 0, `${label}: nothing is stored`);
+      }
     }
-    assert.equal(uploads.length, 0);
-  });
+  }
 
-  test('a damaged upload keeps RESIZE_ORIGINAL_INVALID, with the damage as its cause', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: cut(await noisy().gif().toBuffer()),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(
-          (err.cause as { code?: string }).code,
-          'RESIZE_SOURCE_DAMAGED',
-        );
-        return true;
-      },
+  const causeCode = async (body: Buffer) => {
+    const err = await call('uploadOriginal', body).result.catch((e) => e);
+    return err.cause?.code;
+  };
+
+  /** Both calls with a decoder that rejects at `step` with `error`. */
+  async function refusedByDecoder(
+    t: TestContext,
+    step: 'inspect' | 'render',
+    error: unknown,
+    verdict: Verdict,
+  ) {
+    const failing = t.mock.method(
+      SharpDecoder.prototype,
+      step,
+      throwing(error),
     );
-    assert.equal(uploads.length, 0);
-  });
+    await refusedByBoth({
+      [`${step}: ${error}`.slice(0, 80)]: { ...verdict, cause: error },
+    });
+    assert.equal(failing.mock.callCount(), calls.length);
+    failing.mock.restore();
+  }
 
-  test('a cut GIF names its detail', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: cut(await noisy().gif().toBuffer()),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(err.retryable, false);
-        assert.match(
-          err.message,
-          /^resize uploadOriginal: bytes are not a supported image: gifload_buffer:/,
-        );
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('an upload the engine fails with no detail is RESIZE_ORIGINAL_INSPECT_FAILED, retryable', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INSPECT_FAILED');
-        assert.equal(err.retryable, true);
-        assert.equal(
-          err.message,
-          'resize uploadOriginal: the decoder could not read the image: the engine gave no detail',
-        );
-        assert.match((err.cause as Error).message, /the engine gave no detail/);
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('malformed SVG says it could not be parsed', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g></svg>',
-        ),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(err.retryable, false);
-        assert.match(
-          err.message,
-          /^resize uploadOriginal: the SVG could not be parsed: Error domain 1 code \d+/,
-        );
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('an undefined entity and a billion-laughs SVG are refused before storage, with the parser text', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
+  test('bytes that are not a readable image are RESIZE_ORIGINAL_INVALID, with the line of the engine', async () => {
+    const code = 'RESIZE_ORIGINAL_INVALID';
+    const unsupported =
+      'bytes are not a supported image: Input buffer contains unsupported image format';
     const entities = Array.from(
       { length: 8 },
       (_, level) => `<!ENTITY lol${level + 1} "${`&lol${level};`.repeat(10)}">`,
     ).join('');
-    for (const [svg, text] of [
-      [
-        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text>&nope;</text></svg>',
-        /Entity 'nope' not defined/,
-      ],
-      [
-        `<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY lol0 "lol">${entities}]><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text>&lol8;</text></svg>`,
-        /Maximum entity amplification factor exceeded/,
-      ],
-    ] as const) {
-      await assert.rejects(
-        r.uploadOriginal({ body: Buffer.from(svg), visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-          assert.equal(err.retryable, false);
-          assert.match(
-            err.message,
-            /^resize uploadOriginal: the SVG could not be parsed: /,
-          );
-          assert.match(err.message, text);
-          return true;
-        },
-      );
-    }
-    assert.equal(uploads.length, 0);
-  });
-
-  test('an unsized SVG is RESIZE_ORIGINAL_INVALID, not retryable, before storage', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(err.retryable, false);
-        assert.match(err.message, /svgload_buffer: bad dimensions/);
-        return true;
+    const malformed = svg('width="10" height="10"', '<g>');
+    await refusedByBoth({
+      text: { body: text, code, line: unsupported },
+      'XML that is no SVG': {
+        body: Buffer.from('<?xml version="1.0"?><html/>'),
+        code,
       },
-    );
-    assert.equal(uploads.length, 0);
+      'a cut GIF, damage that inspect finds': {
+        body: cutGif,
+        code,
+        line: /^bytes are not a supported image: gifload_buffer:/,
+      },
+      'an SVG without a size': {
+        body: svg(''),
+        code,
+        line: /^bytes are not a supported image: .*svgload_buffer: bad dimensions/,
+      },
+      'malformed SVG': {
+        body: malformed,
+        code,
+        line: /^the SVG could not be parsed: Error domain 1 code \d+/,
+      },
+      'an undefined entity': {
+        body: svg('width="10" height="10"', '<text>&nope;</text>'),
+        code,
+        line: /^the SVG could not be parsed: .*Entity 'nope' not defined/,
+      },
+      'a billion laughs': {
+        body: Buffer.from(
+          `<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY lol0 "lol">${entities}]><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text>&lol8;</text></svg>`,
+        ),
+        code,
+        line: /^the SVG could not be parsed: .*Maximum entity amplification factor exceeded/,
+      },
+    });
+    assert.equal(await causeCode(cutGif), 'RESIZE_SOURCE_DAMAGED');
   });
 
-  test("Sharp's pixel limit at upload is RESIZE_ORIGINAL_TOO_MANY_PIXELS", async () => {
-    installApp({ limits: { inputPixels: 100 } });
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({ body: orientedJpeg, visibility: 'private' }),
-      {
-        code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
+  test('any other failure of the decoder is RESIZE_ORIGINAL_INSPECT_FAILED, retryable, with one short line', async (t) => {
+    const failed = { code: 'RESIZE_ORIGINAL_INSPECT_FAILED', retryable: true };
+    await refusedByBoth({
+      'an engine failure with no detail': {
+        ...failed,
+        body: pngMagic,
+        line: 'the decoder could not read the image: the engine gave no detail',
+      },
+    });
+    const codec =
+      'heif: Error while loading plugin: Support for this compression format has not been built in';
+    for (const [message, detail] of [
+      ['timeout: 5% complete', 'timeout: 5% complete'],
+      ['first line\nsecond line', 'first line'],
+      ['x'.repeat(5000), 'x'.repeat(200)],
+      // A healthy file this build cannot decode must stay retryable.
+      [`Input buffer has corrupt header: ${codec}`, codec],
+    ] as const) {
+      await refusedByDecoder(t, 'inspect', new Error(message), {
+        ...failed,
+        line: `the decoder could not read the image: ${detail}`,
+      });
+    }
+  });
+
+  test('an image over a pixel limit is RESIZE_ORIGINAL_TOO_MANY_PIXELS; frames that only add up over it pass', async () => {
+    const code = 'RESIZE_ORIGINAL_TOO_MANY_PIXELS';
+    await refusedByBoth({
+      "Sharp's own limit": {
+        body: orientedJpeg,
+        config: { limits: { inputPixels: 100 } },
+        code,
         message: /pixel limit limits\.inputPixels \(100\)/,
       },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('the pixel limit is RESIZE_ORIGINAL_TOO_MANY_PIXELS, not retryable', async () => {
-    // The engine's limit on one frame, then the module's own limit on the whole source.
-    for (const limits of [{ inputPixels: 100 }, { sourcePixels: 100 }]) {
-      const { storage, uploads } = recordingStorage();
-      const uploader = new Uploader({
-        storage,
-        decoders: createDecoderSet(),
-        config: makeImageConfig({ limits }),
-      });
-      await assert.rejects(
-        uploader.upload({ body: orientedJpeg, visibility: 'private' }),
-        { code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS', retryable: false },
-      );
-      assert.equal(uploads.length, 0);
-    }
-  });
-
-  test('applies the source pixel limit to SVG metadata before storage', async () => {
-    installApp({ limits: { sourcePixels: 99 } });
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
-        ),
-        visibility: 'private',
-      }),
-      { code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS' },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('honors the SVG upload format allowlist before storage', async () => {
-    installApp({ upload: { formats: ['png'] } });
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
-        ),
-        visibility: 'private',
-      }),
-      { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('preserves a declared ISO-8859-1 SVG byte-for-byte', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    const body = Buffer.from(
-      '<?xml version="1.0" encoding="ISO-8859-1"?><svg xmlns="http://www.w3.org/2000/svg" width="9" height="7"><text>é</text></svg>',
-      'latin1',
-    );
-    const original = await r.uploadOriginal({ body, visibility: 'private' });
-    assert.equal(original.format, 'svg');
-    assert.equal(original.width, 9);
-    assert.equal(original.height, 7);
-    assert.deepEqual(uploads[0].body, body);
-  });
-});
-
-describe('uploadOriginal — typed failures', () => {
-  test('a body over limits.sourceBytes is refused at upload, naming that limit', async () => {
-    const { storage, uploads } = recordingStorage();
-    const uploader = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({
-        upload: { maxBytes: 1024 * 1024 },
-        limits: { sourceBytes: 10 },
-      }),
-    });
-    await assert.rejects(
-      uploader.upload({ body: png, visibility: 'private' }),
-      (err: unknown) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_TOO_LARGE');
-        assert.equal(err.retryable, false);
-        assert.match(err.message, /limits\.sourceBytes \(10\)/);
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('rejects empty, over-limit, and disabled formats before storage', async () => {
-    installApp({ upload: { maxBytes: 8, formats: ['jpeg'] } });
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      () => r.uploadOriginal({ body: Buffer.alloc(0), visibility: 'private' }),
-      (error: unknown) =>
-        error instanceof ResizeOriginalError &&
-        error.code === 'RESIZE_ORIGINAL_EMPTY',
-    );
-    await assert.rejects(
-      () => r.uploadOriginal({ body: png, visibility: 'private' }),
-      (error: unknown) =>
-        error instanceof ResizeOriginalError &&
-        error.code === 'RESIZE_ORIGINAL_TOO_LARGE',
-    );
-    // A Resizer reads its config once, at construction: a new config needs a new Resizer.
-    resetAppInstance();
-    resetResizerForTests();
-    installApp({ upload: { maxBytes: 1024 * 1024, formats: ['jpeg'] } });
-    const larger = new FrameworkResizer({ storage });
-    await assert.rejects(
-      () => larger.uploadOriginal({ body: png, visibility: 'private' }),
-      (error: unknown) =>
-        error instanceof ResizeOriginalError &&
-        error.code === 'RESIZE_ORIGINAL_FORMAT_DISABLED',
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('wraps storage failure as ResizeStorageError with its cause', async () => {
-    installApp();
-    const cause = new Error('disk full');
-    const storage: ResizeStorage = {
-      download: async () => Buffer.alloc(0),
-      upload: async () => {
-        throw cause;
-      },
-      publicUrl: () => '',
-    };
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      () => r.uploadOriginal({ body: png, visibility: 'private' }),
-      (error: unknown) =>
-        error instanceof ResizeStorageError &&
-        error.code === 'RESIZE_ORIGINAL_UPLOAD_FAILED' &&
-        error.retryable === true &&
-        error.cause === cause,
-    );
-  });
-
-  test("a driver's final refusal makes RESIZE_ORIGINAL_UPLOAD_FAILED not retryable, with the refusal as its cause", async () => {
-    installApp();
-    const dir = await mkdtemp(join(tmpdir(), 'resize-original-'));
-    try {
-      const r = new FrameworkResizer({
-        storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-      });
-      await assert.rejects(
-        () =>
-          r.uploadOriginal({
-            body: png,
-            visibility: 'private',
-            namespace: '../bad',
-          }),
-        (error: unknown) =>
-          error instanceof ResizeStorageError &&
-          error.code === 'RESIZE_ORIGINAL_UPLOAD_FAILED' &&
-          error.retryable === false &&
-          error.cause instanceof ResizeSecurityError &&
-          error.cause.code === 'RESIZE_STORAGE_NAMESPACE_INVALID',
-      );
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-      await rm(`${dir}-private`, { recursive: true, force: true });
-    }
-  });
-
-  test('an upload failure keeps retryable: true unless its cause is a ResizeError that says false, told by the brand', async () => {
-    installApp();
-    const failingWith = (cause: unknown): ResizeStorage => ({
-      download: async () => Buffer.alloc(0),
-      upload: async () => {
-        throw cause;
-      },
-      publicUrl: () => '',
-    });
-    // From a second copy of the package: the brand, not the class, says it is one.
-    const copied = Object.assign(new Error('refused'), {
-      [Symbol.for('@adaptivestone/framework-module-resize.error')]: true,
-      code: 'RESIZE_STORAGE_NAMESPACE_INVALID',
-      retryable: false,
-    });
-    // Another library's error with a retryable field of its own (an AWS SDK v2 4xx carries one).
-    const foreign = Object.assign(new Error('4xx'), { retryable: false });
-    const transient = new ResizeStorageError('slow down');
-    // A cause whose fields cannot be read gives no verdict.
-    const hostile = new Proxy(
-      {},
-      {
-        has() {
-          throw new Error('trap');
-        },
-        get() {
-          throw new Error('trap');
-        },
-      },
-    );
-    const cases = [
-      [copied, false],
-      [foreign, true],
-      [transient, true],
-      [hostile, true],
-    ] as const;
-    for (const [index, [cause, retryable]] of cases.entries()) {
-      const r = new FrameworkResizer({
-        storage: failingWith(cause),
-        name: `upload-cause-${index}`,
-      });
-      await assert.rejects(
-        () => r.uploadOriginal({ body: png, visibility: 'private' }),
-        (error: unknown) =>
-          error instanceof ResizeStorageError &&
-          error.code === 'RESIZE_ORIGINAL_UPLOAD_FAILED' &&
-          error.retryable === retryable &&
-          error.cause === cause,
-      );
-    }
-  });
-
-  test('rejects unsupported bytes with a stable input error', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      () =>
-        r.uploadOriginal({
-          body: Buffer.from('this is not an image'),
-          visibility: 'private',
-        }),
-      (error: unknown) =>
-        error instanceof ResizeOriginalError &&
-        error.code === 'RESIZE_ORIGINAL_INVALID',
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('text bytes are RESIZE_ORIGINAL_INVALID, not retryable, with the engine line', async () => {
-    installApp();
-    const { storage, uploads } = recordingStorage();
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      r.uploadOriginal({
-        body: Buffer.from('<html><body>not an image</body></html>'),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(err.retryable, false);
-        assert.equal(
-          err.message,
-          'resize uploadOriginal: bytes are not a supported image: Input buffer contains unsupported image format',
-        );
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('every refusal of the upload policy is not retryable', async () => {
-    const { storage } = recordingStorage();
-    const uploader = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({ upload: { maxBytes: 8, formats: ['jpeg'] } }),
-    });
-    for (const [opts, code] of [
-      [{ body: 'x', visibility: 'private' }, 'RESIZE_ORIGINAL_BODY_INVALID'],
-      [
-        { body: Buffer.from('x'), visibility: 'x' },
-        'RESIZE_ORIGINAL_VISIBILITY_INVALID',
-      ],
-      [
-        { body: Buffer.alloc(0), visibility: 'private' },
-        'RESIZE_ORIGINAL_EMPTY',
-      ],
-      [{ body: png, visibility: 'private' }, 'RESIZE_ORIGINAL_TOO_LARGE'],
-    ] as const) {
-      await assert.rejects(uploader.upload(opts as never), {
+      'one frame of an animation': {
+        body: animatedGif,
+        config: { limits: { sourcePixels: 99 } },
         code,
+        line: 'image 10x10x1f exceeds limits.sourcePixels (99)',
+      },
+      'an SVG': {
+        body: svg('width="10" height="10"'),
+        config: { limits: { sourcePixels: 99 } },
+        code,
+      },
+      'an SVG over the side limit too': {
+        body: svg('width="1" height="100000"'),
+        config: { limits: { sourcePixels: 1000 } },
+        code,
+      },
+    });
+    for (const body of [animatedGif, animatedWebp]) {
+      // Two frames of 10×10: a frame at sourcePixels, and one that fits inputPixels.
+      for (const limits of [{ sourcePixels: 100 }, { inputPixels: 150 }]) {
+        for (const verb of calls) {
+          const { width, height } = await call(verb, body, { limits }).result;
+          assert.deepEqual([width, height], [10, 10]);
+        }
+      }
+    }
+  });
+
+  test('damage the decode finds is RESIZE_ORIGINAL_DAMAGED, judged at limits.failOn', async () => {
+    const code = 'RESIZE_ORIGINAL_DAMAGED';
+    await refusedByBoth({
+      'a cut JPEG': {
+        body: cutJpeg,
+        code,
+        line: 'the image is damaged: VipsJpeg: premature end of JPEG image',
+      },
+      'a cut PNG': {
+        body: cutPng,
+        code,
+        line: 'the image is damaged: vipspng: libpng read error',
+      },
+    });
+    assert.equal(await causeCode(cutJpeg), 'RESIZE_SOURCE_DAMAGED');
+    const config = { limits: { failOn: 'none' } } as const;
+    for (const verb of calls) {
+      assert.equal((await call(verb, cutJpeg, config).result).format, 'jpeg');
+    }
+  });
+
+  test('a decode that fails without damage is RESIZE_ORIGINAL_VERIFY_FAILED, retryable', async (t) => {
+    const timeout = new Error('timeout: 5% complete\nmore');
+    await refusedByDecoder(t, 'render', timeout, {
+      code: 'RESIZE_ORIGINAL_VERIFY_FAILED',
+      retryable: true,
+      line: 'the decode check failed: timeout: 5% complete',
+    });
+  });
+
+  test("the decoder's own refusal is final and keeps its message, with the code of an upload", async (t) => {
+    for (const [given, code] of [
+      [
+        'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
+        'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED',
+      ],
+      ['RESIZE_SOURCE_METADATA_MISSING', 'RESIZE_ORIGINAL_METADATA_MISSING'],
+      ['RESIZE_SOURCE_TOO_LARGE', 'RESIZE_ORIGINAL_TOO_MANY_PIXELS'],
+    ] as const) {
+      const error = new ResizeMediaError('no', {
+        code: given,
         retryable: false,
       });
+      for (const step of ['inspect', 'render'] as const) {
+        await refusedByDecoder(t, step, error, { code, message: 'no' });
+      }
     }
-    const disabled = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({ upload: { formats: ['jpeg'] } }),
-    });
-    await assert.rejects(
-      disabled.upload({ body: png, visibility: 'private' }),
-      { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED', retryable: false },
-    );
-    await assert.rejects(
-      new Uploader({
-        storage,
-        decoders: createDecoderSet(),
-        config: makeImageConfig(),
-      }).upload({
-        body: Buffer.from(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>',
-        ),
-        visibility: 'public',
-      }),
-      { code: 'RESIZE_ORIGINAL_SVG_PUBLIC', retryable: false },
-    );
-  });
-
-  test('rejects an invalid custom-storage locator with a typed error', async () => {
-    installApp();
-    const storage: ResizeStorage = {
-      download: async () => Buffer.alloc(0),
-      upload: async () => undefined as never,
-      publicUrl: () => '',
-    };
-    const r = new FrameworkResizer({ storage });
-    await assert.rejects(
-      () => r.uploadOriginal({ body: png, visibility: 'private' }),
-      (error: unknown) =>
-        error instanceof ResizeStorageError &&
-        error.code === 'RESIZE_ORIGINAL_STORAGE_REF_INVALID',
-    );
-  });
-
-  test('accepts an opaque locator returned by a content-addressed storage driver', async () => {
-    installApp();
-    let suggestedKey = '';
-    const storage: ResizeStorage = {
-      download: async () => Buffer.alloc(0),
-      upload: async ({ key }) => {
-        suggestedKey = key;
-        return { key: 'sha256/opaque-content-id', bucket: 'objects' };
+    await refusedByBoth({
+      'an SVG no renderer can draw': {
+        body: svg('width="1" height="2400000"'),
+        code: 'RESIZE_SVG_DIMENSIONS_UNSUPPORTED',
       },
-      publicUrl: () => '',
-    };
-    const r = new FrameworkResizer({ storage });
-    const body = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>',
-    );
-
-    const original = await r.uploadOriginal({
-      body,
-      visibility: 'private',
     });
-
-    assert.match(suggestedKey, /^originals\/[a-f0-9]{32}\.svg$/);
-    assert.equal(
-      (original.storageRef as { key: string }).key,
-      'sha256/opaque-content-id',
-    );
-    assert.equal(
-      (original.storageRef as { bucket?: string }).bucket,
-      'objects',
-    );
-    assert.equal(original.format, 'svg');
   });
 
-  test('preserves a valid falsy scalar locator', async () => {
-    installApp();
-    const storage: ResizeStorage = {
-      download: async () => png,
-      upload: async () => 0,
-      publicUrl: () => '/zero',
-    };
-    const original = await new FrameworkResizer({ storage }).uploadOriginal({
-      body: png,
-      visibility: 'private',
-    });
-    assert.equal(original.storageRef, 0);
-  });
-});
-
-describe('uploadOriginal — accept', () => {
-  /** An Uploader with these `upload` settings over recording storage, and `metrics` if given. */
-  function configuredUploader(
-    upload: DeepPartial<ResizeConfig['upload']> = {},
-    metrics?: ResizeMetrics,
-  ) {
-    const { storage, uploads } = recordingStorage();
-    const uploader = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({ upload }),
-      metrics,
-    });
-    return { uploader, uploads };
-  }
-
-  // Bytes every decoder refuses: a check that runs before the decode shows by its code.
-  const garbage = Buffer.from('not an image at all');
-
-  test('accept.formats narrows upload.formats: another allowed format is RESIZE_ORIGINAL_FORMAT_DISABLED, naming accept.formats', async () => {
-    const { uploader, uploads } = configuredUploader();
-    await assert.rejects(
-      uploader.upload({
-        body: png,
-        visibility: 'private',
-        accept: { formats: ['jpeg'] },
-      }),
-      (err: unknown) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_FORMAT_DISABLED');
-        assert.equal(err.retryable, false);
-        assert.match(err.message, /accept\.formats/);
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-    const original = await uploader.upload({
-      body: png,
-      visibility: 'private',
-      accept: { formats: ['png'] },
-    });
-    assert.equal(original.format, 'png');
-    assert.equal(uploads.length, 1);
-  });
-
-  test('an accept that would widen the config or is malformed is RESIZE_UPLOAD_ACCEPT_INVALID, before the bytes are read', async () => {
-    const { uploader, uploads } = configuredUploader({
-      formats: ['jpeg', 'png'],
-    });
-    const prefix = 'resize uploadOriginal: ';
-    const notAnObject = `${prefix}accept must be a plain object`;
-    const notAList = `${prefix}accept.formats must be a non-empty list of format ids`;
-    const unlisted = (id: string) =>
-      `${prefix}accept.formats holds '${id}', which upload.formats does not list`;
-    const notAnInteger = (key: string) =>
-      `${prefix}accept.${key} must be a positive safe integer`;
-    const unknownKey = (key: string) =>
-      `${prefix}accept has an unknown key '${key}': use formats, maxBytes, minWidth or minHeight`;
-    const cases: [label: string, accept: unknown, message: string][] = [
-      // Allowed by the defaults, not by this config.
-      ["formats ['gif']", { formats: ['gif'] }, unlisted('gif')],
-      // An alias is not a format id.
-      ["formats ['jpg']", { formats: ['jpg'] }, unlisted('jpg')],
-      ['formats []', { formats: [] }, notAList],
-      ["formats 'png'", { formats: 'png' }, notAList],
-      ['maxBytes 0', { maxBytes: 0 }, notAnInteger('maxBytes')],
-      ['maxBytes 1.5', { maxBytes: 1.5 }, notAnInteger('maxBytes')],
-      ["maxBytes '10'", { maxBytes: '10' }, notAnInteger('maxBytes')],
-      ['minWidth -1', { minWidth: -1 }, notAnInteger('minWidth')],
-      [
-        'minWidth MAX_SAFE_INTEGER + 1',
-        { minWidth: Number.MAX_SAFE_INTEGER + 1 },
-        notAnInteger('minWidth'),
-      ],
-      ['minHeight NaN', { minHeight: Number.NaN }, notAnInteger('minHeight')],
-      // A misspelt rule fails closed: it would otherwise narrow nothing.
-      ['minwidth (misspelt)', { minwidth: 200 }, unknownKey('minwidth')],
-      ["the string 'png'", 'png', notAnObject],
-      ['an array', [], notAnObject],
-      ['a Map', new Map([['minWidth', 200]]), notAnObject],
-      [
-        'a class instance',
-        new (class Rules {
-          minWidth = 200;
-        })(),
-        notAnObject,
-      ],
-    ];
-    for (const [label, accept, message] of cases) {
-      await assert.rejects(
-        uploader.upload({
-          body: garbage,
-          visibility: 'private',
-          accept,
-        } as never),
-        (err: unknown) => {
-          assert.ok(err instanceof ResizeSetupError, label);
-          assert.equal(err.code, 'RESIZE_UPLOAD_ACCEPT_INVALID', label);
-          assert.equal(err.retryable, false, label);
-          assert.equal(err.message, message, label);
-          return true;
-        },
-        label,
+  test('the decode reads the first frame, once, at 16 px', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
+    for (const verb of calls) {
+      render.mock.resetCalls();
+      await call(verb, png, { limits: { sourcePixels: 12_345 } }).result;
+      assert.deepEqual(
+        render.mock.calls.map(({ arguments: [bytes, box, opts] }) => [
+          bytes,
+          box,
+          opts.frames,
+          opts.limits.sourcePixels,
+          opts.source.format,
+        ]),
+        [[png, { width: 16, height: 16 }, 1, 12_345, 'png']],
       );
     }
-    assert.equal(uploads.length, 0);
-    for (const accept of [
-      undefined,
-      null,
-      { formats: null, minWidth: undefined },
-      { formats: null, maxBytes: null, minWidth: null, minHeight: null },
-    ]) {
-      const original = await uploader.upload({
-        body: png,
-        visibility: 'private',
-        accept,
-      });
-      assert.equal(original.format, 'png');
-    }
-    // A plain object without a prototype is still a plain object.
-    const bare = Object.assign(Object.create(null), { minWidth: 32 });
-    assert.equal(
-      (
-        await uploader.upload({
-          body: png,
-          visibility: 'private',
-          accept: bare,
-        })
-      ).width,
-      32,
-    );
-  });
-
-  test('the rules narrow together: each one still refuses with the others set, and the bytes are checked first', async () => {
-    const { uploader, uploads } = configuredUploader();
-    const edge = {
-      formats: ['jpeg', 'png'],
-      maxBytes: png.byteLength,
-      minWidth: 32,
-      minHeight: 24,
-    };
-    const original = await uploader.upload({
-      body: png,
-      visibility: 'private',
-      accept: edge,
-    });
-    assert.deepEqual([original.width, original.height], [32, 24]);
-    const tightenings: [rule: Partial<typeof edge>, code: string][] = [
-      [{ formats: ['jpeg'] }, 'RESIZE_ORIGINAL_FORMAT_DISABLED'],
-      [{ maxBytes: png.byteLength - 1 }, 'RESIZE_ORIGINAL_TOO_LARGE'],
-      [{ minWidth: 33 }, 'RESIZE_ORIGINAL_TOO_SMALL'],
-      [{ minHeight: 25 }, 'RESIZE_ORIGINAL_TOO_SMALL'],
-    ];
-    for (const [tightened, code] of tightenings) {
-      await assert.rejects(
-        uploader.upload({
-          body: png,
-          visibility: 'private',
-          accept: { ...edge, ...tightened },
-        }),
-        { code },
-        JSON.stringify(tightened),
-      );
-    }
-    // Every rule fails: the byte limit, checked before the decode, is the one reported.
-    await assert.rejects(
-      uploader.upload({
-        body: png,
-        visibility: 'private',
-        accept: {
-          formats: ['jpeg'],
-          maxBytes: 1,
-          minWidth: 1000,
-          minHeight: 1000,
-        },
-      }),
-      { code: 'RESIZE_ORIGINAL_TOO_LARGE', message: /accept\.maxBytes \(1\)/ },
-    );
-    assert.equal(uploads.length, 1);
-  });
-
-  test('over accept.maxBytes is RESIZE_ORIGINAL_TOO_LARGE naming it, before any decode; above upload.maxBytes it changes nothing', async () => {
-    const { uploader, uploads } = configuredUploader();
-    await assert.rejects(
-      uploader.upload({
-        body: garbage,
-        visibility: 'private',
-        accept: { maxBytes: 10 },
-      }),
-      {
-        code: 'RESIZE_ORIGINAL_TOO_LARGE',
-        retryable: false,
-        message: /accept\.maxBytes \(10\)/,
-      },
-    );
-    assert.equal(uploads.length, 0);
-    const original = await uploader.upload({
-      body: png,
-      visibility: 'private',
-      accept: { maxBytes: png.byteLength },
-    });
-    assert.equal(original.size, png.byteLength);
-    const small = configuredUploader({ maxBytes: 8 });
-    await assert.rejects(
-      small.uploader.upload({
-        body: png,
-        visibility: 'private',
-        accept: { maxBytes: 1_000_000 },
-      }),
-      { code: 'RESIZE_ORIGINAL_TOO_LARGE', message: /upload\.maxBytes \(8\)/ },
-    );
-    assert.equal(small.uploads.length, 0);
-  });
-
-  test('under accept.minWidth or minHeight is RESIZE_ORIGINAL_TOO_SMALL, on the upright size; equal passes', async () => {
-    const metrics = recordingMetrics();
-    const { uploader, uploads } = configuredUploader({}, metrics);
-    // Stored 40x20, upright 20x40: the stored width would pass.
-    await assert.rejects(
-      uploader.upload({
-        body: orientedJpeg,
-        visibility: 'private',
-        accept: { minWidth: 30 },
-      }),
-      (err: unknown) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_TOO_SMALL');
-        assert.equal(err.retryable, false);
-        assert.match(err.message, /20x40 is under accept\.minWidth \(30\)/);
-        return true;
-      },
-    );
-    const rejected = metrics.calls.find(
-      (call) =>
-        call.name === 'resize.upload' && call.labels.outcome === 'rejected',
-    );
-    assert.equal(rejected?.labels.code, 'RESIZE_ORIGINAL_TOO_SMALL');
-    const upright = await uploader.upload({
-      body: orientedJpeg,
-      visibility: 'private',
-      accept: { minHeight: 40 },
-    });
-    assert.equal(upright.height, 40);
-    const exact = await uploader.upload({
-      body: png,
-      visibility: 'private',
-      accept: { minWidth: 32, minHeight: 24 },
-    });
-    assert.deepEqual([exact.width, exact.height], [32, 24]);
-    await assert.rejects(
-      uploader.upload({
-        body: png,
-        visibility: 'private',
-        accept: { minHeight: 25 },
-      }),
-      {
-        code: 'RESIZE_ORIGINAL_TOO_SMALL',
-        message: /32x24 is under accept\.minHeight \(25\)/,
-      },
-    );
-    assert.equal(uploads.length, 2);
-  });
-
-  test('the minimums apply to an SVG, at the size its Original records', async () => {
-    const { uploader } = configuredUploader();
-    const svg = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="199.6" height="100"/>',
-    );
-    const { width } = await uploader.upload({
-      body: svg,
-      visibility: 'private',
-    });
-    assert.equal(typeof width, 'number');
-    assert.equal(
-      (
-        await uploader.upload({
-          body: svg,
-          visibility: 'private',
-          accept: { minWidth: width },
-        })
-      ).width,
-      width,
-    );
-    await assert.rejects(
-      uploader.upload({
-        body: svg,
-        visibility: 'private',
-        accept: { minWidth: (width as number) + 1 },
-      }),
-      { code: 'RESIZE_ORIGINAL_TOO_SMALL' },
-    );
-    const box = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100"/>',
-    );
-    await assert.rejects(
-      uploader.upload({
-        body: box,
-        visibility: 'private',
-        accept: { minHeight: 101 },
-      }),
-      { code: 'RESIZE_ORIGINAL_TOO_SMALL' },
-    );
-  });
-});
-
-describe('upload.verify', () => {
-  /** An Uploader over `decoders` with `upload.verify: 'decode'` and recording storage. */
-  function verifying(decoders: DecoderSet = createDecoderSet()) {
-    const { storage, uploads } = recordingStorage();
-    const metrics = recordingMetrics();
-    const uploader = new Uploader({
-      storage,
-      decoders,
-      metrics,
-      config: makeImageConfig({
-        upload: {
-          verify: 'decode',
-          formats: ['jpeg', 'png', 'webp', 'avif', 'gif', 'svg', 'pdf'],
-        },
-      }),
-    });
-    return { uploader, uploads, metrics };
-  }
-
-  /** A decoder of `pdf` whose render rejects with `error`. */
-  const refusingRender = (error: unknown) =>
-    new DecoderSet([
-      renderingDecoder(pdfInfo, async () => {
-        throw error;
-      }),
-    ]);
-
-  const anyRaster: Raster = {
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  };
-
-  test("upload.verify 'none' stores a cut JPEG, as before", async () => {
-    assert.equal(makeImageConfig().upload.verify, 'none');
-    const { storage, uploads } = recordingStorage();
-    const body = cut(await noisy().jpeg().toBuffer());
-    const original = await new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-    }).upload({ body, visibility: 'private' });
-    assert.equal(original.format, 'jpeg');
-    assert.deepEqual(uploads[0].body, body);
-  });
-
-  test("upload.verify 'decode' refuses a cut JPEG before storage", async () => {
-    const { uploader, uploads } = verifying();
-    await assert.rejects(
-      uploader.upload({
-        body: cut(await noisy().jpeg().toBuffer()),
-        visibility: 'private',
-      }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_DAMAGED');
-        assert.equal(err.retryable, false);
-        assert.equal(
-          err.message,
-          'resize uploadOriginal: the image is damaged: VipsJpeg: premature end of JPEG image',
-        );
-        assert.equal(
-          (err.cause as { code?: string }).code,
-          'RESIZE_SOURCE_DAMAGED',
-        );
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test("upload.verify 'decode' refuses a cut PNG before storage", async () => {
-    const { uploader, uploads } = verifying();
-    await assert.rejects(
-      uploader.upload({
-        body: cut(await noisy().png().toBuffer()),
-        visibility: 'private',
-      }),
-      {
-        code: 'RESIZE_ORIGINAL_DAMAGED',
-        retryable: false,
-        message:
-          'resize uploadOriginal: the image is damaged: vipspng: libpng read error',
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test("upload.verify 'decode' checks at limits.failOn", async () => {
-    const { storage, uploads } = recordingStorage();
-    const body = cut(await noisy().jpeg().toBuffer());
-    await new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig({
-        upload: { verify: 'decode' },
-        limits: { failOn: 'none' },
-      }),
-    }).upload({ body, visibility: 'private' });
-    assert.equal(uploads.length, 1);
-  });
-
-  test("upload.verify 'decode' stores a clean image once, with its bytes unchanged", async () => {
-    for (const body of [
-      orientedJpeg,
-      png64x48,
-      webp,
-      avif,
-      animatedOriginals.gif,
-      animatedOriginals.webp,
-    ]) {
-      const { uploader, uploads } = verifying();
-      await uploader.upload({ body, visibility: 'private' });
-      assert.equal(uploads.length, 1);
-      assert.deepEqual(uploads[0].body, body);
-    }
-  });
-
-  test("upload.verify 'decode' never renders an SVG", async () => {
-    // No `vector` flag: the format's name alone skips the render.
-    const svgInfo: SourceInfo = {
-      format: 'svg',
-      contentType: 'image/svg+xml',
-      width: 10,
-      height: 10,
-    };
-    const { uploader, uploads } = verifying(
-      new DecoderSet([
-        renderingDecoder(svgInfo, async () => {
-          throw new Error('an SVG must not render at upload');
-        }),
-      ]),
-    );
-    const original = await uploader.upload({
-      body: Buffer.from('<svg/>'),
-      visibility: 'private',
-    });
-    assert.equal(original.format, 'svg');
-    assert.equal(uploads.length, 1);
-  });
-
-  test("upload.verify 'decode' never renders a host decoder's vector source", async () => {
-    let renders = 0;
-    const { uploader, uploads } = verifying(
-      new DecoderSet([
-        renderingDecoder({ ...pdfInfo, vector: true }, async () => {
-          renders += 1;
-          throw new Error('a vector source must not render at upload');
-        }),
-      ]),
-    );
-    const original = await uploader.upload({
-      body: somePdf,
-      visibility: 'private',
-    });
-    assert.equal(original.format, 'pdf');
-    assert.equal(renders, 0);
-    assert.equal(uploads.length, 1);
-  });
-
-  test("upload.verify 'decode' reads the first frame only", async () => {
-    const frames = 6;
-    const side = 60;
-    // Random pixels, so each frame takes about a sixth of the file.
+    // Random pixels, so each of six frames takes about a sixth of the file.
+    const [frames, side] = [6, 60];
     const gif = await sharp(randomBytes(side * side * frames * 3), {
       raw: {
         width: side,
@@ -1866,582 +653,374 @@ describe('upload.verify', () => {
     })
       .gif({ delay: Array(frames).fill(100) })
       .toBuffer();
-    const { uploader, uploads } = verifying();
-    await uploader.upload({ body: cut(gif), visibility: 'private' });
-    assert.equal(uploads.length, 1);
-    // A cut inside the first frame, which `inspect` already finds.
-    await assert.rejects(
-      uploader.upload({
-        body: gif.subarray(0, Math.floor(gif.length / 20)),
-        visibility: 'private',
-      }),
-      {
-        code: 'RESIZE_ORIGINAL_INVALID',
-        retryable: false,
-        message:
-          /^resize uploadOriginal: bytes are not a supported image: gifload_buffer:/,
-      },
-    );
-    assert.equal(uploads.length, 1);
-  });
-
-  test("upload.verify 'decode' renders once at 16 px with one frame", async () => {
-    const renders: Array<{
-      bytes: Buffer;
-      box: DecodeBox;
-      opts: RenderOptions;
-    }> = [];
-    const config = makeImageConfig({
-      upload: { verify: 'decode', formats: ['pdf'] },
-    });
-    const { storage, uploads } = recordingStorage();
-    await new Uploader({
-      storage,
-      config,
-      decoders: new DecoderSet([
-        renderingDecoder(pdfInfo, async (bytes, box, opts) => {
-          renders.push({ bytes, box, opts });
-          return anyRaster;
-        }),
-      ]),
-    }).upload({ body: somePdf, visibility: 'private' });
-    assert.equal(renders.length, 1);
-    assert.deepEqual(renders[0].bytes, somePdf);
-    assert.deepEqual(renders[0].box, { width: 16, height: 16 });
-    assert.equal(renders[0].opts.frames, 1);
-    assert.equal(renders[0].opts.limits, config.limits);
-    assert.deepEqual(renders[0].opts.source, pdfInfo);
-    assert.equal(uploads.length, 1);
-  });
-
-  test('a verify failure that is not damage is RESIZE_ORIGINAL_VERIFY_FAILED, retryable, with its cause', async () => {
-    for (const [cause, detail] of [
-      [new Error('timeout: 5% complete'), 'timeout: 5% complete'],
-      [
-        new Error(
-          'heif: Error while loading plugin: Support for this compression format has not been built in\nmore',
-        ),
-        'heif: Error while loading plugin: Support for this compression format has not been built in',
-      ],
-      [
-        new ResizeMediaError('the test decoder is busy', {
-          code: 'TEST_CODE',
-          retryable: true,
-        }),
-        'the test decoder is busy',
-      ],
-    ] as const) {
-      const { uploader, uploads } = verifying(refusingRender(cause));
-      await assert.rejects(
-        uploader.upload({ body: somePdf, visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_VERIFY_FAILED');
-          assert.equal(err.retryable, true);
-          assert.equal(err.cause, cause);
-          assert.equal(
-            err.message,
-            `resize uploadOriginal: the decode check failed: ${detail}`,
-          );
-          return true;
-        },
-      );
-      assert.equal(uploads.length, 0);
+    for (const verb of calls) {
+      assert.equal((await call(verb, cut(gif)).result).format, 'gif');
     }
   });
 
-  test("a host decoder's final refusal during the check keeps its code and retryable, as at inspect", async () => {
-    const cause = new ResizeMediaError('the PDF is encrypted', {
-      code: 'TEST_ENCRYPTED',
+  test('an SVG is never decoded', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
+    for (const verb of calls) {
+      const { result } = call(verb, smallSvg, { upload: { formats: ['svg'] } });
+      assert.equal((await result).format, 'svg');
+    }
+    assert.equal(render.mock.callCount(), 0);
+  });
+});
+
+describe('uploadOriginal', () => {
+  test('a refusal of the upload policy is final, comes before the decode and stores nothing', async (t) => {
+    const render = t.mock.method(SharpDecoder.prototype, 'render');
+    const cases: [
+      what: string,
+      opts: unknown,
+      upload: DeepPartial<ResizeConfig['upload']>,
+      code: string,
+      message: RegExp,
+    ][] = [
+      [
+        'a string body',
+        { body: 'x' },
+        {},
+        'RESIZE_ORIGINAL_BODY_INVALID',
+        /body must be a Buffer or Uint8Array/,
+      ],
+      [
+        'no options',
+        undefined,
+        {},
+        'RESIZE_ORIGINAL_BODY_INVALID',
+        /body must be/,
+      ],
+      [
+        'another visibility',
+        { body: png, visibility: 'x' },
+        {},
+        'RESIZE_ORIGINAL_VISIBILITY_INVALID',
+        /visibility must be public or private/,
+      ],
+      [
+        'no bytes',
+        { body: Buffer.alloc(0) },
+        {},
+        'RESIZE_ORIGINAL_EMPTY',
+        /body is empty/,
+      ],
+      [
+        'over upload.maxBytes',
+        { body: png },
+        { maxBytes: png.length - 1 },
+        'RESIZE_ORIGINAL_TOO_LARGE',
+        new RegExp(`upload\\.maxBytes \\(${png.length - 1}\\)`),
+      ],
+      [
+        'a format upload.formats leaves out',
+        { body: png },
+        { formats: ['jpeg'] },
+        'RESIZE_ORIGINAL_FORMAT_DISABLED',
+        /format png is disabled by upload\.formats/,
+      ],
+      [
+        'an SVG upload.formats leaves out',
+        { body: smallSvg },
+        { formats: ['png'] },
+        'RESIZE_ORIGINAL_FORMAT_DISABLED',
+        /format svg/,
+      ],
+      [
+        'a public SVG',
+        { body: smallSvg, visibility: 'public' },
+        { formats: ['svg'] },
+        'RESIZE_ORIGINAL_SVG_PUBLIC',
+        /SVG originals must be stored privately/,
+      ],
+    ];
+    for (const [what, opts, upload, code, message] of cases) {
+      const { uploader, uploads } = world({
+        config: { upload: { verify: 'decode', ...upload } },
+      });
+      await assert.rejects(
+        uploader.upload(opts as UploadOriginalOpts),
+        refusal({ code, message }, what),
+      );
+      assert.equal(uploads.length, 0, what);
+    }
+    assert.equal(render.mock.callCount(), 0);
+  });
+
+  test('a body of exactly the limits is stored; over limits.sourceBytes no worker could read it', async () => {
+    const at = (sourceBytes: number) =>
+      world({
+        config: { upload: { maxBytes: png.length }, limits: { sourceBytes } },
+      }).uploader.upload({ body: png });
+    assert.equal((await at(png.length)).size, png.length);
+    await assert.rejects(
+      at(10),
+      refusal({
+        code: 'RESIZE_ORIGINAL_TOO_LARGE',
+        message: /limits\.sourceBytes \(10\)/,
+      }),
+    );
+  });
+
+  test("with upload.verify 'none' a cut JPEG is stored", async () => {
+    const { uploader, files } = world({
+      config: { upload: { verify: 'none' } },
+    });
+    await uploader.upload({ body: cutJpeg });
+    assert.deepEqual([...files.values()], [cutJpeg]);
+  });
+
+  test('a storage failure is RESIZE_ORIGINAL_UPLOAD_FAILED, retryable unless a ResizeError says false', async () => {
+    // From a second copy of the package: the brand, not the class, says it is one.
+    const copied = Object.assign(new Error('refused'), {
+      [Symbol.for('@adaptivestone/framework-module-resize.error')]: true,
+      code: 'RESIZE_STORAGE_NAMESPACE_INVALID',
       retryable: false,
     });
-    const { uploader, uploads } = verifying(refusingRender(cause));
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'TEST_ENCRYPTED');
-        assert.equal(err.retryable, false);
-        assert.equal(err.message, 'the PDF is encrypted');
-        assert.equal(err.cause, cause);
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('a module error whose retryable cannot be read stays RESIZE_ORIGINAL_VERIFY_FAILED', async () => {
-    const cause = Object.defineProperty(
-      new ResizeMediaError('the test decoder gave up', { code: 'TEST_CODE' }),
-      'retryable',
-      {
-        get() {
-          throw new Error('no');
-        },
-      },
-    );
-    const { uploader, uploads } = verifying(refusingRender(cause));
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_VERIFY_FAILED');
-        assert.equal(err.retryable, true);
-        assert.equal(err.cause, cause);
-        return true;
-      },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('a thrown value that cannot be read does not break the verify error', async () => {
-    for (const cause of unreadableValues()) {
-      const { uploader, uploads } = verifying(refusingRender(cause));
+    // Another library's error with a retryable field of its own (an AWS SDK v2 4xx carries one).
+    const foreign = Object.assign(new Error('4xx'), { retryable: false });
+    for (const [cause, retryable] of [
+      [new Error('disk full'), true],
+      [new ResizeStorageError('slow down'), true],
+      [copied, false],
+      [foreign, true],
+      ...unreadableValues().map((value) => [value, true] as const),
+    ] as const) {
+      const { uploader } = world({ storage: { upload: throwing(cause) } });
       await assert.rejects(
-        uploader.upload({ body: somePdf, visibility: 'private' }),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_VERIFY_FAILED');
-          assert.equal(err.retryable, true);
-          assert.ok(err.cause === cause, 'the cause is that very value');
-          assert.equal(
-            err.message,
-            'resize uploadOriginal: the decode check failed: a thrown value that cannot be printed',
-          );
-          return true;
-        },
+        uploader.upload({ body: png }),
+        refusal({
+          type: ResizeStorageError,
+          code: 'RESIZE_ORIGINAL_UPLOAD_FAILED',
+          retryable,
+          cause,
+        }),
       );
-      assert.equal(uploads.length, 0);
     }
   });
 
-  test('damage a host decoder reports without an engine error names its own message', async () => {
-    const { uploader } = verifying(
-      refusingRender(
-        new ResizeMediaError('page 3 is cut', {
-          code: 'RESIZE_SOURCE_DAMAGED',
-          retryable: false,
-        }),
-      ),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      {
-        code: 'RESIZE_ORIGINAL_DAMAGED',
-        message: 'resize uploadOriginal: the image is damaged: page 3 is cut',
-      },
-    );
-  });
-
-  test('the pixel limit met while verifying is RESIZE_ORIGINAL_TOO_MANY_PIXELS', async () => {
-    const { uploader, uploads } = verifying(
-      refusingRender(
-        new ResizeMediaError('over the limit', {
-          code: 'RESIZE_SOURCE_TOO_LARGE',
-          retryable: false,
-        }),
-      ),
-    );
-    await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      { code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS', retryable: false },
-    );
-    assert.equal(uploads.length, 0);
-  });
-
-  test('a setup error from the verify render reaches the caller unchanged', async () => {
-    const setup = new ResizeSetupError('the test decoder is not wired', {
-      code: 'TEST_SETUP',
+  test('a storage whose package is missing rejects the upload with its RESIZE_PEER_MISSING', async () => {
+    const missing = new ResizeSetupError('install the package', {
+      code: 'RESIZE_PEER_MISSING',
     });
-    const { uploader, uploads } = verifying(refusingRender(setup));
+    const { uploader } = world({ storage: { upload: throwing(missing) } });
     await assert.rejects(
-      uploader.upload({ body: somePdf, visibility: 'private' }),
-      (err: unknown) => err === setup,
+      uploader.upload({ body: png }),
+      (err) => err === missing,
     );
-    assert.equal(uploads.length, 0);
   });
 
-  test('a policy refusal comes before the verify decode', async () => {
-    let renders = 0;
-    const countingRender = async () => {
-      renders += 1;
-      return anyRaster;
-    };
-    const disabled = new Uploader({
-      storage: recordingStorage().storage,
-      decoders: new DecoderSet([renderingDecoder(pdfInfo, countingRender)]),
-      config: makeImageConfig({
-        upload: { verify: 'decode', formats: ['png'] },
-      }),
-    });
+  test('on LocalFsStorage: a private original is kept beside the public files, and a bad namespace is final', async (t) => {
+    const { privateDir, uploader } = await localFs(t);
+    const { storageRef } = await uploader().upload({ body: png });
+    const { path } = storageRef as { path: string };
+    assert.deepEqual(storageRef, { path, visibility: 'private' });
+    assert.deepEqual(await readFile(join(privateDir, path)), png);
     await assert.rejects(
-      disabled.upload({ body: somePdf, visibility: 'private' }),
-      { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
-    );
-    const { uploader } = verifying(
-      new DecoderSet([
-        renderingDecoder(
-          {
-            format: 'svg',
-            contentType: 'image/svg+xml',
-            width: 10,
-            height: 10,
-            vector: true,
-          },
-          countingRender,
-        ),
-      ]),
-    );
-    await assert.rejects(
-      uploader.upload({ body: Buffer.from('<svg/>'), visibility: 'public' }),
-      { code: 'RESIZE_ORIGINAL_SVG_PUBLIC' },
-    );
-    assert.equal(renders, 0);
-  });
-
-  test('a rejected verify is counted as a rejected upload', async () => {
-    const { uploader, metrics } = verifying();
-    await assert.rejects(
-      uploader.upload({
-        body: cut(await noisy().jpeg().toBuffer()),
-        visibility: 'private',
-      }),
-      { code: 'RESIZE_ORIGINAL_DAMAGED' },
-    );
-    assert.equal(metrics.calls.length, 1);
-    const [timing] = metrics.calls;
-    assert.deepEqual(
-      { kind: timing.kind, name: timing.name, labels: timing.labels },
-      {
-        kind: 'timing',
-        name: 'resize.upload',
-        labels: { outcome: 'rejected', code: 'RESIZE_ORIGINAL_DAMAGED' },
+      uploader().upload({ body: png, namespace: '../bad' }),
+      (err: ResizeStorageError) => {
+        refusal({
+          type: ResizeStorageError,
+          code: 'RESIZE_ORIGINAL_UPLOAD_FAILED',
+        })(err);
+        assert.ok(err.cause instanceof ResizeSecurityError);
+        assert.equal(err.cause.code, 'RESIZE_STORAGE_NAMESPACE_INVALID');
+        return true;
       },
     );
   });
 });
 
-describe('upload metrics', () => {
-  /** An Uploader with recording storage and a recording metrics sink. */
-  function measuredUploader() {
-    const { storage } = recordingStorage();
-    const metrics = recordingMetrics();
-    const uploader = new Uploader({
-      storage,
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-      metrics,
+describe('uploadOriginal — accept', () => {
+  test('an accept that would widen the config or is malformed is RESIZE_UPLOAD_ACCEPT_INVALID, before the bytes are read', async () => {
+    const { uploader, uploads } = world({
+      config: { upload: { formats: ['jpeg', 'png'] } },
     });
-    return { uploader, metrics };
-  }
+    const notAnObject = 'accept must be a plain object';
+    const notAList = 'accept.formats must be a non-empty list of format ids';
+    const unlisted = (id: string) =>
+      `accept.formats holds '${id}', which upload.formats does not list`;
+    const notAnInteger = (key: string) =>
+      `accept.${key} must be a positive safe integer`;
+    for (const [accept, message] of [
+      // Allowed by the defaults, not by this config.
+      [{ formats: ['gif'] }, unlisted('gif')],
+      // An alias is not a format id.
+      [{ formats: ['jpg'] }, unlisted('jpg')],
+      [{ formats: [] }, notAList],
+      [{ formats: 'png' }, notAList],
+      [{ formats: ['png', 1] }, notAList],
+      [{ maxBytes: 0 }, notAnInteger('maxBytes')],
+      [{ maxBytes: 1.5 }, notAnInteger('maxBytes')],
+      [{ maxBytes: '10' }, notAnInteger('maxBytes')],
+      [{ minWidth: -1 }, notAnInteger('minWidth')],
+      [{ minWidth: Number.MAX_SAFE_INTEGER + 1 }, notAnInteger('minWidth')],
+      [{ minHeight: Number.NaN }, notAnInteger('minHeight')],
+      // A misspelt rule fails closed: it would otherwise narrow nothing.
+      [
+        { minwidth: 200 },
+        "accept has an unknown key 'minwidth': use formats, maxBytes, minWidth or minHeight",
+      ],
+      ['png', notAnObject],
+      [[], notAnObject],
+      [new Map([['minWidth', 200]]), notAnObject],
+      [
+        new (class Rules {
+          minWidth = 200;
+        })(),
+        notAnObject,
+      ],
+    ] as const) {
+      await assert.rejects(
+        uploader.upload({ body: text, accept } as never),
+        refusal({
+          type: ResizeSetupError,
+          code: 'RESIZE_UPLOAD_ACCEPT_INVALID',
+          message: `resize uploadOriginal: ${message}`,
+        }),
+      );
+    }
+    assert.equal(uploads.length, 0);
+    for (const accept of [
+      undefined,
+      null,
+      { formats: null, maxBytes: null, minWidth: undefined, minHeight: null },
+      // A plain object without a prototype is still a plain object.
+      Object.assign(Object.create(null), { minWidth: 32 }),
+    ]) {
+      assert.equal((await uploader.upload({ body: png, accept })).width, 32);
+    }
+  });
 
-  test('a stored upload records its time and its bytes', async () => {
-    const { uploader, metrics } = measuredUploader();
-    const body = await sharp({
-      create: {
-        width: 20,
-        height: 20,
-        channels: 3,
-        background: { r: 9, g: 9, b: 9 },
-      },
-    })
-      .png()
-      .toBuffer();
-    await uploader.upload({ body, visibility: 'private' });
-    assert.equal(metrics.calls.length, 2);
-    const [timing, bytes] = metrics.calls;
-    assert.deepEqual(
-      { kind: timing.kind, name: timing.name, labels: timing.labels },
-      {
-        kind: 'timing',
-        name: 'resize.upload',
-        labels: { outcome: 'stored', format: 'png' },
-      },
+  test('each rule refuses on its own, and an image at the edge of all of them passes', async () => {
+    const edge = {
+      formats: ['jpeg', 'png'],
+      maxBytes: png.length,
+      minWidth: 32,
+      minHeight: 24,
+    };
+    const { uploader, uploads } = world();
+    await uploader.upload({ body: png, accept: edge });
+    const [TOO_LARGE, TOO_SMALL] = [
+      'RESIZE_ORIGINAL_TOO_LARGE',
+      'RESIZE_ORIGINAL_TOO_SMALL',
+    ];
+    const overBytes = `body exceeds accept.maxBytes (${png.length - 1})`;
+    for (const [tightened, code, message] of [
+      [
+        { formats: ['jpeg'] },
+        'RESIZE_ORIGINAL_FORMAT_DISABLED',
+        'format png is not in accept.formats',
+      ],
+      [{ maxBytes: png.length - 1 }, TOO_LARGE, overBytes],
+      [
+        { minWidth: 33 },
+        TOO_SMALL,
+        'image 32x24 is under accept.minWidth (33)',
+      ],
+      [
+        { minHeight: 25 },
+        TOO_SMALL,
+        'image 32x24 is under accept.minHeight (25)',
+      ],
+      // The byte limit is checked before any decode.
+      [
+        { formats: ['jpeg'], maxBytes: png.length - 1, minWidth: 999 },
+        TOO_LARGE,
+        overBytes,
+      ],
+    ] as const) {
+      await assert.rejects(
+        uploader.upload({
+          body: png,
+          accept: { ...edge, ...tightened } as UploadOriginalOpts['accept'],
+        }),
+        refusal({ code, message: `resize uploadOriginal: ${message}` }),
+      );
+    }
+    await assert.rejects(
+      uploader.upload({ body: text, accept: { maxBytes: 10 } }),
+      refusal({ code: TOO_LARGE, message: /accept\.maxBytes \(10\)/ }),
     );
-    assert.ok(timing.value >= 0);
-    assert.deepEqual(
-      {
-        kind: bytes.kind,
-        name: bytes.name,
-        value: bytes.value,
-        labels: bytes.labels,
-      },
-      {
-        kind: 'count',
-        name: 'resize.upload.bytes',
-        value: body.length,
-        labels: { format: 'png' },
-      },
+    assert.equal(uploads.length, 1);
+    // Above upload.maxBytes it changes nothing.
+    await assert.rejects(
+      world({ config: { upload: { maxBytes: 8 } } }).uploader.upload({
+        body: png,
+        accept: { maxBytes: 1_000_000 },
+      }),
+      refusal({ code: TOO_LARGE, message: /upload\.maxBytes \(8\)/ }),
     );
   });
 
-  test('a rejected upload records its code and still throws', async () => {
-    const { uploader, metrics } = measuredUploader();
+  test('the minimums count the upright size the Original records', async () => {
+    const { uploader } = world({
+      config: { upload: { formats: ['jpeg', 'svg'] } },
+    });
     await assert.rejects(
-      () => uploader.upload({ body: Buffer.alloc(0), visibility: 'private' }),
-      { code: 'RESIZE_ORIGINAL_EMPTY' },
+      uploader.upload({ body: orientedJpeg, accept: { minWidth: 30 } }),
+      { message: /20x40 is under accept\.minWidth \(30\)/ },
     );
-    assert.equal(metrics.calls.length, 1);
-    const [timing] = metrics.calls;
-    assert.deepEqual(
-      { kind: timing.kind, name: timing.name, labels: timing.labels },
-      {
-        kind: 'timing',
-        name: 'resize.upload',
-        labels: { outcome: 'rejected', code: 'RESIZE_ORIGINAL_EMPTY' },
-      },
-    );
-    assert.ok(timing.value >= 0);
+    await uploader.upload({ body: orientedJpeg, accept: { minHeight: 40 } });
+    // 199.6 is recorded as 200.
+    const body = svg('width="199.6" height="100"');
+    const { width } = await uploader.upload({
+      body,
+      accept: { minWidth: 200 },
+    });
+    assert.equal(width, 200);
+    await assert.rejects(uploader.upload({ body, accept: { minWidth: 201 } }), {
+      code: 'RESIZE_ORIGINAL_TOO_SMALL',
+    });
   });
 });
 
 describe('adoptOriginal', () => {
-  /**
-   * An Uploader over memoryStorage(), whose `publicUrl` answers for every ref, so each object reads
-   * as public (a Sharp format may be) unless its ref says `private: true`.
-   */
-  function adopting({
-    config = {},
-    decoders = createDecoderSet(),
-    storage: over = {},
-  }: {
-    config?: Parameters<typeof makeImageConfig>[0];
-    decoders?: DecoderSet;
-    storage?: Partial<ResizeStorage>;
-  } = {}) {
-    const { storage, files } = memoryStorage();
-    const { publicUrl } = storage;
-    storage.publicUrl = (ref) => {
-      if ((ref as { private?: boolean }).private === true) {
-        throw new Error('this object is private');
-      }
-      return publicUrl(ref);
-    };
-    const metrics = recordingMetrics();
-    const uploader = new Uploader({
-      storage: Object.assign(storage, over),
-      decoders,
-      metrics,
-      config: makeImageConfig(config),
-    });
-    return { uploader, files, metrics };
-  }
+  const storageRef = { key: 'k' };
 
-  const svg = Buffer.from(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>',
-  );
-  const anyRaster: Raster = {
-    data: Buffer.alloc(3),
-    info: { width: 1, height: 1, channels: 3 },
-  };
-  /** A pdf decoder over storage that reads every object as private, so the public rule is out of it. */
-  const pdfAdopting = (render: SourceDecoder['render'], info = pdfInfo) => {
-    const { uploader, files } = adopting({
-      decoders: new DecoderSet([renderingDecoder(info, render)]),
-    });
-    files.set('a.pdf', somePdf);
-    const adopt = () =>
-      uploader.adopt({ storageRef: { key: 'a.pdf', private: true } });
-    return { adopt };
-  };
-
-  for (const [name, body] of [
-    ['png', png],
-    ['EXIF-rotated jpeg', orientedJpeg],
-    ...Object.entries(animatedOriginals),
-  ] as const) {
-    test(`adopting what upload stored preserves metadata and issues a new source revision: ${name}`, async () => {
-      const { uploader, files } = adopting();
-      const stored = await uploader.upload({ body, visibility: 'private' });
-      const adopted = await uploader.adopt({ storageRef: stored.storageRef });
-      assert.equal(typeof adopted.sourceRevision, 'string');
-      assert.notEqual(adopted.sourceRevision, stored.sourceRevision);
-      assert.deepEqual(
-        { ...adopted, sourceRevision: stored.sourceRevision },
-        stored,
-      );
-      assert.deepEqual(Object.keys(adopted), Object.keys(stored));
-      assert.deepEqual(
-        {
-          ...(await uploader.adopt({ storageRef: stored.storageRef })),
-          sourceRevision: stored.sourceRevision,
-        },
-        stored,
-      ); // a second adoption too
-      assert.equal(files.size, 1); // adoption stored nothing
-    });
-  }
-
-  test('adopting on LocalFsStorage with a namespace returns the same Original', async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'resize-adopt-'));
-    t.after(async () => {
-      await rm(dir, { recursive: true, force: true });
-      await rm(`${dir}-private`, { recursive: true, force: true });
-    });
-    const uploader = new Uploader({
-      storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-    });
-    for (const [body, visibility] of [
-      [png, 'private'],
-      [png, 'public'],
-      [svg, 'private'],
-    ] as const) {
-      const stored = await uploader.upload({
-        body,
-        visibility,
-        namespace: 'avatars',
-      });
-      assert.equal(
-        (stored.storageRef as { namespace: string }).namespace,
-        'avatars',
-      );
-      assert.deepEqual(
-        {
-          ...(await uploader.adopt({ storageRef: stored.storageRef })),
-          sourceRevision: stored.sourceRevision,
-        },
-        stored,
-      );
-    }
-  });
-
-  test('adopting on LocalFsStorage: a file already there is read in place, and the visibility decides what is public', async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'resize-adopt-'));
-    t.after(async () => {
-      await rm(dir, { recursive: true, force: true });
-      await rm(`${dir}-private`, { recursive: true, force: true });
-    });
-    await mkdir(join(dir, 'legacy'));
-    await mkdir(join(`${dir}-private`, 'legacy'), { recursive: true });
-    await writeFile(join(dir, 'legacy', 'a.svg'), svg);
-    await writeFile(join(`${dir}-private`, 'legacy', 'a.svg'), svg);
-    const uploader = new Uploader({
-      storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-    });
-    const storageRef = { path: 'legacy/a.svg', visibility: 'private' };
-    const adopted = await uploader.adopt({ storageRef });
-    assert.equal(typeof adopted.sourceRevision, 'string');
-    assert.deepEqual(adopted, {
-      sourceRevision: adopted.sourceRevision,
-      storageRef,
-      format: 'svg',
-      contentType: 'image/svg+xml',
-      size: svg.byteLength,
-      width: 40,
-      height: 20,
-    });
-    await assert.rejects(
-      uploader.adopt({
-        storageRef: { path: 'legacy/a.svg', visibility: 'public' },
-      }),
-      { code: 'RESIZE_ORIGINAL_SVG_PUBLIC' },
-    );
-    // Local paths are filesystem paths, and stay strict: a host copies such a file to a new name.
-    await assert.rejects(
-      uploader.adopt({
-        storageRef: { path: 'legacy/my cat.jpg', visibility: 'private' },
-      }),
-      { code: 'RESIZE_STORAGE_KEY_INVALID', retryable: false },
-    );
-  });
-
-  test('a real over-limit refusal from a driver stays RESIZE_SOURCE_TOO_LARGE', async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'resize-adopt-'));
-    t.after(async () => {
-      await rm(dir, { recursive: true, force: true });
-      await rm(`${dir}-private`, { recursive: true, force: true });
-    });
-    const storage = new LocalFsStorage({
-      rootDir: dir,
-      publicBaseUrl: '/media',
-    });
-    const decoders = createDecoderSet();
-    const { storageRef } = await new Uploader({
-      storage,
-      decoders,
-      config: makeImageConfig(),
-    }).upload({ body: png, visibility: 'private' });
-    await assert.rejects(
-      new Uploader({
-        storage,
-        decoders,
-        config: makeImageConfig({ limits: { sourceBytes: 10 } }),
-      }).adopt({ storageRef }),
-      (err: ResizeError) => {
-        assert.ok(err instanceof ResizeMediaError);
-        assert.ok(!(err instanceof ResizeOriginalError));
-        assert.equal(err.code, 'RESIZE_SOURCE_TOO_LARGE');
-        assert.equal(err.retryable, false);
-        return true;
-      },
-    );
-  });
-
-  test("a driver's ResizeError passes through as the same object", async () => {
-    for (const refusal of [
-      new ResizeSecurityError('a third bucket', {
-        code: 'RESIZE_S3_BUCKET_NOT_ALLOWED',
-      }),
-      new ResizeSecurityError('a refused key', {
-        code: 'RESIZE_STORAGE_KEY_INVALID',
-      }),
-      new ResizeStorageError('object not found', {
-        code: 'RESIZE_STORAGE_NOT_FOUND',
-      }),
+  test("a driver's ResizeError passes through as the same object, under a maxBytes too", async () => {
+    for (const [error, maxBytes] of [
+      [
+        new ResizeSecurityError('a third bucket', {
+          code: 'RESIZE_S3_BUCKET_NOT_ALLOWED',
+        }),
+      ],
       // Not the decoder's code of this name, which an upload reads as a pixel limit.
-      new ResizeMediaError('over the limit', {
-        code: 'RESIZE_SOURCE_TOO_LARGE',
-        retryable: false,
-      }),
-    ]) {
-      const { uploader } = adopting({
-        storage: {
-          download: async () => {
-            throw refusal;
-          },
-        },
-      });
+      [
+        new ResizeMediaError('over the limit', {
+          code: 'RESIZE_SOURCE_TOO_LARGE',
+          retryable: false,
+        }),
+      ],
+      [
+        new ResizeStorageError('gone', { code: 'RESIZE_STORAGE_NOT_FOUND' }),
+        10,
+      ],
+    ] as const) {
+      const { uploader } = world({ storage: { download: throwing(error) } });
       await assert.rejects(
-        uploader.adopt({ storageRef: { key: 'k' } }),
-        (err: unknown) => {
-          assert.strictEqual(err, refusal);
-          return true;
-        },
+        uploader.adopt({ storageRef, maxBytes }),
+        same(error),
       );
     }
   });
 
-  test('another driver error is RESIZE_ORIGINAL_DOWNLOAD_FAILED with its cause, retryable', async () => {
+  test('another failure to read the object, no bytes included, is RESIZE_ORIGINAL_DOWNLOAD_FAILED, retryable', async () => {
+    const failed = {
+      type: ResizeStorageError,
+      code: 'RESIZE_ORIGINAL_DOWNLOAD_FAILED',
+      retryable: true,
+      message:
+        'resize adoptOriginal: the object could not be read from storage',
+    };
     for (const cause of [new Error('socket hang up'), ...unreadableValues()]) {
-      const { uploader } = adopting({
-        storage: {
-          download: async () => {
-            throw cause;
-          },
-        },
-      });
+      const { uploader } = world({ storage: { download: throwing(cause) } });
       await assert.rejects(
-        uploader.adopt({ storageRef: { key: 'k' } }),
-        (err: ResizeStorageError) => {
-          assert.ok(err instanceof ResizeStorageError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_DOWNLOAD_FAILED');
-          assert.equal(err.retryable, true);
-          assert.ok(err.cause === cause, 'the cause is that very value');
-          assert.equal(
-            err.message,
-            'resize adoptOriginal: the object could not be read from storage',
-          );
-          return true;
-        },
+        uploader.adopt({ storageRef }),
+        refusal({ ...failed, cause }),
       );
     }
-  });
-
-  test('a driver that resolves with something other than bytes is RESIZE_ORIGINAL_DOWNLOAD_FAILED too', async () => {
     for (const value of [
       undefined,
       null,
@@ -2451,27 +1030,29 @@ describe('adoptOriginal', () => {
       new DataView(new ArrayBuffer(1)),
       new Uint16Array(1),
     ]) {
-      const { uploader } = adopting({
+      const { uploader } = world({
         storage: { download: async () => value as never },
       });
-      await assert.rejects(uploader.adopt({ storageRef: { key: 'k' } }), {
-        code: 'RESIZE_ORIGINAL_DOWNLOAD_FAILED',
-        retryable: true,
-      });
+      await assert.rejects(uploader.adopt({ storageRef }), refusal(failed));
     }
   });
 
-  test('no storageRef is RESIZE_ORIGINAL_STORAGE_REF_INVALID, and a falsy scalar ref is read', async () => {
+  test('without a ref, or with one JSON cannot represent, it is RESIZE_ORIGINAL_STORAGE_REF_INVALID and nothing is read', async () => {
     const read: unknown[] = [];
-    const { uploader } = adopting({
+    const { uploader } = world({
       storage: {
         download: async (ref) => {
           read.push(ref);
           return png;
         },
-        publicUrl: () => '/any',
       },
     });
+    const refused = (message: RegExp, cause?: unknown) =>
+      refusal({
+        code: 'RESIZE_ORIGINAL_STORAGE_REF_INVALID',
+        message,
+        cause,
+      });
     for (const opts of [
       undefined,
       {},
@@ -2479,470 +1060,60 @@ describe('adoptOriginal', () => {
       { storageRef: undefined },
     ]) {
       await assert.rejects(
-        uploader.adopt(opts as never),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_STORAGE_REF_INVALID');
-          assert.equal(err.retryable, false);
-          assert.equal(
-            err.message,
-            'resize adoptOriginal: storageRef is required',
-          );
-          return true;
-        },
+        uploader.adopt(opts as AdoptOriginalOpts),
+        refused(/^resize adoptOriginal: storageRef is required$/),
       );
     }
-    assert.deepEqual(read, [], 'no download without a ref');
-    const original = await uploader.adopt({ storageRef: 0 });
-    assert.equal(original.storageRef, 0);
-    assert.deepEqual(read, [0]);
-  });
-
-  test('a driver that ignores maxBytes: RESIZE_SOURCE_TOO_LARGE naming limits.sourceBytes, and download got { maxBytes }', async () => {
-    const asked: unknown[] = [];
-    let inspected = 0;
-    const { uploader } = adopting({
-      config: { limits: { sourceBytes: 10 } },
-      decoders: new DecoderSet([
-        {
-          formats: ['pdf'],
-          inspect: async () => {
-            inspected += 1;
-            return pdfInfo;
-          },
-          render: async () => anyRaster,
-        },
-      ]),
-      storage: {
-        download: async (_ref, opts) => {
-          asked.push(opts);
-          return new Uint8Array(11);
-        },
-      },
-    });
-    await assert.rejects(
-      uploader.adopt({ storageRef: { key: 'k' } }),
-      (err: ResizeMediaError) => {
-        assert.ok(err instanceof ResizeMediaError);
-        assert.equal(err.code, 'RESIZE_SOURCE_TOO_LARGE');
-        assert.equal(err.retryable, false);
-        assert.equal(
-          err.message,
-          'resize adoptOriginal: object is 11 bytes, over limits.sourceBytes (10)',
-        );
-        return true;
-      },
-    );
-    assert.deepEqual(asked, [{ maxBytes: 10 }]);
-    assert.equal(inspected, 0, 'no decoder saw the bytes');
-  });
-
-  test('an object at exactly limits.sourceBytes, as a Uint8Array, is adopted', async () => {
-    const { uploader } = adopting({
-      config: { limits: { sourceBytes: png.byteLength } },
-      storage: { download: async () => new Uint8Array(png) },
-    });
-    const original = await uploader.adopt({ storageRef: { key: 'k' } });
-    assert.equal(original.size, png.byteLength);
-  });
-
-  test('an empty object is RESIZE_ORIGINAL_EMPTY; bytes that are not an image are refused', async () => {
-    const { uploader, files } = adopting();
-    files.set('empty', Buffer.alloc(0));
-    files.set('text', Buffer.from('this is not an image'));
-    await assert.rejects(
-      uploader.adopt({ storageRef: { key: 'empty' } }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_EMPTY');
-        assert.equal(err.retryable, false);
-        return true;
-      },
-    );
-    await assert.rejects(
-      uploader.adopt({ storageRef: { key: 'text' } }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INVALID');
-        assert.equal(err.retryable, false);
-        return true;
-      },
-    );
-  });
-
-  test('bytes every decoder refuses are RESIZE_ORIGINAL_FORMAT_UNSUPPORTED', async () => {
-    const { uploader, files } = adopting({
-      decoders: new DecoderSet([
-        fakeDecoder(['pdf'], {
-          error: new ResizeMediaError('not a pdf', {
-            code: 'RESIZE_SOURCE_FORMAT_UNSUPPORTED',
-            retryable: false,
-          }),
-        }),
-      ]),
-    });
-    files.set('a', png);
-    await assert.rejects(uploader.adopt({ storageRef: { key: 'a' } }), {
-      code: 'RESIZE_ORIGINAL_FORMAT_UNSUPPORTED',
-      retryable: false,
-    });
-  });
-
-  test('one frame over limits.sourcePixels is refused; frames that only add up over it are adopted', async () => {
-    const body = animatedOriginals.webp; // 2 frames of 10×10
-    const within = adopting({ config: { limits: { sourcePixels: 150 } } });
-    within.files.set('a', body);
-    const original = await within.uploader.adopt({ storageRef: { key: 'a' } });
-    assert.equal(original.width, 10);
-    assert.equal(original.height, 10);
-    const over = adopting({ config: { limits: { sourcePixels: 50 } } });
-    over.files.set('a', body);
-    await assert.rejects(over.uploader.adopt({ storageRef: { key: 'a' } }), {
-      code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
-      retryable: false,
-      message:
-        'resize adoptOriginal: image 10x10x1f exceeds limits.sourcePixels (50)',
-    });
-  });
-
-  test("the engine's pixel limit is RESIZE_ORIGINAL_TOO_MANY_PIXELS", async () => {
-    const { uploader, files } = adopting({
-      config: { limits: { inputPixels: 100 } },
-    });
-    files.set('a', orientedJpeg);
-    await assert.rejects(uploader.adopt({ storageRef: { key: 'a' } }), {
-      code: 'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
-      retryable: false,
-    });
-  });
-
-  test('upload.maxBytes and upload.formats are not applied', async () => {
-    const { uploader, files } = adopting({
-      config: { upload: { maxBytes: 10, formats: ['jpeg'] } },
-    });
-    files.set('a', png);
-    const original = await uploader.adopt({ storageRef: { key: 'a' } });
-    assert.equal(original.format, 'png');
-  });
-
-  test('a public SVG is RESIZE_ORIGINAL_SVG_PUBLIC; a private one is adopted', async () => {
-    const { uploader, files } = adopting();
-    files.set('a.svg', svg);
-    await assert.rejects(
-      uploader.adopt({ storageRef: { key: 'a.svg' } }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_SVG_PUBLIC');
-        assert.equal(err.retryable, false);
-        assert.equal(
-          err.message,
-          'resize adoptOriginal: this SVG object is public — move it to private storage first; SVG originals stay private',
-        );
-        return true;
-      },
-    );
-    const original = await uploader.adopt({
-      storageRef: { key: 'a.svg', private: true },
-    });
-    assert.deepEqual(original, {
-      sourceRevision: original.sourceRevision,
-      storageRef: { key: 'a.svg', private: true },
-      format: 'svg',
-      contentType: 'image/svg+xml',
-      size: svg.byteLength,
-      width: 40,
-      height: 20,
-    });
-  });
-
-  test('a truncated JPEG is RESIZE_ORIGINAL_DAMAGED with upload.verify none, and adopted with limits.failOn none', async () => {
-    const body = cut(await noisy().jpeg().toBuffer());
-    const strict = adopting();
-    assert.equal(makeImageConfig().upload.verify, 'none');
-    strict.files.set('a', body);
-    await assert.rejects(
-      strict.uploader.adopt({ storageRef: { key: 'a' } }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_DAMAGED');
-        assert.equal(err.retryable, false);
-        assert.equal(
-          (err.cause as { code?: string }).code,
-          'RESIZE_SOURCE_DAMAGED',
-        );
-        return true;
-      },
-    );
-    const lenient = adopting({ config: { limits: { failOn: 'none' } } });
-    lenient.files.set('a', body);
-    const original = await lenient.uploader.adopt({ storageRef: { key: 'a' } });
-    assert.equal(original.format, 'jpeg');
-  });
-
-  test('a decode that fails without damage is RESIZE_ORIGINAL_VERIFY_FAILED, retryable', async () => {
-    const cause = new Error('timeout');
-    const { adopt } = pdfAdopting(async () => {
-      throw cause;
-    });
-    await assert.rejects(adopt(), (err: ResizeOriginalError) => {
-      assert.ok(err instanceof ResizeOriginalError);
-      assert.equal(err.code, 'RESIZE_ORIGINAL_VERIFY_FAILED');
-      assert.equal(err.retryable, true);
-      assert.equal(err.cause, cause);
-      return true;
-    });
-  });
-
-  test('the decode runs once at 16 px with one frame, and a clean object is adopted', async () => {
-    const boxes: DecodeBox[] = [];
-    const frames: number[] = [];
-    const { adopt } = pdfAdopting(async (_bytes, box, opts) => {
-      boxes.push(box);
-      frames.push(opts.frames);
-      return anyRaster;
-    });
-    assert.equal((await adopt()).format, 'pdf');
-    assert.deepEqual(boxes, [{ width: 16, height: 16 }]);
-    assert.deepEqual(frames, [1]);
-  });
-
-  test('an unrecognised engine failure during inspect is RESIZE_ORIGINAL_INSPECT_FAILED, retryable', async () => {
-    const { uploader, files } = adopting();
-    files.set(
-      'a',
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    );
-    await assert.rejects(
-      uploader.adopt({ storageRef: { key: 'a' } }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err instanceof ResizeOriginalError);
-        assert.equal(err.code, 'RESIZE_ORIGINAL_INSPECT_FAILED');
-        assert.equal(err.retryable, true);
-        return true;
-      },
-    );
-  });
-
-  test("a host decoder's final refusal keeps its code and retryable, at inspect and in the decode", async () => {
-    const cause = new ResizeMediaError('the PDF is encrypted', {
-      code: 'TEST_ENCRYPTED',
-      retryable: false,
-    });
-    const atInspect = adopting({
-      decoders: new DecoderSet([fakeDecoder(['pdf'], { error: cause })]),
-    });
-    atInspect.files.set('a', somePdf);
-    const refused = (err: ResizeOriginalError) => {
-      assert.ok(err instanceof ResizeOriginalError);
-      assert.equal(err.code, 'TEST_ENCRYPTED');
-      assert.equal(err.retryable, false);
-      assert.equal(err.cause, cause);
-      return true;
-    };
-    await assert.rejects(
-      atInspect.uploader.adopt({ storageRef: { key: 'a' } }),
-      refused,
-    );
-    const { adopt } = pdfAdopting(async () => {
-      throw cause;
-    });
-    await assert.rejects(adopt(), refused);
-  });
-
-  test("a decoder's setup error reaches the caller as the same object, at inspect and in the decode", async () => {
-    const setup = new ResizeSetupError('the test decoder is not wired', {
-      code: 'TEST_SETUP',
-    });
-    const atInspect = adopting({
-      decoders: new DecoderSet([fakeDecoder(['pdf'], { error: setup })]),
-    });
-    atInspect.files.set('a', somePdf);
-    const same = (err: unknown) => {
-      assert.strictEqual(err, setup);
-      return true;
-    };
-    await assert.rejects(
-      atInspect.uploader.adopt({ storageRef: { key: 'a' } }),
-      same,
-    );
-    const { adopt } = pdfAdopting(async () => {
-      throw setup;
-    });
-    await assert.rejects(adopt(), same);
-  });
-
-  test("an SVG object is not decoded: the decoder's render is never called", async () => {
-    const real = new SvgDecoder();
-    let renders = 0;
-    const counting: SourceDecoder = {
-      formats: real.formats,
-      inspect: (bytes, limits) => real.inspect(bytes, limits),
-      render: async (bytes, box, opts) => {
-        renders += 1;
-        return real.render(bytes, box, opts);
-      },
-    };
-    const { uploader, files } = adopting({
-      decoders: new DecoderSet([counting]),
-    });
-    files.set('a.svg', svg);
-    const original = await uploader.adopt({
-      storageRef: { key: 'a.svg', private: true },
-    });
-    assert.equal(original.format, 'svg');
-    assert.equal(renders, 0);
-  });
-
-  test("a host decoder's vector object is not decoded at adoption", async () => {
-    let renders = 0;
-    const { files, uploader } = adopting({
-      decoders: new DecoderSet([
-        renderingDecoder({ ...pdfInfo, vector: true }, async () => {
-          renders += 1;
-          throw new Error('a vector source must not render at adoption');
-        }),
-      ]),
-      storage: {
-        publicUrl: () => {
-          throw new Error('this object is private');
-        },
-      },
-    });
-    files.set('a.pdf', somePdf);
-    const original = await uploader.adopt({ storageRef: { key: 'a.pdf' } });
-    assert.equal(original.format, 'pdf');
-    assert.equal(renders, 0);
-  });
-
-  test('a public object a decoder may not hold is refused before the decode', async () => {
-    let renders = 0;
-    const { files, uploader } = adopting({
-      decoders: new DecoderSet([
-        renderingDecoder(pdfInfo, async () => {
-          renders += 1;
-          return anyRaster;
-        }),
-      ]),
-    });
-    files.set('a.pdf', somePdf);
-    await assert.rejects(uploader.adopt({ storageRef: { key: 'a.pdf' } }), {
-      code: 'RESIZE_ORIGINAL_PUBLIC_REFUSED',
-      retryable: false,
-    });
-    assert.equal(renders, 0);
-  });
-
-  test('every message the uploader writes here says adoptOriginal', async () => {
-    const says = async (
-      body: Buffer,
-      config: Parameters<typeof makeImageConfig>[0],
-      code: string,
-    ) => {
-      const { uploader, files } = adopting({ config });
-      files.set('a', body);
-      await assert.rejects(
-        uploader.adopt({ storageRef: { key: 'a' } }),
-        (err: ResizeOriginalError) => {
-          assert.equal(err.code, code);
-          assert.match(err.message, /^resize adoptOriginal:/);
-          return true;
-        },
-      );
-    };
-    await says(Buffer.alloc(0), {}, 'RESIZE_ORIGINAL_EMPTY');
-    await says(Buffer.from('not an image'), {}, 'RESIZE_ORIGINAL_INVALID');
-    await says(
-      png,
-      { limits: { sourcePixels: 1 } },
-      'RESIZE_ORIGINAL_TOO_MANY_PIXELS',
-    );
-    await says(svg, {}, 'RESIZE_ORIGINAL_SVG_PUBLIC');
-    await says(
-      cut(await noisy().jpeg().toBuffer()),
-      {},
-      'RESIZE_ORIGINAL_DAMAGED',
-    );
-    // A cut GIF is damage that inspect finds, and malformed XML has a line of its own.
-    await says(
-      cut(await noisy().gif().toBuffer()),
-      {},
-      'RESIZE_ORIGINAL_INVALID',
-    );
-    await says(
-      Buffer.from(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><g></svg>',
-      ),
-      {},
-      'RESIZE_ORIGINAL_INVALID',
-    );
-    await says(
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-      {},
-      'RESIZE_ORIGINAL_INSPECT_FAILED',
-    );
-    const { adopt } = pdfAdopting(async () => {
-      throw new Error('timeout');
-    });
-    await assert.rejects(adopt(), {
-      code: 'RESIZE_ORIGINAL_VERIFY_FAILED',
-      message: /^resize adoptOriginal: the decode check failed: timeout$/,
-    });
-  });
-
-  test('adoption records a resize.adopt timing and no upload metric', async () => {
-    const { uploader, files, metrics } = adopting();
-    files.set('a', png);
-    files.set('empty', Buffer.alloc(0));
-    await uploader.adopt({ storageRef: { key: 'a' } });
-    await assert.rejects(uploader.adopt({ storageRef: { key: 'empty' } }), {
-      code: 'RESIZE_ORIGINAL_EMPTY',
-    });
-    assert.deepEqual(
-      metrics.calls.map(({ kind, name, labels }) => ({ kind, name, labels })),
+    const circular: Record<string, unknown> = { key: 'k' };
+    circular.self = circular;
+    const no = new Error('no');
+    for (const [ref, cause] of [
+      [circular],
+      [{ key: 1n }],
+      [1n],
+      [() => 'k'],
+      [Symbol('k')],
+      // Its JSON form is null.
+      [Number.NaN],
+      [{ toJSON: () => undefined }],
       [
         {
-          kind: 'timing',
-          name: 'resize.adopt',
-          labels: { outcome: 'adopted', format: 'png' },
+          toJSON() {
+            throw no;
+          },
         },
-        {
-          kind: 'timing',
-          name: 'resize.adopt',
-          labels: { outcome: 'rejected', code: 'RESIZE_ORIGINAL_EMPTY' },
-        },
+        no,
       ],
-    );
-    for (const { value } of metrics.calls) {
-      assert.ok(value >= 0);
+      [
+        {
+          get key() {
+            throw no;
+          },
+        },
+        no,
+      ],
+    ]) {
+      await assert.rejects(
+        uploader.adopt({ storageRef: ref } as never),
+        refused(/^resize adoptOriginal: storageRef cannot be saved/, cause),
+      );
     }
+    assert.deepEqual(read, []);
+    assert.equal((await uploader.adopt({ storageRef: 0 })).storageRef, 0);
+    assert.deepEqual(read, [0], 'a falsy scalar is a ref');
   });
 
-  test('a rejection that is not a module error is recorded without a code', async () => {
-    const hostile = new Error('hostile');
-    const { uploader, metrics } = adopting();
-    const opts = {
-      get storageRef() {
-        throw hostile;
-      },
-    };
-    await assert.rejects(uploader.adopt(opts as never), (err: unknown) => {
-      assert.strictEqual(err, hostile);
-      assert.ok(!ResizeError.isResizeError(err));
-      return true;
-    });
-    assert.deepEqual(metrics.calls[0].labels, { outcome: 'rejected' });
-  });
-
-  test('the value holds the ref as JSON: an undefined value drops, and a later change to the given object reaches nothing', async () => {
+  test('the record holds the ref as JSON, which the driver is given too; a later change to the given object reaches nothing', async () => {
     const seen: unknown[] = [];
-    const { uploader } = adopting({
+    const { uploader } = world({
+      config: { upload: { formats: ['svg'] } },
       storage: {
         download: async (ref) => {
-          seen.push(['download', ref]);
-          return png;
+          seen.push(ref);
+          return smallSvg; // only an SVG must be private, so the driver is asked for its URL
         },
         publicUrl: (ref) => {
-          seen.push(['publicUrl', ref]);
+          seen.push(ref);
           throw new Error('this object is private');
         },
       },
@@ -2952,109 +1123,91 @@ describe('adoptOriginal', () => {
       namespace: undefined,
       nested: { gone: undefined, kept: 1 },
     };
-    const { storageRef } = await uploader.adopt({ storageRef: given });
-    assert.deepStrictEqual(storageRef, { key: 'k', nested: { kept: 1 } });
-    // The driver reads what a worker reads once the value is saved, so it refuses it now if at all.
-    assert.deepStrictEqual(seen, [
-      ['download', storageRef],
-      ['publicUrl', storageRef],
-    ]);
+    const adopted = await uploader.adopt({ storageRef: given });
     given.key = 'other';
     given.nested.kept = 2;
-    assert.deepStrictEqual(storageRef, { key: 'k', nested: { kept: 1 } });
+    const saved = { key: 'k', nested: { kept: 1 } };
+    assert.deepStrictEqual(adopted.storageRef, saved);
+    assert.deepStrictEqual(seen, [saved, saved]);
   });
 
-  test('a ref JSON cannot represent is RESIZE_ORIGINAL_STORAGE_REF_INVALID, and nothing is read', async () => {
-    let read = 0;
-    const { uploader } = adopting({
-      storage: {
-        download: async () => {
-          read += 1;
-          return png;
-        },
-      },
+  test('the upload policy is not applied; an empty object is RESIZE_ORIGINAL_EMPTY', async () => {
+    const { uploader, files } = world({
+      config: { upload: { maxBytes: 10, formats: ['jpeg'] } },
     });
-    const circular: Record<string, unknown> = { key: 'k' };
-    circular.self = circular;
-    const refs: Array<[string, unknown]> = [
-      ['circular', circular],
-      ['a BigInt inside', { key: 1n }],
-      ['a BigInt', 1n],
-      ['a function', () => 'k'],
-      ['a symbol', Symbol('k')],
-      ['NaN, whose JSON form is null', Number.NaN],
-      ['a toJSON that resolves to nothing', { toJSON: () => undefined }],
-      [
-        'a toJSON that throws',
-        {
-          toJSON() {
-            throw new Error('no');
-          },
-        },
-      ],
-      [
-        'a getter that throws',
-        {
-          get key() {
-            throw new Error('no');
-          },
-        },
-      ],
-    ];
-    for (const [what, storageRef] of refs) {
-      await assert.rejects(
-        uploader.adopt({ storageRef } as never),
-        (err: ResizeOriginalError) => {
-          assert.ok(err instanceof ResizeOriginalError, what);
-          assert.equal(err.code, 'RESIZE_ORIGINAL_STORAGE_REF_INVALID', what);
-          assert.equal(err.retryable, false, what);
-          assert.match(err.message, /adoptOriginal: storageRef/, what);
-          return true;
-        },
-      );
-    }
-    assert.equal(read, 0);
+    files.set('k', png);
+    assert.equal((await uploader.adopt({ storageRef })).format, 'png');
+    files.set('k', Buffer.alloc(0));
     await assert.rejects(
-      uploader.adopt({ storageRef: circular }),
-      (err: ResizeOriginalError) => {
-        assert.ok(err.cause instanceof TypeError, 'the reason stays readable');
-        return true;
-      },
+      uploader.adopt({ storageRef }),
+      refusal({
+        code: 'RESIZE_ORIGINAL_EMPTY',
+        message: 'resize adoptOriginal: object is empty',
+      }),
     );
   });
 
-  describe('maxBytes', () => {
-    const storageRef = { key: 'k', private: true };
-    const overMaxBytes = (cap: number) => (err: ResizeOriginalError) => {
-      assert.ok(err instanceof ResizeOriginalError);
-      assert.equal(err.code, 'RESIZE_ORIGINAL_TOO_LARGE');
-      assert.equal(err.retryable, false);
-      assert.match(err.message, new RegExp(`maxBytes \\(${cap}\\)`));
-      assert.doesNotMatch(err.message, /limits\.sourceBytes/);
-      return true;
-    };
-    /** A driver that refuses from the object's length, as the shipped ones do, and reads nothing. */
-    const refusing = (length: number, reads: { count: number }) => ({
-      download: async (_ref: unknown, opts?: { maxBytes?: number }) => {
-        if (opts?.maxBytes !== undefined && length > opts.maxBytes) {
-          throw new ResizeMediaError(
-            `resize test: object is ${length} bytes, over the ${opts.maxBytes} byte limit (limits.sourceBytes)`,
-            { code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
-          );
-        }
-        reads.count += 1;
-        return png;
-      },
-    });
+  test('a public SVG object is refused', async () => {
+    await assert.rejects(
+      world({
+        config: { upload: { formats: ['svg'] } },
+        storage: { download: async () => smallSvg },
+      }).uploader.adopt({ storageRef }),
+      refusal({
+        code: 'RESIZE_ORIGINAL_SVG_PUBLIC',
+        message:
+          'resize adoptOriginal: this SVG object is public — move it to private storage first; SVG originals stay private',
+      }),
+    );
+  });
 
-    test('the driver is asked for the smaller of it and limits.sourceBytes, so it cannot raise the limit', async () => {
-      const limit = png.length + 10;
+  test('a Uint8Array and an ArrayBuffer of exactly the limit are adopted', async () => {
+    const bytes = Uint8Array.from(png);
+    for (const body of [bytes, bytes.buffer]) {
+      const { uploader } = world({
+        config: { limits: { sourceBytes: png.length } },
+        storage: { download: async () => body as never },
+      });
+      const { size, format } = await uploader.adopt({ storageRef });
+      assert.deepEqual([size, format], [png.length, 'png']);
+    }
+  });
+
+  describe('maxBytes', () => {
+    const overCall = (cap: number) =>
+      refusal({
+        code: 'RESIZE_ORIGINAL_TOO_LARGE',
+        message: `resize adoptOriginal: object is over maxBytes (${cap})`,
+      });
+    /** An object of `length` bytes in a driver that refuses it by its length, or that ignores maxBytes. */
+    function holding(length: number, refuses: boolean, sourceBytes: number) {
       const asked: unknown[] = [];
-      const { uploader } = adopting({
-        config: { limits: { sourceBytes: limit } },
+      const { uploader } = world({
+        config: { limits: { sourceBytes } },
         storage: {
           download: async (_ref, opts) => {
             asked.push(opts);
+            if (refuses) {
+              throw new ResizeMediaError('over limits.sourceBytes', {
+                code: 'RESIZE_SOURCE_TOO_LARGE',
+                retryable: false,
+              });
+            }
+            return new Uint8Array(length); // no image: the size is checked before the decoder reads it
+          },
+        },
+      });
+      return { uploader, asked };
+    }
+
+    test('it lowers limits.sourceBytes and never raises it; an object of exactly the cap is adopted', async () => {
+      const limit = png.length + 10;
+      const asked: unknown[] = [];
+      const { uploader } = world({
+        config: { limits: { sourceBytes: limit } },
+        storage: {
+          download: async (_ref, opts) => {
+            asked.push(opts?.maxBytes);
             return png;
           },
         },
@@ -3062,127 +1215,43 @@ describe('adoptOriginal', () => {
       for (const maxBytes of [undefined, png.length, limit, 2 ** 40]) {
         await uploader.adopt({ storageRef, maxBytes });
       }
-      assert.deepEqual(asked, [
-        { maxBytes: limit },
-        { maxBytes: png.length },
-        { maxBytes: limit },
-        { maxBytes: limit },
-      ]);
+      assert.deepEqual(asked, [limit, png.length, limit, limit]);
     });
 
-    test("over a call's own cap: a driver's refusal becomes RESIZE_ORIGINAL_TOO_LARGE, and nothing is read past it", async () => {
-      const reads = { count: 0 };
-      const { uploader, metrics } = adopting({
-        config: { limits: { sourceBytes: 1000 } },
-        storage: refusing(500, reads),
-      });
-      await assert.rejects(
-        uploader.adopt({ storageRef, maxBytes: 100 }),
-        overMaxBytes(100),
-      );
-      assert.equal(reads.count, 0);
-      assert.deepEqual(metrics.calls.at(-1)?.labels, {
-        outcome: 'rejected',
-        code: 'RESIZE_ORIGINAL_TOO_LARGE',
-      });
-    });
-
-    test('an object over both is over the cap that applied: the smaller one', async () => {
-      const { uploader } = adopting({
-        config: { limits: { sourceBytes: 1000 } },
-        storage: refusing(5000, { count: 0 }),
-      });
-      await assert.rejects(
-        uploader.adopt({ storageRef, maxBytes: 100 }),
-        overMaxBytes(100),
-      );
-    });
-
-    test("a driver that ignores it is caught by the core's check, before any decode", async () => {
-      let inspected = 0;
-      const { uploader, files } = adopting({
-        decoders: new DecoderSet([
-          {
-            formats: ['pdf'],
-            inspect: async () => {
-              inspected += 1;
-              return pdfInfo;
-            },
-            render: async () => anyRaster,
-          },
-        ]),
-      });
-      files.set('k', Buffer.alloc(11));
-      await assert.rejects(
-        uploader.adopt({ storageRef, maxBytes: 10 }),
-        overMaxBytes(10),
-      );
-      assert.equal(inspected, 0);
-    });
-
-    test('an object of exactly the cap is adopted', async () => {
-      const { uploader, files } = adopting();
-      files.set('k', png);
-      const original = await uploader.adopt({
-        storageRef,
-        maxBytes: png.length,
-      });
-      assert.equal(original.size, png.length);
-    });
-
-    test('over limits.sourceBytes stays RESIZE_SOURCE_TOO_LARGE, however the call sets maxBytes, on a driver that refuses and on one that ignores it', async () => {
-      const tooLarge = (err: ResizeMediaError) => {
-        assert.ok(err instanceof ResizeMediaError);
-        assert.equal(err.code, 'RESIZE_SOURCE_TOO_LARGE');
-        assert.equal(err.retryable, false);
-        assert.match(err.message, /limits\.sourceBytes/);
-        return true;
-      };
-      for (const maxBytes of [undefined, 10, 11]) {
-        const honest = adopting({
-          config: { limits: { sourceBytes: 10 } },
-          storage: refusing(11, { count: 0 }),
-        });
-        const ignoring = adopting({ config: { limits: { sourceBytes: 10 } } });
-        ignoring.files.set('k', Buffer.alloc(11));
-        await assert.rejects(
-          honest.uploader.adopt({ storageRef, maxBytes }),
-          tooLarge,
-        );
-        await assert.rejects(
-          ignoring.uploader.adopt({ storageRef, maxBytes }),
-          tooLarge,
-        );
+    test("an object over the call's own cap is RESIZE_ORIGINAL_TOO_LARGE naming it, on a driver that ignores it too", async () => {
+      for (const refuses of [true, false]) {
+        // Over the call's cap alone, then over limits.sourceBytes too.
+        for (const length of [500, 5000]) {
+          const { uploader, asked } = holding(length, refuses, 1000);
+          await assert.rejects(
+            uploader.adopt({ storageRef, maxBytes: 100 }),
+            overCall(100),
+          );
+          assert.deepEqual(asked, [{ maxBytes: 100 }]);
+        }
       }
     });
 
-    test('another refusal from the driver passes unchanged under a cap', async () => {
-      const refusal = new ResizeStorageError('gone', {
-        code: 'RESIZE_STORAGE_NOT_FOUND',
-      });
-      const { uploader } = adopting({
-        storage: {
-          download: async () => {
-            throw refusal;
-          },
-        },
-      });
-      await assert.rejects(
-        uploader.adopt({ storageRef, maxBytes: 10 }),
-        (err: unknown) => err === refusal,
-      );
+    test('an object over limits.sourceBytes is RESIZE_SOURCE_TOO_LARGE when the call sets no lower cap', async () => {
+      for (const refuses of [true, false]) {
+        for (const maxBytes of [undefined, 10, 11]) {
+          const { uploader } = holding(11, refuses, 10);
+          await assert.rejects(
+            uploader.adopt({ storageRef, maxBytes }),
+            refusal({
+              type: ResizeMediaError,
+              code: 'RESIZE_SOURCE_TOO_LARGE',
+              message: refuses
+                ? 'over limits.sourceBytes'
+                : 'resize adoptOriginal: object is 11 bytes, over limits.sourceBytes (10)',
+            }),
+          );
+        }
+      }
     });
 
     test('an invalid value is RESIZE_ADOPT_MAX_BYTES_INVALID, and nothing is read', async () => {
-      let read = 0;
-      const { uploader } = adopting({
-        storage: {
-          download: async () => {
-            read += 1;
-            return png;
-          },
-        },
-      });
+      const { uploader, asked } = holding(1, false, 10);
       for (const maxBytes of [
         0,
         -1,
@@ -3196,88 +1265,157 @@ describe('adoptOriginal', () => {
       ]) {
         await assert.rejects(
           uploader.adopt({ storageRef, maxBytes } as never),
-          (err: ResizeSetupError) => {
-            assert.ok(err instanceof ResizeSetupError, String(maxBytes));
-            assert.equal(err.code, 'RESIZE_ADOPT_MAX_BYTES_INVALID');
-            assert.equal(err.retryable, false);
-            assert.match(err.message, /maxBytes/);
-            return true;
-          },
+          refusal({
+            type: ResizeSetupError,
+            code: 'RESIZE_ADOPT_MAX_BYTES_INVALID',
+            message: /maxBytes must be a positive safe integer/,
+          }),
         );
       }
-      assert.equal(read, 0);
+      assert.deepEqual(asked, []);
     });
 
-    test('on LocalFsStorage: over it nothing is read, and exactly it is adopted', async (t) => {
-      const dir = await mkdtemp(join(tmpdir(), 'resize-adopt-'));
-      t.after(async () => {
-        await rm(dir, { recursive: true, force: true });
-        await rm(`${dir}-private`, { recursive: true, force: true });
-      });
-      await mkdir(`${dir}-private`, { recursive: true });
-      const uploader = new Uploader({
-        storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-        decoders: createDecoderSet(),
-        config: makeImageConfig(),
-      });
-      const huge = { path: 'huge.mp4', visibility: 'private' };
-      await writeFile(join(`${dir}-private`, 'huge.mp4'), '');
+    test('on LocalFsStorage a file over it, or over limits.sourceBytes, is not read', async (t) => {
+      const { privateDir, uploader } = await localFs(t);
+      await mkdir(privateDir, { recursive: true });
+      const file = (path: string) => ({ path, visibility: 'private' });
+      await writeFile(join(privateDir, 'huge.mp4'), '');
       // Sparse and over 2 GiB: readFile would reject with ERR_FS_FILE_TOO_LARGE, so the code proves stat refused it.
-      await truncate(join(`${dir}-private`, 'huge.mp4'), 3 * 1024 ** 3);
+      await truncate(join(privateDir, 'huge.mp4'), 3 * 1024 ** 3);
+      const huge = file('huge.mp4');
       await assert.rejects(
-        uploader.adopt({ storageRef: huge, maxBytes: 1024 }),
-        overMaxBytes(1024),
-      );
-      const small = { path: 'a.png', visibility: 'private' };
-      await writeFile(join(`${dir}-private`, 'a.png'), png);
-      assert.equal(
-        (await uploader.adopt({ storageRef: small, maxBytes: png.length }))
-          .size,
-        png.length,
+        uploader().adopt({ storageRef: huge, maxBytes: 1024 }),
+        overCall(1024),
       );
       await assert.rejects(
-        uploader.adopt({ storageRef: small, maxBytes: png.length - 1 }),
-        overMaxBytes(png.length - 1),
+        uploader().adopt({ storageRef: huge }),
+        refusal({ type: ResizeMediaError, code: 'RESIZE_SOURCE_TOO_LARGE' }),
+      );
+      await writeFile(join(privateDir, 'a.png'), png);
+      const small = file('a.png');
+      const { size } = await uploader().adopt({
+        storageRef: small,
+        maxBytes: png.length,
+      });
+      assert.equal(size, png.length);
+      await assert.rejects(
+        uploader().adopt({ storageRef: small, maxBytes: png.length - 1 }),
+        overCall(png.length - 1),
       );
     });
   });
 
-  test('on LocalFsStorage too, the value holds no undefined namespace', async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'resize-adopt-'));
-    t.after(async () => {
-      await rm(dir, { recursive: true, force: true });
-      await rm(`${dir}-private`, { recursive: true, force: true });
+  test('on LocalFsStorage what an upload stored, or a file already there, is adopted in place; its visibility says what is public', async (t) => {
+    const { rootDir, privateDir, uploader: make } = await localFs(t);
+    const uploader = () => make({ upload: { formats: ['png', 'svg'] } });
+    for (const [body, visibility] of [
+      [png, 'private'],
+      [png, 'public'],
+      [smallSvg, 'private'],
+    ] as const) {
+      const namespace = 'avatars';
+      const stored = await uploader().upload({ body, visibility, namespace });
+      const { path } = stored.storageRef as { path: string };
+      assert.deepEqual(stored.storageRef, { path, visibility, namespace });
+      const adopted = await uploader().adopt(stored);
+      const { sourceRevision } = adopted;
+      assert.deepEqual(adopted, { ...stored, sourceRevision });
+    }
+    for (const dir of [rootDir, privateDir]) {
+      await mkdir(join(dir, 'legacy'), { recursive: true });
+      await writeFile(join(dir, 'legacy', 'a.svg'), smallSvg);
+    }
+    const legacy = { path: 'legacy/a.svg', visibility: 'private' };
+    const adopted = await uploader().adopt({
+      storageRef: { ...legacy, namespace: undefined },
     });
-    await mkdir(`${dir}-private`, { recursive: true });
-    await writeFile(join(`${dir}-private`, 'a.png'), png);
-    const uploader = new Uploader({
-      storage: new LocalFsStorage({ rootDir: dir, publicBaseUrl: '/media' }),
-      decoders: createDecoderSet(),
-      config: makeImageConfig(),
-    });
-    const { storageRef } = await uploader.adopt({
-      storageRef: {
-        path: 'a.png',
-        visibility: 'private',
-        namespace: undefined,
-      },
-    });
-    assert.deepStrictEqual(storageRef, {
-      path: 'a.png',
-      visibility: 'private',
-    });
-  });
-
-  test('an ArrayBuffer from a driver is adopted, as a worker renders it', async () => {
-    const buffer = png.buffer.slice(
-      png.byteOffset,
-      png.byteOffset + png.byteLength,
+    assert.deepStrictEqual(adopted.storageRef, legacy);
+    assert.deepEqual([adopted.width, adopted.height], [40, 20]);
+    await assert.rejects(
+      uploader().adopt({ storageRef: { ...legacy, visibility: 'public' } }),
+      refusal({ code: 'RESIZE_ORIGINAL_SVG_PUBLIC' }),
     );
-    const { uploader } = adopting({
-      storage: { download: async () => buffer as never },
-    });
-    const original = await uploader.adopt({ storageRef: { key: 'k' } });
-    assert.equal(original.format, 'png');
-    assert.equal(original.size, png.length);
+    // Local paths are filesystem paths, and stay strict: a host copies such a file to a new name.
+    await assert.rejects(
+      uploader().adopt({
+        storageRef: { path: 'legacy/my cat.jpg', visibility: 'private' },
+      }),
+      { code: 'RESIZE_STORAGE_KEY_INVALID', retryable: false },
+    );
   });
+});
+
+test('an upload is counted as stored, with its bytes, or as rejected; an adoption is not counted', async () => {
+  const { uploader, metrics, lines } = world();
+  const { storageRef } = await uploader.upload({ body: png });
+  await assert.rejects(uploader.upload({ body: Buffer.alloc(0) }));
+  await uploader.adopt({ storageRef });
+  await assert.rejects(uploader.adopt({} as AdoptOriginalOpts));
+  metrics.flush();
+  assert.equal(lines.length, 1);
+  assert.ok(
+    lines[0].endsWith(` s: uploads 2 (${png.length} bytes, rejected 1)`),
+    lines[0],
+  );
+});
+
+test('markup and gzip are refused before the decoder reads them, unless SVG is accepted', async (t) => {
+  const inspect = t.mock.method(SharpDecoder.prototype, 'inspect');
+  const bodies = {
+    'an SVG': smallSvg,
+    'behind a byte order mark and white space': Buffer.from(
+      `\ufeff\r\n\t ${smallSvg}`,
+    ),
+    'behind a long comment': Buffer.from(
+      `<!--${'x'.repeat(5000)}-->${smallSvg}`,
+    ),
+    compressed: gzipSync(smallSvg),
+    'a web page': text,
+  };
+  const { uploader, files } = world();
+  const { uploader: withSvg, files: filesWithSvg } = world({
+    config: { upload: { formats: ['png', 'svg'] } },
+  });
+  const storageRef = { key: 'k' };
+  const refused = (call: string, list: string, what: string) =>
+    refusal(
+      {
+        code: 'RESIZE_ORIGINAL_FORMAT_DISABLED',
+        message: `resize ${call}: format svg is not in ${list}.formats, so markup and gzip are refused unread`,
+      },
+      what,
+    );
+  for (const [what, body] of Object.entries(bodies)) {
+    files.set('k', body);
+    await assert.rejects(
+      uploader.upload({ body }),
+      refused('uploadOriginal', 'upload', what),
+    );
+    await assert.rejects(
+      withSvg.upload({ body, accept: { formats: ['png'] } }),
+      refused('uploadOriginal', 'accept', what),
+    );
+    await assert.rejects(
+      uploader.adopt({ storageRef }),
+      refused('adoptOriginal', 'upload', what),
+    );
+  }
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal((await withSvg.upload({ body: smallSvg })).format, 'svg');
+  filesWithSvg.set('k', smallSvg);
+  const adopted = withSvg.adopt({
+    storageRef: { ...storageRef, visibility: 'private' },
+  });
+  assert.equal((await adopted).format, 'svg');
+});
+
+test('the default settings refuse a cut file and an SVG', async () => {
+  const { uploader, uploads } = world();
+  for (const [body, code] of [
+    [cutJpeg, 'RESIZE_ORIGINAL_DAMAGED'],
+    [svg('width="10" height="10"'), 'RESIZE_ORIGINAL_FORMAT_DISABLED'],
+  ] as const) {
+    await assert.rejects(uploader.upload({ body }), { code });
+  }
+  assert.equal(uploads.length, 0);
 });

@@ -8,9 +8,9 @@ import { ResizeConfigError } from '../../errors.ts';
 import { silentLogger } from '../../testHelpers/fakes.ts';
 import { timingOf } from '../../timing.ts';
 import type { MongoDatabaseConfig } from '../../types.d.ts';
+import { MongoDatabase } from './database.ts';
 import {
   createResizeModels,
-  MongoDatabase,
   MongoLockStore,
   MongoMediaStore,
   MongoTaskQueue,
@@ -332,15 +332,12 @@ describe('mongoParts', () => {
 });
 
 describe('MongoDatabase.fromConfig', () => {
-  const ctx = {
-    logger: silentLogger,
-    where: 'the config passed to createResizer()',
-  };
+  const where = 'the config passed to createResizer()';
 
   test('MongoDatabase.fromConfig gives media, locks and a task queue over the package models', async () => {
     const parts = MongoDatabase.fromConfig(
       { driver: 'mongo', connection, mediaModel: Media() },
-      ctx,
+      where,
     );
     assert.ok(parts.media instanceof MongoMediaStore);
     assert.equal(typeof parts.media.commit, 'function');
@@ -353,7 +350,7 @@ describe('MongoDatabase.fromConfig', () => {
     const timing: Record<string, { maxAttempts: number }> = {
       bulk: { maxAttempts: 9 },
     };
-    const tasks = parts.taskQueue?.({
+    const tasks = parts.taskQueue({
       queues: ['default', 'bulk'],
       getTiming: (queue) => timing[queue],
       logger: silentLogger,
@@ -417,7 +414,7 @@ describe('MongoDatabase.fromConfig', () => {
               connection: bad,
               mediaModel: Media(),
             } as MongoDatabaseConfig,
-            ctx,
+            where,
           ),
         invalid(
           'connection',
@@ -439,7 +436,7 @@ describe('MongoDatabase.fromConfig', () => {
         () =>
           MongoDatabase.fromConfig(
             { driver: 'mongo', connection, mediaModel: bad },
-            ctx,
+            where,
           ),
         invalid(
           'mediaModel',

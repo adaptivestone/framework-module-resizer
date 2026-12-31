@@ -1,32 +1,19 @@
-// The `queues` map of a config: every queue, by name. resolveQueueEntries checks what every entry
-// needs whatever its driver (an object with a driver name, valid timing); validateQueueDrivers
-// checks each entry's driver is registered and lets each driver check its own entries.
-import type {
-  QueueDriver,
-  QueueEntry,
-  QueueSection,
-} from '../contracts/drivers.ts';
+// The `queues` map of a config: every queue, by name, all on one driver ('database' or 'sqs'); and
+// the queue a Resizer's tasks go to. createResizer and the framework adapter read both the same way;
+// only how the messages name the config differs.
+
+import type { QueueEntry } from '../contracts/drivers.ts';
 import { ResizeConfigError, ResizeError } from '../errors.ts';
-import { fillTiming, LOCK_TTL_MOVES } from '../timing.ts';
-import type { QueueTimingOptions } from '../types.d.ts';
+import { invalidConfig, isRecord } from '../helpers/checks.ts';
+import { validateSqsTiming } from '../helpers/sqsTiming.ts';
+import { fillTiming } from '../timing.ts';
+import type {
+  QueueConfig,
+  QueueTimingOptions,
+  SqsQueueConfig,
+} from '../types.d.ts';
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const invalid = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_INVALID',
-  });
-
-const removed = (message: string): ResizeConfigError =>
-  new ResizeConfigError(`resize config: ${message}`, {
-    code: 'RESIZE_CONFIG_REMOVED_KEY',
-  });
-
-/**
- * The driver names a message offers: the registered ones in registry order (the built-in ones
- * first), as 'a', 'b' or 'c'.
- */
+/** The driver names a message offers, as 'a', 'b' or 'c'. */
 export const driverChoice = (names: readonly string[]): string => {
   const quoted = names.map((name) => `'${name}'`);
   return quoted.length > 1
@@ -34,22 +21,14 @@ export const driverChoice = (names: readonly string[]): string => {
     : (quoted[0] ?? 'a registered driver');
 };
 
-// The built-in queue drivers, which a message names when the drivers are not known yet.
-const BUILT_IN_QUEUE_DRIVERS = ['database', 'sqs'];
-
-const needsDriver = (
-  name: string,
-  where: string,
-  names: readonly string[],
-): ResizeConfigError =>
-  invalid(`\`queues.${name}\` in ${where} needs driver ${driverChoice(names)}`);
+const QUEUE_DRIVERS = ['database', 'sqs'];
 
 /**
  * The entries of the `queues` map `value`, in the map's order; `where` names the config in
  * messages. No map is no entries, and an entry set to undefined is not defined: the framework's
  * merge keeps the key of an environment file that removes a queue that way. Each entry needs an
- * object with a non-empty `driver` name (which names are registered is validateQueueDrivers'
- * question); its timing keys fill the defaults.
+ * object with the driver 'database' or 'sqs', the same for every entry; its timing keys fill the
+ * defaults.
  */
 export function resolveQueueEntries(
   value: unknown,
@@ -59,7 +38,7 @@ export function resolveQueueEntries(
     return [];
   }
   if (!isRecord(value)) {
-    throw invalid(
+    throw invalidConfig(
       `\`queues\` in ${where} must be an object of queue names, e.g. queues: { default: { driver: 'database' } }`,
     );
   }
@@ -69,32 +48,66 @@ export function resolveQueueEntries(
       continue;
     }
     if (name.trim().length === 0) {
-      throw invalid(
+      throw invalidConfig(
         `\`queues\` in ${where} has a blank queue name — name each queue, e.g. queues: { default: { driver: 'database' } }`,
       );
     }
-    // Checked before fillTiming, which rejects lockTtlMs too, but without naming the entry.
-    if (isRecord(entry) && Object.hasOwn(entry, 'lockTtlMs')) {
-      throw removed(
-        `\`queues.${name}.lockTtlMs\` in ${where} is no longer supported — set coordination in the same file instead: { gateTtlMs, cooldownMs } (${LOCK_TTL_MOVES})`,
+    if (!isRecord(entry) || !QUEUE_DRIVERS.includes(entry.driver as string)) {
+      throw invalidConfig(
+        `\`queues.${name}\` in ${where} needs driver ${driverChoice(QUEUE_DRIVERS)}`,
       );
     }
-    if (isRecord(entry) && Object.hasOwn(entry, 'queues')) {
-      throw removed(
-        `\`queues.${name}.queues\` in ${where} is no longer supported — give each SQS queue its own entry in \`queues\`, e.g. bulk: { driver: 'sqs', queueUrl: '…' }`,
-      );
-    }
-    if (
-      !isRecord(entry) ||
-      typeof entry.driver !== 'string' ||
-      entry.driver.trim().length === 0
-    ) {
-      throw needsDriver(name, where, BUILT_IN_QUEUE_DRIVERS);
-    }
-    const section = entry as unknown as QueueSection;
+    const section = entry as unknown as QueueConfig;
     entries.push({ name, section, timing: entryTiming(entry, name, where) });
   }
+  const [first] = entries;
+  const other = entries.find(
+    ({ section }) => section.driver !== first.section.driver,
+  );
+  if (other) {
+    throw invalidConfig(
+      `\`queues.${first.name}\` (driver '${first.section.driver}') and \`queues.${other.name}\` (driver '${other.section.driver}') in ${where} name two drivers — every queue of a process uses one driver`,
+    );
+  }
+  if (first?.section.driver === 'sqs') {
+    checkSqsEntries(entries, where);
+  }
   return entries;
+}
+
+/**
+ * Each SQS entry needs its own non-empty queueUrl, so one SQS queue never carries the tasks of two
+ * names (each name's worker would take the other's), and all have one region and one endpoint,
+ * since one client serves them.
+ */
+function checkSqsEntries(entries: readonly QueueEntry[], where: string): void {
+  const [first] = entries;
+  // A queue URL → the entry that uses it.
+  const urls = new Map<string, string>();
+  for (const { name, section, timing } of entries) {
+    validateSqsTiming(timing, name);
+    const sqs = section as Partial<SqsQueueConfig>;
+    const url = sqs.queueUrl;
+    if (typeof url !== 'string' || url.length === 0) {
+      throw invalidConfig(
+        `\`queues.${name}.queueUrl\` in ${where} is required for the 'sqs' driver`,
+      );
+    }
+    const other = urls.get(url);
+    if (other !== undefined) {
+      throw invalidConfig(
+        `\`queues.${other}\` and \`queues.${name}\` in ${where} have the same queueUrl ${url} — give each queue name its own SQS queue`,
+      );
+    }
+    urls.set(url, name);
+    for (const key of ['region', 'endpoint'] as const) {
+      if (sqs[key] !== (first.section as Partial<SqsQueueConfig>)[key]) {
+        throw invalidConfig(
+          `\`queues.${first.name}\` and \`queues.${name}\` in ${where} have different \`${key}\` values — every SQS queue of a process uses one ${key}: set the same value on each entry`,
+        );
+      }
+    }
+  }
 }
 
 /** An entry's timing; an invalid one keeps its code and names the entry. */
@@ -117,38 +130,70 @@ function entryTiming(
 }
 
 /**
- * Check each entry's driver is registered in `drivers` (RESIZE_CONFIG_INVALID naming the entry and
- * the registered names), then run each selected driver's `validate` once, on all its entries.
- * A `validate` in `validated` already ran on these entries (e.g. the framework adapter checks its
- * SQS entries itself) and is skipped. The skip is by function, not by name: a host driver
- * registered under a built-in name has its own `validate`, which always runs.
+ * The queue name a Resizer's tasks go to, or false for inline only: the `queueName` option, else
+ * its config's `queue`. With a task queue in code (`fromCode`), the name is not looked up in
+ * `queues`, and is 'default' when nothing sets it. Otherwise no name is 'default' when `queues` has
+ * entries, and inline only when it has none; a name it does not define is
+ * RESIZE_CONFIG_QUEUE_UNKNOWN.
  */
-export function validateQueueDrivers(
-  entries: readonly QueueEntry[],
-  drivers: Record<string, QueueDriver>,
+export function chooseQueue(opts: {
+  resizer: string; // the Resizer's name, for the message
+  where: string; // the Resizer's config as messages name it
+  queuesIn: string; // the config that defines `queues`, as the messages name it
+  option: string | undefined; // the `queueName` option
+  file: unknown; // the config's `queue`, unchecked
+  fromCode: boolean; // the task queue is given in code (or `tasks: false`)
+  names: () => readonly string[]; // the names `queues` defines, read only when needed
+}): string | false {
+  const { resizer, where, queuesIn, option, fromCode } = opts;
+  const file = checkedQueue(opts.file, where, queuesIn);
+  if (fromCode) {
+    return option ?? (file || 'default');
+  }
+  const name = option ?? file;
+  if (name === false) {
+    return false;
+  }
+  const names = opts.names();
+  if (name === undefined && names.length === 0) {
+    return false;
+  }
+  const queue = name ?? 'default';
+  if (!names.includes(queue)) {
+    const implied =
+      name === undefined
+        ? ` (the default when ${where} sets no \`queue\`)`
+        : '';
+    // The option wins over the config, so a name from it is fixed in the code.
+    const fix =
+      option === undefined
+        ? 'set `queue` to a defined name, or queue: false for inline only'
+        : 'set `queueName` to a defined name, or pass tasks: false for inline only';
+    throw new ResizeConfigError(
+      `resize config: Resizer '${resizer}' queues to '${queue}'${implied}, which \`queues\` in ${queuesIn} does not define — add queues.${queue}, ${fix}`,
+      { code: 'RESIZE_CONFIG_QUEUE_UNKNOWN' },
+    );
+  }
+  return queue;
+}
+
+/**
+ * The config's `queue` (in `where`): a queue name, false or undefined. Any other value is
+ * RESIZE_CONFIG_INVALID.
+ */
+export function checkedQueue(
+  value: unknown,
   where: string,
-  validated: ReadonlySet<QueueDriver['validate']>,
-): void {
-  const byDriver = new Map<string, QueueEntry[]>();
-  for (const entry of entries) {
-    const name = entry.section.driver;
-    if (!Object.hasOwn(drivers, name)) {
-      throw needsDriver(entry.name, where, Object.keys(drivers));
-    }
-    const group = byDriver.get(name);
-    if (group) {
-      group.push(entry);
-    } else {
-      byDriver.set(name, [entry]);
-    }
+  queuesIn: string,
+): string | false | undefined {
+  if (
+    value === undefined ||
+    value === false ||
+    (typeof value === 'string' && value.trim().length > 0)
+  ) {
+    return value;
   }
-  for (const [name, group] of byDriver) {
-    const driver = drivers[name];
-    if (
-      typeof driver.validate === 'function' &&
-      !validated.has(driver.validate)
-    ) {
-      driver.validate(group, { where });
-    }
-  }
+  throw invalidConfig(
+    `\`queue\` in ${where} must be a queue name (a key of \`queues\` in ${queuesIn}) or false for inline only`,
+  );
 }

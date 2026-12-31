@@ -45,7 +45,6 @@ const expected = [
   'createResizer',
   'getResizer',
   'hasOriginal',
-  'formatPictureUrls',
   'runWorker',
 ];
 for (const name of expected) {
@@ -63,7 +62,6 @@ for (const driver of [
   'MongoLockStore',
   'MongoTaskQueue',
   'mongoParts',
-  'MongoDatabase',
   'SqsTaskQueue',
   'S3Storage',
   'LocalFsStorage',
@@ -86,25 +84,27 @@ assert.equal(
 console.log('  ok  main entry: ' + expected.length + ' core exports, no driver leakage');
 console.log('  ok  Resizer has no runtime queue preparation API');
 
-// (b) optional AWS-backed subpaths must FAIL loudly (module-not-found naming the SDK).
+// (b) the AWS-backed subpaths load without their SDK: publicUrl needs none, and verify() and the
+// first call that sends something reject with RESIZE_PEER_MISSING naming the package.
+const { S3Storage } = await import(PKG + '/drivers/s3.js');
+const { SqsTaskQueue } = await import(PKG + '/drivers/sqs.js');
+const s3 = new S3Storage({ bucketPublic: 'cdn', region: 'eu-west-1' });
+const sqs = new SqsTaskQueue({ queueUrl: 'https://sqs.example/resize' });
+const ref = { bucket: 'cdn', key: 'a.webp' };
+assert.equal(s3.publicUrl(ref), 'https://cdn.s3.eu-west-1.amazonaws.com/a.webp');
 const optional = [
-  ['/drivers/sqs.js', '@aws-sdk/client-sqs'],
-  ['/drivers/s3.js', '@aws-sdk/client-s3'],
+  ['S3Storage verify()', () => s3.verify(), '@aws-sdk/client-s3'],
+  ['S3Storage download()', () => s3.download(ref), '@aws-sdk/client-s3'],
+  ['SqsTaskQueue verify()', () => sqs.verify(), '@aws-sdk/client-sqs'],
+  ['SqsTaskQueue claim()', () => sqs.claim('default', 1000), '@aws-sdk/client-sqs'],
 ];
-for (const [sub, sdk] of optional) {
-  let err = null;
-  try {
-    await import(PKG + sub);
-  } catch (e) {
-    err = e;
-  }
-  assert.ok(err, sub + ' should FAIL to import while its SDK is absent');
-  assert.equal(err.code, 'ERR_MODULE_NOT_FOUND', sub + ' wrong error code: ' + err.code);
-  assert.ok(
-    String(err.message).includes(sdk),
-    sub + ' error should name ' + sdk + ', got: ' + err.message,
-  );
-  console.log('  ok  ' + sub + ' fails loudly (missing ' + sdk + ')');
+for (const [what, call, sdk] of optional) {
+  await assert.rejects(call(), (err) => {
+    assert.equal(err.code, 'RESIZE_PEER_MISSING', what + ' wrong error code: ' + err.code);
+    assert.ok(err.message.includes(sdk), what + ' error should name ' + sdk + ', got: ' + err.message);
+    return true;
+  });
+  console.log('  ok  ' + what + ' names the missing ' + sdk);
 }
 
 // (c) always-safe subpaths import successfully.
@@ -113,7 +113,6 @@ const safe = [
   ['/drivers/mongo.js', 'MongoMediaStore'],
   ['/drivers/mongo.js', 'MongoLockStore'],
   ['/drivers/mongo.js', 'MongoTaskQueue'],
-  ['/drivers/mongo.js', 'MongoDatabase'],
   ['/drivers/mongo.js', 'createResizeModels'],
   ['/drivers/mongo.js', 'resizeMediaSchemaFragment'],
   ['/drivers/mongo.js', 'resizeMediaPaths'],
@@ -192,7 +191,7 @@ const resizer = new mod.Resizer({
   },
 });
 assert.equal(resizer.name, 'default');
-await resizer.ready();
+assert.deepEqual(resizer.read({ id: 'm1' }, []), []); // no ready() before a read
 const mongo = await import(PKG + '/drivers/mongo.js');
 const fs = await import(PKG + '/drivers/fs.js');
 const drivers = await import(PKG + '/drivers.js');
@@ -224,10 +223,9 @@ new mongo.MongoLockStore({
   },
 });
 assert.equal(typeof mongo.mongoParts, 'function');
-assert.equal(typeof mongo.MongoDatabase.fromConfig, 'function');
 assert.equal(typeof fs.LocalFsStorage.fromConfig, 'function');
 console.log('  ok  drivers/fs.js and drivers/mongo.js load without mongoose; custom drivers extend MediaStore and LockStore');
-// createResizer builds the local storage through its built-in driver, imported on first use.
+// createResizer builds the local storage through its built-in driver, on first use.
 const factory = await mod.createResizer(
   { storage: { driver: 'local', rootDir: './var/factory', publicBaseUrl: '/factory' } },
   { name: 'factory', media: new MemoryMedia(), logger: { info() {}, warn() {}, error() {} } },
@@ -293,8 +291,8 @@ const CHECK_TYPES = `import {
   type MediaInput, type ResizerConfig,
 } from '@adaptivestone/framework-module-resize';
 import {
-  type DriverRegistry, LockStore, type ResizeStorage, MediaStore, NoopMetrics,
-  type QueueConfig, type QueueDriver, type StorageDriver, type StorageRef, type TaskQueue,
+  type DriverRegistry, LockStore, type ResizeStorage, MediaStore,
+  type QueueConfig, type StorageDriver, type StorageRef, type TaskQueue,
 } from '@adaptivestone/framework-module-resize/drivers.js';
 import {
   defaultWorkerOptions,
@@ -308,13 +306,12 @@ import ResizeTaskModel from '@adaptivestone/framework-module-resize/framework/Re
 class ResizeTask extends ResizeTaskModel {}
 void ResizeTask;
 
-// The scaffolded config with its worker switched on must stay a complete config.
+// The scaffolded config must stay a complete config.
 const hostConfig = {
   mediaModelName: 'File',
   storage: { driver: 'local', rootDir: './var/media', publicBaseUrl: '/media' },
   queue: 'default',
   queues: { default: { driver: 'database' } },
-  worker: { ...defaultWorkerOptions, enabled: true },
 } satisfies FrameworkResizeConfig;
 // A second Resizer's own file: its queue is a name defined in resize.ts.
 const listingsConfig = {
@@ -332,11 +329,11 @@ const productionConfig = {
 // A resize.ts with only the process-wide sections (no default Resizer).
 const processOnlyConfig = {
   queues: { bulk: { driver: 'database' } },
-  worker: { ...defaultWorkerOptions, enabled: true },
+  worker: { ...defaultWorkerOptions, sharpConcurrency: 2 },
 } satisfies Partial<FrameworkResizeConfig>;
-// An environment file that only switches the worker on: the other keys take their defaults.
+// An environment file with one worker key: the other keys take their defaults.
 const workerOnlyConfig = {
-  worker: { enabled: true },
+  worker: { stopGraceMs: 5000 },
 } satisfies Partial<FrameworkResizeConfig>;
 const bulkQueue: QueueConfig = { driver: 'database', leaseMs: 120_000 };
 // The scaffolded construction site (never called here: it would register a Resizer).
@@ -450,6 +447,13 @@ const factoryConfig = {
   queues: { default: { driver: 'database' } },
 } satisfies ResizerConfig;
 const factoryOptions: CreateResizerOptions = { name: 'factory', media: plainMedia };
+// A storage in code is an object or a synchronous function, called on first use.
+const lazyStorage = (storage: ResizeStorage) => [
+  createResizer({}, { storage: () => storage, media: plainMedia }),
+  new FrameworkResizer({ storage: () => storage }),
+  // @ts-expect-error a part is built synchronously: no promise
+  new FrameworkResizer({ name: 'slow', storage: async () => storage }),
+];
 const viaFactory = (): Promise<Resizer> => createResizer(factoryConfig, factoryOptions);
 // Host drivers registered by name: their sections type-check through the registry generics.
 interface MemoryStorageSection { driver: 'memory'; prefix: string }
@@ -460,15 +464,8 @@ const memoryStorageDriver: StorageDriver<MemoryStorageSection> = {
     publicUrl: () => section.prefix,
   }),
 };
-interface RedisQueueSection { driver: 'redis'; url: string }
-const redisQueueDriver: QueueDriver<RedisQueueSection> = {
-  fromConfig: () => {
-    throw new Error('never built here');
-  },
-};
 const hostDrivers = {
   storage: { memory: memoryStorageDriver },
-  queue: { redis: redisQueueDriver },
 } satisfies DriverRegistry;
 const viaHostDrivers = (): Promise<Resizer> =>
   createResizer(
@@ -476,12 +473,16 @@ const viaHostDrivers = (): Promise<Resizer> =>
       storage: { driver: 'memory', prefix: '/m' },
       queues: {
         default: { driver: 'database' },
-        bulk: { driver: 'redis', url: 'redis://r' },
-        // A custom queue's entry takes the timing keys the core reads from every entry.
-        timed: { driver: 'redis', url: 'redis://r', maxAttempts: 3 },
+        timed: { driver: 'database', maxAttempts: 3 },
       },
     },
     { drivers: hostDrivers, media: plainMedia },
+  );
+const otherQueueDriver = (): Promise<Resizer> =>
+  createResizer(
+    // @ts-expect-error a queues entry has driver 'database' or 'sqs'
+    { queues: { bulk: { driver: 'redis', url: 'redis://r' } } },
+    { media: plainMedia },
   );
 const missingPrefix = (): Promise<Resizer> =>
   // @ts-expect-error a registered storage section keeps its own required keys
@@ -499,15 +500,13 @@ const core = () =>
 // Removing a media's previews of one pipeline resolves with the storage refs for the host to delete.
 const invalidateOpts: InvalidateOpts = { mediaId:'m1', pipeline: 'watermark' };
 const invalidated = (): Promise<StorageRef[]> => core().invalidate(invalidateOpts);
-// NoopMetrics takes the ResizeMetrics arguments, and still takes none.
-new NoopMetrics().count();
-new NoopMetrics().timing();
-new NoopMetrics().count('resize.read', 1, { outcome: 'ready' });
 void [
   media,
   core,
   viaFactory,
+  lazyStorage,
   viaHostDrivers,
+  otherQueueDriver,
   missingPrefix,
   unregistered,
   invalidated,
@@ -527,18 +526,15 @@ type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends
   (<T>() => T extends B ? 1 : 2) ? true : false;
 type ResizerHasPrepareQueue = 'prepareQueue' extends keyof Resizer ? true : false;
-type QueueHasPrepare = 'prepare' extends keyof TaskQueue ? true : false;
 type LockHasPrepare = 'prepare' extends keyof LockStore ? true : false;
 type MediaHasPrepare = 'prepare' extends keyof MediaStore ? true : false;
 
 const resizerHasPrepareQueue: Equal<ResizerHasPrepareQueue, false> = true;
-const queueHasPrepare: Equal<QueueHasPrepare, false> = true;
 const lockHasPrepare: Equal<LockHasPrepare, false> = true;
 const mediaHasPrepare: Equal<MediaHasPrepare, false> = true;
 
 void [
   resizerHasPrepareQueue,
-  queueHasPrepare,
   lockHasPrepare,
   mediaHasPrepare,
 ];
@@ -671,9 +667,9 @@ try {
     '  ok  installed declarations type-check without runtime preparation APIs',
   );
 
-  // (a) main entry imports + exposes the core exports, (b) optional subpaths fail loudly
-  // without their SDKs, (c) the always-safe subpaths import. Runs INSIDE the consumer so
-  // module resolution is the consumer's, exercising the real published resolution.
+  // (a) main entry imports + exposes the core exports, (b) the AWS subpaths load without their
+  // SDKs and name the package at first use, (c) the always-safe subpaths import. Runs INSIDE the
+  // consumer so module resolution is the consumer's, exercising the real published resolution.
   writeFileSync(join(consumer, 'checkCore.mjs'), CHECK_CORE);
   console.log(
     '→ Verifying the installed package (core surface, AWS SDKs absent)',

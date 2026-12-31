@@ -17,13 +17,6 @@ const TIMING_KEYS = [
   'enqueueTimeoutMs',
 ] as const;
 
-/**
- * Where each old lock TTL went: the Resizer's coordination. The framework adapter repeats it in its
- * own message for a config file.
- */
-export const LOCK_TTL_MOVES =
-  'lockTtlMs.failed → cooldownMs, lockTtlMs.dispatch → gateTtlMs; drop lockTtlMs.worker';
-
 /** Complete queue timing: every key set. */
 export type QueueTiming = QueueTimingOptions;
 
@@ -32,18 +25,11 @@ const timings = new WeakMap<TaskQueue, Map<string, QueueTiming>>();
 
 /**
  * Complete queue timing: the timing keys set in `own` over the defaults (other keys are ignored),
- * validated. Throws ResizeConfigError for invalid timing, and for `lockTtlMs`, which moved to the
- * Resizer's coordination: ignoring it would drop a host's cooldown without a word.
+ * validated. Throws ResizeConfigError for invalid timing.
  */
 export function fillTiming(
   own: Partial<QueueTimingOptions> | Record<string, unknown>,
 ): QueueTiming {
-  if (Object.hasOwn(own, 'lockTtlMs')) {
-    throw new ResizeConfigError(
-      `resize queue options: \`lockTtlMs\` is no longer supported — pass coordination: { gateTtlMs, cooldownMs } to the Resizer (${LOCK_TTL_MOVES})`,
-      { code: 'RESIZE_CONFIG_REMOVED_KEY' },
-    );
-  }
   const timing: Record<string, unknown> = { ...defaultQueueOptions };
   for (const key of TIMING_KEYS) {
     const value = (own as Record<string, unknown>)[key];

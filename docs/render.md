@@ -1,57 +1,54 @@
-# Rendering profiles
+# Rendering
 
-```ts
-const profiles = {
-  card: { mode: 'cover', width: 360, height: 270 },
-  gallery: { mode: 'inside', width: 1200, height: 800 },
-  column: { mode: 'inside', width: 620 },
-  strip: { mode: 'inside', height: 400 },
-} as const;
+How a preview gets its size, and what it costs in memory.
+
+## Sizes
+
+| Profile | 600×800 photo |
+|---|---|
+| `{ mode: 'cover', width: 360, height: 270 }` | 360×270, top and bottom cropped |
+| `{ mode: 'inside', width: 360, height: 270 }` | 203×270, the whole image, no background added |
+| `{ mode: 'inside', width: 300 }` | 300×400 |
+
+- Without `upscale: true` a preview is never larger than its source. A 100×80 source in a 300×300 `cover` box gives 80×80.
+- Both sides stay within `limits.resultDimension`.
+- All profiles of a pipeline share one decoded raster, sized for the largest of them. A small preview is the same whether it is made alone or with the others. The price: next to an 1800-pixel gallery, a 360×270 card of a 4000×3000 photo is made from an 1800×1350 raster. Put very large profiles on their own pipeline to avoid this.
+- A new or changed profile does not remake the previews of the others. To remake them all, call `invalidate()` or change the pipeline's `version`.
+
+## SVG
+
+- An SVG is measured and drawn in a separate process, which takes about 0.15 seconds to start. It is stopped after `limits.processingTimeoutSeconds`. At most four such processes run at once, and other SVG files wait.
+- It is drawn at its own size or larger. Profiles that enlarge it use a second, larger drawing.
+- Sizes in `mm`, `in` and `pt` count at 72 dpi.
+- An SVG without a `viewBox` and without a full size cannot be enlarged: the drawing stays small in a corner. Add a `viewBox`.
+
+## Animation
+
+- `animated: true` keeps the frames of GIF and WebP previews of a GIF or WebP source, on pipelines without steps. All other previews show the first frame.
+- An animated preview has at most `limits.animationFrames` frames, and fewer when all frames together would be over `limits.sourcePixels`.
+- An animation with an EXIF orientation gives still previews.
+- A TIFF with several pages gives a preview of its first page.
+
+## Memory
+
+A preview needs memory for raw pixels, at 4 bytes per pixel:
+
+```text
+4 bytes × frames × (pixels of the decoded source + pixels of the preview)
 ```
 
-Use `cover` for a centre crop that fills the frame and `inside` to preserve the
-whole image within one or both bounds. A 360×270 card cut from a 600×800 portrait
-fills the frame. A 360×270 `inside` preview keeps the entire portrait at 203×270
-without adding a background. Both sides respect `limits.resultDimension`, including
-the calculated side of a one-bound profile.
+Example: a 160×160 animated preview of a 1000×1000 GIF with 48 frames needs 4 × 48 × (1,000,000 + 25,600), about 197 MB.
 
-Enlargement is opt-in. With the default `upscale: false`, a 100×80 source in a
-300×300 cover box produces 80×80. Sharpening defaults to on for resized `cover`
-images and off for all `inside` images. See the [0.7 migration](../UPGRADING.md#from-061-to-070)
-before changing a one-sided profile.
+The decoded source is:
 
-With SVG `beforeSteps`, the decoder chooses one density for the pipeline's entire
-configured catalog, subject to renderer and pixel limits. Requesting a subset or
-finding some previews cached leaves the step's input unchanged. Only missing requested
-outputs are encoded. A large upscaled profile can increase the work for smaller ones.
-Give it a separate pipeline if needed. Bump the pipeline version when changing its
-largest scale if existing previews should reflect that change.
+- full size, for an animation, and for every source on a pipeline with `beforeSteps`;
+- its own size or larger, for an SVG;
+- near the size of the largest profile of the pipeline, for any other image.
 
-Use `meta.scale` for source coordinates and `steps` for effects in output pixels.
-After a size-changing `beforeStep`, the renderer plans the output in natural source units.
-For example, cropping a 100×100 SVG to its left half gives a natural size of 50×100
-even when the shared raster was 400×400. Enlargement remains opt-in.
+A preview that has exactly the size of the decoded source, and is not sharpened, uses the same pixels: count them once.
 
-Each animated size has its own frame count, bounded by the source's frames,
-`limits.animationFrames`, and the pixel budget at the larger of source and output
-frame size. Asking for another, larger preview cannot shorten a smaller preview.
-The decoder reads the maximum required count within its source budget; each output
-stack and its delays are truncated to that size's independent limit. Multi-page
-TIFFs are documents, not animations, and render their first page by default.
-Animation limits also participate in the recipe for formats advertised by a custom
-engine's `animatedFormats` when animation is enabled.
+Pipeline steps need copies: `beforeSteps` count the decoded source twice, and `steps` add two copies of the preview. Memory that a step allocates itself is not counted.
 
-The render scheduler also bounds the sum of concurrent raw pixel work using
-`min(limits.sourcePixels, limits.inputPixels)`, conservatively reserving three
-output stacks when variant steps need their own input and result. An output that
-exceeds this scheduling budget runs alone. The decoded source has a separate
-source budget. This bounds raw raster work, not native encoder allocations or
-arbitrary allocations inside application steps; size worker memory accordingly.
+**`limits.previewMemoryBytes`** refuses a preview that needs more than the limit, before it is decoded where possible. That preview fails with `RESIZE_SOURCE_TOO_LARGE` and is not tried again. The other previews of the task are still made. The other profiles do not count here: a preview that does not fit beside them gets a decode of its own size. So a 1600×1200 `inside` preview of a photo needs 4 × 1,920,000 bytes (7.7 MB), and a `cover` preview of that size about twice as much, because it is sharpened. On a pipeline with `beforeSteps` the other profiles do count: all its previews are made from one raster, as large as the largest of them needs.
 
-`verify()` gives custom image engines the selected `formats`, `encode`, and
-`limits` settings. Existing hooks that ignore arguments still work. Sharp probes
-each encoder selected by a profile with a tiny raster, so invalid codec options
-(such as JPEG quality 101 or HEIC without compression) fail at startup as
-`ResizeConfigError` rather than consuming retries for every media record. The
-probe makes no storage request and does not execute pipeline steps. Every format
-used by a profile must be included in startup verification.
+The limit does not cover the encoder. For a 4000-pixel photo with a prediction of 43 MB, we measured up to 160 MB for JPEG and WebP and 440 MB for AVIF. Add this, the bytes of the original, and everything that runs at the same time.

@@ -4,6 +4,7 @@
 // recipes are versioned: 0.6 deliberately makes older renderings stale with geometry/frame policy
 // markers. Ordering object keys recursively is part of the recipe too.
 import { createHash } from 'node:crypto';
+import { ANIMATED_FORMATS } from './helpers/imageFormat.ts';
 import type { ProfileGeometry, ResizeConfig, StorageRef } from './types.d.ts';
 
 /**
@@ -16,12 +17,6 @@ export function locatorJson(ref: StorageRef): StorageRef | undefined {
   const json = JSON.stringify({ storageRef: ref });
   return (JSON.parse(json) as { storageRef?: StorageRef }).storageRef;
 }
-
-// The formats whose rows sign `config.animated`, `limits.animationFrames` and the pixel budget. A
-// deliberate frozen copy of what `SharpEngine.animatedFormats` holds, not an import of it: this list
-// is part of the recipe. Profiles can also opt in a custom engine's animated output without
-// changing the recipes of that format's still outputs or of the built-in engine.
-const ANIMATED_FORMATS: readonly string[] = Object.freeze(['gif', 'webp']);
 
 /** The first 16 hex digits of the SHA-256 of `text`. */
 export function shortHash(text: string): string {
@@ -70,7 +65,6 @@ interface SignatureInput {
   format: string;
   mode: ProfileGeometry['mode'];
   version?: string;
-  animated?: boolean;
 }
 
 /**
@@ -99,28 +93,27 @@ export function encodeSignature(
         ? config.encode.flatten.background
         : null,
       resultDimension: config.limits.resultDimension,
-      animated:
-        ANIMATED_FORMATS.includes(format) || row.animated
-          ? {
-              animated: config.animated,
-              // 0.6 budgets frames per output. An older row may be a still
-              // solely because a larger sibling shared the decode.
-              ...(config.animated ? { framePolicy: 'per-size' } : {}),
-              animationFrames: config.limits.animationFrames,
-              // The budget that also caps the frames rendered, at the larger of the source's and
-              // the preview's size (framesToDecode in src/plan.ts).
-              pixelBudget: Math.min(
-                config.limits.sourcePixels,
-                config.limits.inputPixels,
-              ),
-            }
-          : null,
+      animated: ANIMATED_FORMATS.includes(format)
+        ? {
+            animated: config.animated,
+            // 0.6 budgets frames per output. An older row may be a still
+            // solely because a larger sibling shared the decode.
+            ...(config.animated ? { framePolicy: 'per-size' } : {}),
+            animationFrames: config.limits.animationFrames,
+            // The budget that also caps the frames rendered, at the larger of the source's and
+            // the preview's size (framesToDecode in src/plan.ts).
+            pixelBudget: Math.min(
+              config.limits.sourcePixels,
+              config.limits.inputPixels,
+            ),
+          }
+        : null,
       version: version ?? null,
     }),
   );
 }
 
-/** Compatibility for stale delivery permits a change in encoder quality alone. */
+/** Every setting but the encoder's quality, for `profileStamp`, which every recipe signs. */
 export function qualityIndependentSignature(
   config: ResizeConfig,
   row: SignatureInput,
