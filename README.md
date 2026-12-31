@@ -202,7 +202,7 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
 
-**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. List `'svg'` only when you trust the people whose files you take: your process measures each SVG, and a hostile file of a few KB can block the process for minutes.
+**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. List `'svg'` only when you trust the people whose files you take: your process measures each SVG, and a hostile file of a few KB can block the process for minutes, or crash it.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -350,7 +350,7 @@ The image settings. All are optional. An unknown key is refused, except inside `
 | `limits.resultDimension` | `5000` | Longest side of a preview |
 | `limits.animationFrames` | `64` | Frames kept of an animation |
 | `limits.previewMemoryBytes` | not set | Refuse a preview that needs more memory for raw pixels, see [Memory](./docs/render.md#memory) |
-| `limits.processingTimeoutSeconds` | `30`, at most `3600` | Time for one decode, resize or encode. An AVIF encode is not interrupted |
+| `limits.processingTimeoutSeconds` | `30`, at most `3600` | Time for one decode, resize or encode. An encode to AVIF, or to PNG with `palette: true`, is not interrupted |
 | `limits.failOn` | `'error'` | How strict decoding is: `'none'`, `'truncated'`, `'error'` or `'warning'` (strictest) |
 | `concurrency` | `4` | Previews made in parallel per task. Keep `concurrency` × `worker.sharpConcurrency` near the number of CPU cores |
 | `cleanup` | `false` | Record replaced preview files for deletion, see [Deleting files](#deleting-files) |
@@ -528,13 +528,13 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_ORIGINAL_EMPTY` | `false` | The file has no bytes → refuse it |
 | `RESIZE_ORIGINAL_FORMAT_DISABLED` | `false` | The format is not in `upload.formats` or `accept.formats` → allow it, or refuse the file. Without `'svg'` in the list, any markup or gzip file gets this code |
 | `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED` | `false` | Sharp does not read this format → refuse the file, or convert it before the upload |
-| `RESIZE_ORIGINAL_INSPECT_FAILED` | `true` | The file could not be read, and it is not clear that it is damaged (a timeout, for example) → retry once, then refuse it |
+| `RESIZE_ORIGINAL_INSPECT_FAILED` | `true` | The file could not be read, and it is not clear that it is damaged → retry once, then refuse it |
 | `RESIZE_ORIGINAL_INVALID` | `false` | The file is not a valid image → refuse it |
 | `RESIZE_ORIGINAL_METADATA_MISSING` | `false` | The image has no width or height → refuse it |
 | `RESIZE_ORIGINAL_STORAGE_REF_INVALID` | `true` | The storage driver returned no ref → fix `upload()`. From `adoptOriginal()` it is `false`: `storageRef` is missing or not plain data → pass a plain object |
 | `RESIZE_ORIGINAL_SVG_PUBLIC` | `false` | A public SVG → use `visibility: 'private'` |
 | `RESIZE_ORIGINAL_TOO_LARGE` | `false` | The file is over `maxBytes`, `upload.maxBytes` or `limits.sourceBytes` → refuse it, or raise the limit in the message |
-| `RESIZE_ORIGINAL_TOO_MANY_PIXELS` | `false` | The image is over `limits.sourcePixels` or `limits.inputPixels` → refuse it, or raise the limit |
+| `RESIZE_ORIGINAL_TOO_MANY_PIXELS` | `false` | The image is over `limits.sourcePixels` or `limits.inputPixels` → refuse it, or raise the limit. Or it is a WebP of more than 10,000 frames → refuse it |
 | `RESIZE_ORIGINAL_TOO_SMALL` | `false` | The image is under `accept.minWidth` or `accept.minHeight` → refuse it |
 | `RESIZE_ORIGINAL_UPLOAD_FAILED` | `true` | The storage refused or failed the upload → read `cause.code`. It is `false` when the cause is `false` |
 | `RESIZE_ORIGINAL_VERIFY_FAILED` | `true` | The decode check failed, and it is not clear that the file is damaged → retry once, then refuse it |

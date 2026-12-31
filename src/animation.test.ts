@@ -101,3 +101,22 @@ test('a change of the frame and pixel limits makes animated previews again, and 
     ['missing', 'ready'],
   );
 });
+
+test('an animation with the highest loop count and frame time of a GIF gets its preview', async () => {
+  const body = await animation();
+  // Both are 16 bits. libvips counts one play more than the file, and a time in milliseconds.
+  body.writeUInt16LE(65_535, body.indexOf('NETSCAPE2.0') + 13);
+  body.writeUInt16LE(65_535, body.indexOf(Buffer.from([0x21, 0xf9, 4])) + 4);
+  const world = await profileWorld({
+    body,
+    profiles: { a: { mode: 'inside', width: 2 } },
+    config: { animated: true },
+  });
+  const { results } = await world.images.ensure('m', 'a', { mode: 'inline' });
+  const [preview] = createdRows(results);
+  assert.ok(preview, JSON.stringify(results));
+  const file = world.files.get(refKey(preview.storageRef));
+  const { loop, delay } = await sharp(file).metadata();
+  assert.equal(loop, 65_535);
+  assert.deepEqual(delay?.slice(0, 2), [65_535, 100]);
+});

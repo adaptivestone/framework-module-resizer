@@ -1,6 +1,7 @@
 // Reads originals: every image format that the installed Sharp (libvips) reads from a buffer, and SVG
 // through svg.ts. A Sharp call cannot be cancelled, so nothing here watches the abort signal:
-// `limits.processingTimeoutSeconds` bounds every call instead.
+// `limits.processingTimeoutSeconds` bounds each decode instead. Sharp has no time limit for reading a
+// header.
 import sharp, { type Metadata } from 'sharp';
 import type {
   DecodeBox,
@@ -10,7 +11,7 @@ import type {
 } from '../contracts/decoder.ts';
 import { rawOutput } from '../engines/sharpRaster.ts';
 import { ResizeMediaError } from '../errors.ts';
-import { isAvifBuffer } from '../helpers/imageFormat.ts';
+import { isAvifBuffer, webpFrames } from '../helpers/imageFormat.ts';
 import { sharpDecodeError } from '../helpers/sharpError.ts';
 import type { ResizeLimits } from '../types.d.ts';
 import { inspectSvg, renderSvg, svgDrawingSize } from './svg.ts';
@@ -24,22 +25,36 @@ function sharpInputFormats(): string[] {
   return formats.includes('heif') ? [...formats, 'avif'] : formats;
 }
 
+// To read a header, libvips looks each frame of a WebP up from the first one. The time grows with the
+// square of their number: 80,000 frames, a file of 4 MB, take 46 seconds.
+const WEBP_FRAMES = 10_000;
+
+/** The highest loop count and frame time, in milliseconds, that Sharp writes. A file can hold more. */
+const TIMING_MAX = 65_535;
+
 export class SharpDecoder {
   readonly formats: readonly string[] = Object.freeze(sharpInputFormats());
 
   /** Measures the bytes from their header, whatever format they are said to have. */
   async inspect(bytes: Buffer, limits: ResizeLimits): Promise<SourceInfo> {
+    const frames = webpFrames(bytes);
+    if (frames > WEBP_FRAMES) {
+      throw new ResizeMediaError(
+        `resize: a WebP of ${frames} frames is over the limit of ${WEBP_FRAMES}`,
+        { code: 'RESIZE_SOURCE_TOO_LARGE', retryable: false },
+      );
+    }
     // Damage and the pixel limit become the module's errors; any other Sharp error (bytes it cannot
-    // read, the timeout) is rethrown as it is. It runs at Sharp's default level, whatever
+    // read) is rethrown as it is. It runs at Sharp's default level, whatever
     // limits.failOn says, so its error does not name that setting, and a header that level refuses
     // fails at every limits.failOn, also at 'none'.
     // The first frame only: the input limit applies to one frame, and the header still reports the
     // page count and timing. How many frames are decoded is bounded at render, by the plan.
     let meta: Metadata;
     try {
-      meta = await sharp(bytes, { limitInputPixels: limits.inputPixels })
-        .timeout({ seconds: limits.processingTimeoutSeconds })
-        .metadata();
+      meta = await sharp(bytes, {
+        limitInputPixels: limits.inputPixels,
+      }).metadata();
     } catch (err) {
       throw sharpDecodeError(err, { inputPixels: limits.inputPixels });
     }
@@ -105,7 +120,6 @@ export class SharpDecoder {
     }
     // Never ask for more frames than the source has: a still image yields one.
     const frames = Math.max(1, Math.min(opts.frames, source.pages ?? 1));
-    const timeout = { seconds: limits.processingTimeoutSeconds };
     try {
       let img = sharp(bytes, {
         failOn: limits.failOn,
@@ -124,7 +138,7 @@ export class SharpDecoder {
             withoutEnlargement: true,
           })
           .toColorspace('srgb')
-          .timeout(timeout),
+          .timeout({ seconds: limits.processingTimeoutSeconds }),
       );
       // Raw pixels carry no animation timing: read it from the header for the encoder, over the
       // frames decoded, never the whole stack.
@@ -133,18 +147,18 @@ export class SharpDecoder {
           ? sharp(bytes, {
               limitInputPixels: limits.inputPixels,
               pages: frames,
-            })
-              .timeout(timeout)
-              .metadata()
+            }).metadata()
           : undefined;
       const [{ raster }, meta] = await Promise.all([rendering, timing]);
       const { info } = raster;
       if (info.frames !== undefined) {
         if (meta?.delay !== undefined) {
-          info.delay = meta.delay.slice(0, info.frames);
+          info.delay = meta.delay
+            .slice(0, info.frames)
+            .map((ms) => Math.min(ms, TIMING_MAX));
         }
         if (meta?.loop !== undefined) {
-          info.loop = meta.loop;
+          info.loop = Math.min(meta.loop, TIMING_MAX);
         }
       }
       return raster;

@@ -14,6 +14,23 @@ export function isAvifBuffer(body: Buffer): boolean {
   return brands.includes('avif') || brands.includes('avis');
 }
 
+const ANMF = Buffer.from('ANMF').readUInt32LE();
+
+/** The number of frames in an animated WebP, from its chunk headers; 0 for any other file. */
+export function webpFrames(body: Buffer): number {
+  let frames = 0;
+  if (body.toString('latin1', 8, 12) === 'WEBP') {
+    for (let at = 12; at + 8 <= body.length; ) {
+      if (body.readUInt32LE(at) === ANMF) {
+        frames++;
+      }
+      const size = body.readUInt32LE(at + 4);
+      at += 8 + size + (size % 2);
+    }
+  }
+  return frames;
+}
+
 /**
  * True for any bytes that Sharp could read as an SVG: markup (a `<` after a byte order mark and white
  * space), or gzip, which it unpacks. Many such files are no SVG, and no raster image is one of them.

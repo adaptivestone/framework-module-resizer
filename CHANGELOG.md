@@ -119,6 +119,10 @@ never published: its changes are part of this release.
 - A task whose original was removed completes. Before it was dead, and the next original of that
   document waited 10 minutes for its previews.
 - With the database queue, previews that join a waiting task get all its attempts.
+- A GIF or WebP with the highest loop count, or with a frame shown for more than 65 seconds, gets its
+  animated preview. Before, the task failed on every attempt.
+- A WebP of more than 10,000 frames is refused. Before, a file of 4 MB kept a thread busy for 46
+  seconds, and no time limit stopped it.
 - The process that draws an SVG ends itself after its time limit, also when its worker was killed.
 - A hook set to `undefined` is ignored. Before, every event logged an error.
 

@@ -59,7 +59,6 @@ export async function inspectSvg(
     meta.width,
     meta.height,
     limits.inputPixels,
-    limits.processingTimeoutSeconds,
   );
   svgDrawingSize(natural, natural, limits);
   return {

@@ -186,6 +186,25 @@ test('inspect applies limits.inputPixels', async () => {
   );
 });
 
+test('a WebP of more than 10,000 frames is refused before libvips looks at them', async () => {
+  const webp = await sharp(animatedGif, { animated: true }).webp().toBuffer();
+  const head = webp.subarray(0, webp.indexOf('ANMF'));
+  const frame = webp.subarray(webp.lastIndexOf('ANMF'));
+  const withFrames = (count: number) => {
+    const body = Buffer.concat([head, ...Array(count).fill(frame)]);
+    body.writeUInt32LE(body.length - 8, 4);
+    return body;
+  };
+  const decoder = new SharpDecoder();
+  const { pages } = await decoder.inspect(withFrames(10_000), limits);
+  assert.equal(pages, 10_000);
+  await assert.rejects(decoder.inspect(withFrames(10_001), limits), {
+    code: 'RESIZE_SOURCE_TOO_LARGE',
+    retryable: false,
+    message: 'resize: a WebP of 10001 frames is over the limit of 10000',
+  });
+});
+
 test('render decodes upright at the box as 8-bit sRGB', async () => {
   const decoder = new SharpDecoder();
   const wide = await decoder.render(

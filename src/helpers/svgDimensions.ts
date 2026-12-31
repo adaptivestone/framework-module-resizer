@@ -15,7 +15,6 @@ export async function svgNaturalSize(
   roundedW: number,
   roundedH: number,
   inputPixels: number,
-  timeoutSeconds: number,
 ): Promise<{ width: number; height: number }> {
   const [w, h] = [roundedW + 2, roundedH + 2];
   const density = Math.max(
@@ -36,9 +35,10 @@ export async function svgNaturalSize(
   );
   // No pixel limit: a side in mm, in or pt can pass it here, and a header allocates no pixels.
   // The caller has checked the size at 72 dpi.
-  const meta = await sharp(svg, { density, limitInputPixels: false })
-    .timeout({ seconds: timeoutSeconds })
-    .metadata();
+  const meta = await sharp(svg, {
+    density,
+    limitInputPixels: false,
+  }).metadata();
   const scale = density / 72;
   const side = (scaled: number | undefined, rounded: number) => {
     if (scaled === undefined) {
