@@ -1090,6 +1090,7 @@ describe('adoptOriginal', () => {
   test('the record holds the ref as JSON, which the driver is given too; a later change to the given object reaches nothing', async () => {
     const seen: unknown[] = [];
     const { uploader } = world({
+      config: { upload: { formats: ['svg'] } },
       storage: {
         download: async (ref) => {
           seen.push(ref);
@@ -1133,6 +1134,7 @@ describe('adoptOriginal', () => {
   test('a public SVG object is refused', async () => {
     await assert.rejects(
       world({
+        config: { upload: { formats: ['svg'] } },
         storage: { download: async () => smallSvg },
       }).uploader.adopt({ storageRef }),
       refusal({
@@ -1288,16 +1290,15 @@ describe('adoptOriginal', () => {
   });
 
   test('on LocalFsStorage what an upload stored, or a file already there, is adopted in place; its visibility says what is public', async (t) => {
-    const { rootDir, privateDir, uploader } = await localFs(t);
+    const { rootDir, privateDir, uploader: make } = await localFs(t);
+    const uploader = () => make({ upload: { formats: ['png', 'svg'] } });
     for (const [body, visibility] of [
       [png, 'private'],
       [png, 'public'],
       [smallSvg, 'private'],
     ] as const) {
       const namespace = 'avatars';
-      const stored = await uploader({
-        upload: { formats: ['png', 'svg'] },
-      }).upload({ body, visibility, namespace });
+      const stored = await uploader().upload({ body, visibility, namespace });
       const { path } = stored.storageRef as { path: string };
       assert.deepEqual(stored.storageRef, { path, visibility, namespace });
       const adopted = await uploader().adopt(stored);
@@ -1342,7 +1343,7 @@ test('an upload is counted as stored, with its bytes, or as rejected; an adoptio
   );
 });
 
-test('markup and gzip are refused before the decoder reads them, unless this upload accepts SVG', async (t) => {
+test('markup and gzip are refused before the decoder reads them, unless SVG is accepted', async (t) => {
   const inspect = t.mock.method(SharpDecoder.prototype, 'inspect');
   const bodies = {
     'an SVG': smallSvg,
@@ -1355,23 +1356,41 @@ test('markup and gzip are refused before the decoder reads them, unless this upl
     compressed: gzipSync(smallSvg),
     'a web page': text,
   };
-  const { uploader } = world();
-  const { uploader: withSvg } = world({
+  const { uploader, files } = world();
+  const { uploader: withSvg, files: filesWithSvg } = world({
     config: { upload: { formats: ['png', 'svg'] } },
   });
+  const storageRef = { key: 'k' };
+  const refused = (call: string, list: string, what: string) =>
+    refusal(
+      {
+        code: 'RESIZE_ORIGINAL_FORMAT_DISABLED',
+        message: `resize ${call}: format svg is not in ${list}.formats, so markup and gzip are refused unread`,
+      },
+      what,
+    );
   for (const [what, body] of Object.entries(bodies)) {
-    const code = 'RESIZE_ORIGINAL_FORMAT_DISABLED';
+    files.set('k', body);
     await assert.rejects(
       uploader.upload({ body }),
-      refusal({ code, message: /svg.* upload\.formats/ }, what),
+      refused('uploadOriginal', 'upload', what),
     );
     await assert.rejects(
       withSvg.upload({ body, accept: { formats: ['png'] } }),
-      refusal({ code, message: /svg.* accept\.formats/ }, what),
+      refused('uploadOriginal', 'accept', what),
+    );
+    await assert.rejects(
+      uploader.adopt({ storageRef }),
+      refused('adoptOriginal', 'upload', what),
     );
   }
   assert.equal(inspect.mock.callCount(), 0);
   assert.equal((await withSvg.upload({ body: smallSvg })).format, 'svg');
+  filesWithSvg.set('k', smallSvg);
+  const adopted = withSvg.adopt({
+    storageRef: { ...storageRef, visibility: 'private' },
+  });
+  assert.equal((await adopted).format, 'svg');
 });
 
 test('the default settings refuse a cut file and an SVG', async () => {

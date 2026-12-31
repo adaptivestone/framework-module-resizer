@@ -10,7 +10,7 @@ never published: its changes are part of this release.
   deleted them until the host drained them.
 - `worker.enabled` is removed, and the key is refused. The `ResizeWorker` command always runs.
 - `upload.verify` is `'decode'` by default, so a damaged file is refused at upload.
-- `upload.formats` has no `'svg'` by default. List it to accept SVG.
+- `upload.formats` has no `'svg'` by default. List it to accept SVG, also in `adoptOriginal()`.
 - `stale` on a profile, `serveStale` on a pipeline and the status `stale` of `read()` are removed. A
   preview is `ready`, `missing` or `unavailable`.
 - `formatPictureUrls()` and the `PictureUrls` type are removed. Build your response from `read()`.
@@ -107,9 +107,10 @@ never published: its changes are part of this release.
 - A stopping SQS worker gives back the task that its last long poll brings. Before, that task waited
   for a whole lease.
 - Rendering and queues keep working when the host's logger throws.
-- `uploadOriginal()` refuses markup and gzip unread when SVG is not accepted. Before, it measured
-  every file first, and a hostile SVG of a few KB could block the process for minutes. A web page or
-  an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not `RESIZE_ORIGINAL_INVALID`.
+- `uploadOriginal()` and `adoptOriginal()` refuse markup and gzip unread when SVG is not accepted.
+  Before, they measured every file first, and a hostile SVG of a few KB could block the process for
+  minutes. A web page or an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not
+  `RESIZE_ORIGINAL_INVALID`.
 - `invalidate()`, `revoke()` and `drainCleanup()` refuse a `mediaId` that is not a non-empty string.
   Before, MongoDB read an object such as `{ $ne: null }` as a query, and another document lost its
   previews.

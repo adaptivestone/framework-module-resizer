@@ -268,9 +268,10 @@ waits for them, so keep them short.
   keep replacing each other's previews. Deploy the worker before the API requests a new pipeline.
 - Save the whole `original`, including `sourceRevision`, each time it is replaced. Upload to a new
   object, never over the old one.
-- Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`. List it only when you
-  trust the people who upload: to measure a hostile SVG can block the process for minutes. SVG
-  originals must be private, and the module does not clean their markup.
+- Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`, also by
+  `adoptOriginal()`. List it only when you trust the people whose files you take: to measure a hostile
+  SVG can block the process for minutes. SVG originals must be private, and the module does not clean
+  their markup.
 - Build a `storageRef` only from your own records, never from client input. It could publish
   previews of another user's file.
 - Never adopt a preview's own file as an original. Copy it to a new key first.

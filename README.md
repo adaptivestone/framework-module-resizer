@@ -202,7 +202,7 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
 
-**SVG** is accepted only when `upload.formats` lists `'svg'`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. Accept SVG only from people you trust, also in `adoptOriginal()`: your process measures it, and a hostile file of a few KB can block the process for minutes.
+**SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. List `'svg'` only when you trust the people whose files you take: your process measures each SVG, and a hostile file of a few KB can block the process for minutes.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -222,7 +222,7 @@ if (!hasOriginal(file)) {
 - `storageRef` is `{ bucket, key }` for S3 and `{ path, visibility }` for local storage. Build it from your own records, never from client input: a client could name another user's file, and the module would publish previews of it.
 - It downloads the object, decodes the first frame (an SVG is only measured) and returns the `original`. It writes and queues nothing.
 - Every call returns a new `sourceRevision`. Save the result once: a new revision makes all previews again.
-- The size limit is `maxBytes`, by default `limits.sourceBytes`. `upload.maxBytes` and `upload.formats` do not apply.
+- The size limit is `maxBytes`, by default `limits.sourceBytes`. `upload.maxBytes` and `upload.formats` do not apply, except that an SVG needs `'svg'` in `upload.formats`.
 - It needs about the size of the object in memory with local storage, and 2.3 to 3.3 times its size with S3. Adopt large objects a few at a time.
 - The download has no time limit. For S3 pass your own `S3Client` with `requestHandler: { socketTimeout: 5000 }`.
 - Never adopt a preview's own file. Copy it to a new key first.

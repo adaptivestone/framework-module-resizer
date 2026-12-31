@@ -168,12 +168,23 @@ async function verifyDecodes(
   }
 }
 
-/** Upload, adoption and rendering check a single frame. The render plan caps the decoded stack. */
+/**
+ * Upload, adoption and rendering check a single frame. The render plan caps the decoded stack. What
+ * could be an SVG is refused unread unless SVG is accepted: a hostile one of a few KB can keep
+ * librsvg busy for minutes, on a thread that this whole process shares, and no timeout stops it.
+ */
 async function measureOriginal(
   body: Buffer,
   config: ResizeConfig,
   verb: Verb,
+  accept?: readonly OriginalFormat[],
 ): Promise<MeasuredOriginal> {
+  if (!(accept ?? config.upload.formats).includes('svg') && maybeSvg(body)) {
+    throw new ResizeOriginalError(
+      `resize ${verb}: format svg is not in ${accept ? 'accept' : 'upload'}.formats, so markup and gzip are refused unread`,
+      { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
+    );
+  }
   let info: SourceInfo;
   try {
     info = await decoder.inspect(body, config.limits);
@@ -353,18 +364,12 @@ export class Uploader {
         { code: 'RESIZE_ORIGINAL_TOO_LARGE' },
       );
     }
-    // Before the bytes are measured: a hostile SVG of a few KB can keep librsvg busy for minutes, on
-    // a thread that this whole process shares, and no timeout stops it.
-    const [list, formats] = accept.formats
-      ? ['accept.formats', accept.formats]
-      : ['upload.formats', config.upload.formats];
-    if (!formats.includes('svg') && maybeSvg(body)) {
-      throw new ResizeOriginalError(
-        `resize uploadOriginal: format svg is not in ${list}, so markup and gzip are refused unread`,
-        { code: 'RESIZE_ORIGINAL_FORMAT_DISABLED' },
-      );
-    }
-    const measured = await measureOriginal(body, config, 'uploadOriginal');
+    const measured = await measureOriginal(
+      body,
+      config,
+      'uploadOriginal',
+      accept.formats,
+    );
     if (!config.upload.formats.includes(measured.format)) {
       throw new ResizeOriginalError(
         `resize uploadOriginal: format ${measured.format} is disabled by upload.formats`,
@@ -436,12 +441,12 @@ export class Uploader {
 
   /**
    * Measure and decode an object already in storage, and return the `Original` an upload of it would
-   * return. It stores nothing. `upload.maxBytes` and `upload.formats` are not applied: they are the
-   * policy for what clients send, and this object is already held. What a worker could never render
-   * is refused, which is why the decode always runs. Everything from here on uses the ref's JSON
-   * form, which is what a save stores: an `undefined` value in the given ref would otherwise be
-   * stored as null by a bare `$set`, which the shipped drivers refuse for good, and the driver now
-   * refuses what it would refuse on every delivery.
+   * return. It stores nothing. `upload.maxBytes` and `upload.formats` are the policy for what clients
+   * send, and this object is already held: only the rule for SVG is applied. What a worker could
+   * never render is refused, which is why the decode always runs. Everything from here on uses the
+   * ref's JSON form, which is what a save stores: an `undefined` value in the given ref would
+   * otherwise be stored as null by a bare `$set`, which the shipped drivers refuse for good, and the
+   * driver now refuses what it would refuse on every delivery.
    */
   async adopt(opts: AdoptOriginalOpts): Promise<Required<Original>> {
     const given = opts?.storageRef;
