@@ -326,3 +326,17 @@ test('Mongo: demand that joins a task gets every attempt, also when the worker d
   assert.equal(next.previews.length, 2);
   assert.equal(next.attempts, 1);
 });
+
+test('Mongo: a task given back after new demand joined it has no attempt spent', async () => {
+  const id = new mongoose.Types.ObjectId().toString();
+  await queue.add(request(100, id));
+  const held = await queue.claim('default', 60000);
+  assert.ok(held);
+  await queue.add(request(200, id));
+  assert.equal(await queue.release(held), true);
+  const next = await queue.claim('default', 60000);
+  assert.ok(next);
+  assert.equal(next.previews.length, 2);
+  assert.equal(next.attempts, 1);
+  assert.equal(await queue.release(held), false);
+});

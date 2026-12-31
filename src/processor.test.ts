@@ -693,6 +693,58 @@ test('an inline call does not render again when no other writer explains the ref
   assert.equal(files.size - stored, 3);
 });
 
+test('an entry without a preview says why, and whether to try again', async () => {
+  const refusal = { status: 'superseded' as 'superseded' | 'gone' };
+  const { images, doc } = await profileWorld({
+    body,
+    wrapMedia: (store) => ({
+      ...store,
+      commit: async () => ({ ...refusal, stored: [], removed: [] }),
+    }),
+  });
+  const entry = async (mediaId: string) => {
+    const call = images.ensure(mediaId, 'preview', { mode: 'inline' });
+    const [{ profile, format, ...rest }] = (await call).results;
+    assert.deepEqual([profile, format], ['preview', 'webp']);
+    return rest;
+  };
+  const status = 'superseded';
+  const retryable = false;
+  assert.deepEqual(await entry('m'), { status, reason: status, retryable });
+  refusal.status = 'gone';
+  assert.deepEqual(await entry('m'), { status, reason: 'gone', retryable });
+  assert.deepEqual(await entry('no'), { status, reason: 'gone', retryable });
+  doc.original = undefined;
+  assert.deepEqual(await entry('m'), {
+    status: 'failed',
+    reason: 'RESIZE_NO_ORIGINAL',
+    retryable,
+  });
+});
+
+test('ensure refuses a missing media id, an unknown mode, and a store that returns another media', async () => {
+  const { images } = await profileWorld({
+    body,
+    wrapMedia: (store) => ({ ...store, loadMedia: () => store.loadMedia('m') }),
+  });
+  const refused = (message: string) => ({
+    code: 'RESIZE_SETUP',
+    message,
+    retryable: false,
+  });
+  const usage = 'resize ensure needs a media id and mode inline or queue';
+  for (const [mediaId, mode, message] of [
+    ['', 'inline', usage],
+    ['m', 'later', usage],
+    ['other', 'inline', 'resize: store returned another media id'],
+  ]) {
+    await assert.rejects(
+      images.ensure(mediaId, 'preview', { mode: mode as 'inline' }),
+      refused(message),
+    );
+  }
+});
+
 test('an inline call logs why it could not load the media again after a refusal', async () => {
   const down = new Error('the primary is down');
   const logged: unknown[] = [];

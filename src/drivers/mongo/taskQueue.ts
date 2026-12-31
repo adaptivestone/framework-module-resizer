@@ -561,12 +561,13 @@ export class MongoTaskQueue extends TaskQueue {
     );
   }
 
-  // Due at once, and the claim's attempt taken back. The task keeps the gate and its times.
+  // Due at once, and the claim's attempt taken back, unless new demand set the count to 0 since. The
+  // task keeps the gate and its times.
   async release(
     task: ClaimedTask,
     opts?: QueueOperationOptions,
   ): Promise<boolean> {
-    return this.#fenced(
+    const released = await this.#fenced(
       task,
       {
         $set: {
@@ -578,7 +579,9 @@ export class MongoTaskQueue extends TaskQueue {
         $inc: { attempts: -1 },
       },
       opts,
+      this.#claimedDemand(task),
     );
+    return released || this.#continueDemand(task, opts);
   }
 
   // The lease token and status are the fence: an expired-but-unclaimed lease may still finish

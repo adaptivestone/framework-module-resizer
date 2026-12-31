@@ -386,7 +386,15 @@ test('generation recovery never schedules a different original or loses the host
   const old = { ...file };
   file.original = await images.uploadOriginal({ body });
   const stale = await images.readAndQueue(old, 'article');
-  assert.equal(stale.results[0].status, 'superseded');
+  assert.deepEqual(stale.issues, [
+    {
+      profile: 'article',
+      format: 'webp',
+      status: 'superseded',
+      reason: 'superseded',
+      retryable: false,
+    },
+  ]);
   media.loadMedia = async () => {
     throw new Error('unavailable');
   };
