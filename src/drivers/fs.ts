@@ -35,11 +35,16 @@ interface LocalFsStorageRef {
   namespace?: string;
 }
 
+/** True when `path` is `root` itself or below it. Both are absolute. */
+function isWithin(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function resolveInsideRoot(rootDir: string, path: string): string {
   const root = resolve(rootDir);
   const abs = resolve(root, path);
-  const rel = relative(root, abs);
-  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (abs === root || !isWithin(root, abs)) {
     throw new ResizeSecurityError('resize fs: path escapes rootDir', {
       code: 'RESIZE_FS_PATH_TRAVERSAL',
     });
@@ -54,8 +59,7 @@ async function assertRealPathInsideRoot(
 ): Promise<void> {
   const root = await realpath(rootDir);
   const target = await realpath(path);
-  const rel = relative(root, target);
-  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (!isWithin(root, target)) {
     throw new ResizeSecurityError('resize fs: resolved path escapes rootDir', {
       code: 'RESIZE_FS_PATH_TRAVERSAL',
     });
@@ -107,13 +111,7 @@ export class LocalFsStorage extends ResizeStorage {
     this.#privateRootDir = resolve(
       opts.privateRootDir ?? `${this.#rootDir}-private`,
     );
-    const privateRelativePath = relative(this.#rootDir, this.#privateRootDir);
-    if (
-      !privateRelativePath ||
-      (privateRelativePath !== '..' &&
-        !privateRelativePath.startsWith(`..${sep}`) &&
-        !isAbsolute(privateRelativePath))
-    ) {
+    if (isWithin(this.#rootDir, this.#privateRootDir)) {
       throw new ResizeSecurityError(
         'resize fs: privateRootDir must be outside the public rootDir',
         { code: 'RESIZE_FS_PRIVATE_ROOT_PUBLIC' },
@@ -274,6 +272,13 @@ export class LocalFsStorage extends ResizeStorage {
     const root =
       visibility === 'private' ? this.#privateRootDir : this.#rootDir;
     const abs = resolveInsideRoot(root, path);
+    // The public folder may be inside the private one, and the path could lead into it.
+    if (visibility === 'private' && isWithin(this.#rootDir, abs)) {
+      throw new ResizeSecurityError(
+        `resize fs: the private file ${path} would be inside the public rootDir`,
+        { code: 'RESIZE_FS_PRIVATE_ROOT_PUBLIC' },
+      );
+    }
     await mkdir(root, { recursive: true });
     let parent = resolve(root);
     for (const segment of path.split('/').slice(0, -1)) {

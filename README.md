@@ -498,7 +498,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_ERROR` | `true` | A `ResizeError` without its own code, from your code or a custom driver → read the message |
 | `RESIZE_FS_HINT_CONFLICT` | `false` | `LocalFsStorage.upload()` got `namespace` and `parentRef` → pass one |
 | `RESIZE_FS_PATH_TRAVERSAL` | `false` | A local path leaves the storage directory → fix the `storageRef` |
-| `RESIZE_FS_PRIVATE_ROOT_PUBLIC` | — | `privateRootDir` is `rootDir` or inside it, so originals would be public → move it out |
+| `RESIZE_FS_PRIVATE_ROOT_PUBLIC` | — | `privateRootDir`, or the path of a private file, is inside `rootDir`, so originals would be public → put the two folders side by side |
 | `RESIZE_FS_PRIVATE_URL` | `false` | `publicUrl()` got a private ref → pass a preview's ref |
 | `RESIZE_FS_REF_INVALID` | `false` | A local `storageRef` is not `{ path, visibility }` → fix the ref |
 | `RESIZE_FS_VISIBILITY_INVALID` | `false` | `visibility` is not `'public'` or `'private'` → pass one of them |

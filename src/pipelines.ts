@@ -1,14 +1,30 @@
 // Named pipeline definitions are immutable snapshots shared by the reader and renderer.
 import type { Pipeline } from './contracts/pipeline.ts';
 import { ResizeConfigError } from './errors.ts';
+import { isRecord } from './helpers/checks.ts';
 
 const EMPTY_PIPELINE: Pipeline = Object.freeze({});
 const PIPELINE_FIELDS = new Set(['version', 'steps', 'beforeSteps']);
+
+function isPlainObject(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
 
 export class PipelineRegistry {
   readonly #pipelines = new Map<string, Pipeline>();
 
   constructor(pipelines: Record<string, Pipeline> = {}) {
+    // A Map or a class with getters has no entries: its steps would be left out in silence.
+    if (!isPlainObject(pipelines)) {
+      throw new ResizeConfigError(
+        'resize: `pipelines` must be a plain object, with a pipeline under each name',
+        { code: 'RESIZE_CONFIG_INVALID' },
+      );
+    }
     for (const [name, pipeline] of Object.entries(pipelines)) {
       const invalid = (message: string): never => {
         throw new ResizeConfigError(`resize: pipeline '${name}': ${message}`, {
@@ -29,8 +45,7 @@ export class PipelineRegistry {
       }
       // Class instances can carry state used by their getters. Plain objects have no
       // such state, so unknown keys there are usually misspelled pipeline options.
-      const prototype = Object.getPrototypeOf(pipeline);
-      if (prototype === Object.prototype || prototype === null) {
+      if (isPlainObject(pipeline)) {
         for (const key of Object.getOwnPropertyNames(pipeline)) {
           if (!PIPELINE_FIELDS.has(key)) {
             invalid(`unknown option '${key}'`);

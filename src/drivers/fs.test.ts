@@ -3,6 +3,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -198,6 +199,34 @@ describe('LocalFsStorage', () => {
           err.code === 'RESIZE_FS_PRIVATE_ROOT_PUBLIC',
       );
     }
+  });
+
+  test('a private file never lands in a public root that is inside the private one', async (t) => {
+    const dir = await fresh();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const args = uploadArgs('originals/a.jpg', 'private');
+    const within = (folder: string) =>
+      new LocalFsStorage({
+        rootDir: join(dir, folder),
+        privateRootDir: dir,
+        publicBaseUrl: '/media',
+      });
+    for (const [folder, namespace] of [
+      ['originals', undefined],
+      ['media', 'media'],
+      ['media', 'media/users'],
+    ] as const) {
+      await assert.rejects(
+        within(folder).upload({ ...args, namespace }),
+        (err) =>
+          err instanceof ResizeSecurityError &&
+          err.code === 'RESIZE_FS_PRIVATE_ROOT_PUBLIC',
+        folder,
+      );
+    }
+    assert.deepEqual(await readdir(dir), []);
+    const ref = await within('media').upload(args);
+    assert.deepEqual(await within('media').download(ref), args.body);
   });
 
   test('allows an explicit sibling private root sharing the public name prefix', async (t) => {

@@ -32,6 +32,32 @@ test("has() is true for 'default' and seeded names only", () => {
   assert.equal(new PipelineRegistry().has('default'), true);
 });
 
+// Object.entries() sees nothing of these, so the previews would be made without the steps.
+test('pipelines that are not a plain object are refused, never ignored', () => {
+  const blur: Pipeline = { beforeSteps: [(r: Raster) => r] };
+  class Pipelines {
+    get default() {
+      return blur;
+    }
+  }
+  for (const given of [
+    new Map([['default', blur]]),
+    new Pipelines(),
+    [blur],
+    null,
+  ]) {
+    assert.throws(
+      () => new PipelineRegistry(given as never),
+      (err) =>
+        err instanceof ResizeConfigError &&
+        err.code === 'RESIZE_CONFIG_INVALID' &&
+        /plain object/.test(err.message),
+    );
+  }
+  const bare = Object.assign(Object.create(null), { photo: blur });
+  assert.deepEqual(new PipelineRegistry(bare).get('photo'), blur);
+});
+
 test('pipeline arrays and versions remain snapshots after host definitions change', () => {
   const first = (r: Raster) => r;
   const definition: Pipeline = {

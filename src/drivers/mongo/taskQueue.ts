@@ -687,10 +687,11 @@ const RUNNABLE = {
 };
 
 /**
- * `row`, a runnable task just read from the primary, once its demand can no longer roll back on a
- * failover; null when it has ended meanwhile. A majority read shows that at no cost for a row that
- * is not brand new. It trails the primary, so on its own it would show a finished task as active.
- * Otherwise a write that changes nothing waits until the row's earlier writes are on a majority.
+ * The demand of `row`, a runnable task just read from the primary, that can no longer roll back on a
+ * failover; null when the task has ended meanwhile. A majority read shows it at no cost for a row
+ * that is not brand new. It trails the primary, so on its own it would show a finished task as
+ * active. Otherwise a write that changes nothing waits until the row's earlier writes are on a
+ * majority.
  */
 async function confirmRunnable(
   model: TaskModel,
@@ -701,7 +702,7 @@ async function confirmRunnable(
   try {
     const held = await model.findOne(
       { _id: row._id, demandVersion: row.demandVersion, ...RUNNABLE },
-      { _id: 1 },
+      { _id: 1, previews: 1 },
       {
         readPreference: 'primary',
         readConcern: { level: 'majority' },
@@ -709,7 +710,7 @@ async function confirmRunnable(
       },
     );
     if (held) {
-      return row;
+      return held;
     }
   } catch {
     // A server can refuse majority reads (enableMajorityReadConcern: false). The write decides, and

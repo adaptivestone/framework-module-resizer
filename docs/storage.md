@@ -28,6 +28,7 @@ Use `minimize: false`, or Mongoose removes empty objects. `verify()` checks the 
 | `delete(ref)` | Optional. Delete the object. An object that is already gone is a success |
 | `verify()` | Optional. Throw when the storage cannot work, for example when a package is missing. `resizer.verify()` runs it |
 
+- `download()` rejects when it did not get the whole object. The module cannot always tell: a GIF that is cut off can still be decoded, with fewer frames.
 - `download()` of a missing object rejects with `ResizeStorageError`, code `RESIZE_STORAGE_NOT_FOUND`.
 - `download()` of an object over `maxBytes` rejects with `ResizeMediaError`, code `RESIZE_SOURCE_TOO_LARGE` and `retryable: false`, if you can know the size before you read it.
 - Refuse a ref outside your own bucket or directory with a `ResizeSecurityError`. `adoptOriginal()` passes refs that the host built.

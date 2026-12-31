@@ -1465,6 +1465,30 @@ describe('MongoTaskQueue.add', () => {
     }
   });
 
+  // After a failover another merge can reuse the version of the one that was rolled back.
+  test('a duplicate is answered with the payload on a majority, not with what the primary showed', async () => {
+    const taskId = new mongoose.Types.ObjectId();
+    const row = (previews: MissingPreview[]) => ({
+      _id: taskId,
+      status: 'pending',
+      demandVersion: 1,
+      previews,
+    });
+    const kept = [queueVariant('large', 'webp')];
+    configureQueue(() => ({
+      findOne: async (
+        _filter: object,
+        _projection: unknown,
+        options: { readConcern?: unknown },
+      ) => row(options.readConcern ? kept : request().previews),
+    }));
+    assert.deepEqual(await tasks.add(request()), {
+      status: 'in-flight',
+      taskId: String(taskId),
+      previews: kept,
+    });
+  });
+
   test('the gate read asks the primary', async () => {
     const findOneCalls: { filter: object; options: unknown }[] = [];
     configureQueue(() => ({

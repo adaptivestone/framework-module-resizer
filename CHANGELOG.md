@@ -63,7 +63,8 @@ never published: its changes are part of this release.
 - The type `QueueTimingOptions` requires `operationTimeoutMs` and `enqueueTimeoutMs`. The options
   take a `Partial` of it, as before.
 - `verify()` refuses a custom preview schema whose `actualWidth` or `actualHeight` is not a number.
-- An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction.
+- An unknown key in a plain pipeline object, such as `beforeStep`, fails at construction. So does a
+  `pipelines` option that is not a plain object: before, a `Map` was ignored without a word.
 
 **Features**
 
@@ -96,6 +97,8 @@ never published: its changes are part of this release.
 - A task that also names a retired profile or format saves its other previews before it fails.
 - MongoDB confirms a queued task on a majority. A task that has just finished is never reported as
   in flight.
+- `LocalFsStorage` refuses to write a private file into `rootDir` when that folder is inside
+  `privateRootDir`.
 - The media is always read from the MongoDB primary. Before, with `secondaryPreferred`, a `revoke`
   could delete nothing.
 - `revoke` for one pipeline leaves the files of the other pipelines alone.
