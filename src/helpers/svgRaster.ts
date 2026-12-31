@@ -167,9 +167,10 @@ function runChild(
       if (killedFor === undefined) {
         killedFor = reason;
         child.kill('SIGKILL');
-        // 'close' waits for these, and a process that a host preload started can hold them open.
-        child.stderr?.destroy();
-        pipe?.destroy();
+        // 'close' waits for the pipes, and a process that a host preload started can hold them open.
+        for (const stream of child.stdio ?? []) {
+          stream?.destroy();
+        }
       }
     };
     const timer = setTimeout(() => kill('timeout'), timeoutMs);
