@@ -127,6 +127,10 @@ of a Resizer that it does not serve. The task fails there, and can end up dead.
 - A pipeline or an S3 option given by a class getter is now read. If that adds a pipeline `version`,
   its previews are made again.
 
+**Optional.** If your media collection has documents from before the module, store the empty fields on
+them once, with the migration in step 4 of the [Quick start](./README.md#quick-start). A late
+`save()` of such a document can erase its first previews.
+
 **Optional.** `read()`, `url()` and `resizer.storage` need no `await resizer.ready()` before them any
 more. Keep `await resizer.verify()` at boot.
 
@@ -246,7 +250,8 @@ Before `npm i`:
 1. Decide who deletes files. 0.5 deletes a replaced file at once, 0.6 to 0.8 keep it until
    `drainCleanup()`, and from 0.9.0 cleanup is off. If it is on, S3 needs `s3:DeleteObject` on
    `bucketPublic`. Set `cleanup: false`, and never call `deleteMedia()`, when documents share preview
-   files, or when another database (a staging copy, for example) names the same files.
+   files, or when another database (a staging copy, for example) names the same files. The same goes
+   for `revoke()`.
 2. A custom storage may have `delete(ref)` only if every upload gets a new ref. It must resolve when
    the object is already gone.
 

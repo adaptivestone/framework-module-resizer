@@ -18,6 +18,7 @@ How a preview gets its size, and what it costs in memory.
 ## SVG
 
 - An SVG is drawn in a separate process, at its own size or larger. Profiles that enlarge it use a second, larger drawing.
+- That process is stopped after `limits.processingTimeoutSeconds`. The size of the SVG is measured before, in your own process, and nothing stops that: accept SVG only from people you trust.
 - Sizes in `mm`, `in` and `pt` count at 72 dpi.
 - An SVG without a `viewBox` and without a full size cannot be enlarged: the drawing stays small in a corner. Add a `viewBox`.
 

@@ -70,6 +70,14 @@ import { resizeMediaSchemaFragment } from '@adaptivestone/framework-module-resiz
 // static get modelSchema() { return { ...ownFields, ...resizeMediaSchemaFragment } as const; }
 ```
 
+If the collection already has documents, store the empty fields once, in a migration. Mongoose adds them to an old document only in memory, and a later `save()` of that copy would write them over new previews:
+
+```ts
+for (const [field, value] of Object.entries({ previews: [], resizeCleanup: [], resizeGenerations: {} })) {
+  await File.updateMany({ [field]: { $exists: false } }, { $set: { [field]: value } }, { timestamps: false });
+}
+```
+
 **5. Check the setup at boot,** after `Server.init()`:
 
 ```ts
@@ -175,7 +183,7 @@ const files = await File.find().select(['title', ...resizeMediaPaths]);
 
 The last three have `reason` (an [error code](#error-codes) or a short word) and `retryable`. One failed preview does not throw. A wrong setup or an unknown name does.
 
-The module writes to the database, not to your object: reload the document after `ensure()`.
+The module writes to the database, not to your object: reload the document after `ensure()`. In a transaction call `ensure()` after the commit, or it reads the old original.
 
 **To replace an image** without a gap, such as an avatar: save the new original on a new document, wait until every row of `read()` for it is `ready`, then switch the user to it.
 
@@ -194,7 +202,7 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **Input formats** are those that the installed Sharp reads and `upload.formats` lists. Convert other files, such as HEIC photos or PDF pages, before the upload.
 
-**SVG** is accepted only when `upload.formats` lists `'svg'`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused.
+**SVG** is accepted only when `upload.formats` lists `'svg'`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. Accept SVG only from people you trust, also in `adoptOriginal()`: your process measures it, and a hostile file of a few KB can block the process for minutes.
 
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
@@ -212,7 +220,7 @@ if (!hasOriginal(file)) {
 ```
 
 - `storageRef` is `{ bucket, key }` for S3 and `{ path, visibility }` for local storage. Build it from your own records, never from client input: a client could name another user's file, and the module would publish previews of it.
-- It downloads the object, decodes the first frame and returns the `original`. It writes and queues nothing.
+- It downloads the object, decodes the first frame (an SVG is only measured) and returns the `original`. It writes and queues nothing.
 - Every call returns a new `sourceRevision`. Save the result once: a new revision makes all previews again.
 - The size limit is `maxBytes`, by default `limits.sourceBytes`. `upload.maxBytes` and `upload.formats` do not apply.
 - It needs about the size of the object in memory with local storage, and 2.3 to 3.3 times its size with S3. Adopt large objects a few at a time.
@@ -308,7 +316,7 @@ Call `mongoParts()` once per process. For inline work only, pass `media: new Mon
 | Option | Default | Meaning |
 |---|---|---|
 | `profiles` | | See [Profiles](#profiles) |
-| `name` | `'default'` | One per Resizer; elsewhere call `getResizer(name)`. Stored with every preview: do not change it later |
+| `name` | `'default'` | One per Resizer. Stored with every preview: do not change it later. `getResizer(name)` returns a `FrameworkResizer`, or a `new Resizer({ register: true })` |
 | `pipelines` | `{ default: {} }` | See **Pipelines** in the [Config reference](#config-reference) |
 | `hooks` | | See [Hooks](#hooks) |
 | `storage`, `media`, `locks` | from the config | Your own [drivers](#drivers). `storage` can be a function that builds it on first use: `storage: () => new S3Storage({ … })` |
@@ -409,6 +417,8 @@ export const pipelines = { listing: { version: '1', steps: [watermark] } };
 | `coordination` | See [Coordination](#coordination) |
 
 `src/config/resize.<NODE_ENV>.ts` overrides it per environment. Write only the changed keys, with `satisfies Partial<FrameworkResizeConfig>`, or `PartialFrameworkResizeConfig` when you leave out nested keys.
+
+The framework skips `resize.test.ts`, as every `*.test.ts` file: in tests set the storage of `resize.ts` with environment variables.
 
 The two files are merged key by key. So a file that changes `storage.driver` to `'s3'` keeps the local `publicBaseUrl`: set `publicBaseUrl` there too, or previews get the local URL.
 
@@ -516,7 +526,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_ORIGINAL_DAMAGED` | `false` | The image is cut or corrupt → ask for the file again |
 | `RESIZE_ORIGINAL_DOWNLOAD_FAILED` | `true` | `adoptOriginal()` could not download the object → read `cause`, then retry |
 | `RESIZE_ORIGINAL_EMPTY` | `false` | The file has no bytes → refuse it |
-| `RESIZE_ORIGINAL_FORMAT_DISABLED` | `false` | The format is not in `upload.formats` or `accept.formats` → allow it, or refuse the file |
+| `RESIZE_ORIGINAL_FORMAT_DISABLED` | `false` | The format is not in `upload.formats` or `accept.formats` → allow it, or refuse the file. Without `'svg'` in the list, any markup or gzip file gets this code |
 | `RESIZE_ORIGINAL_FORMAT_UNSUPPORTED` | `false` | Sharp does not read this format → refuse the file, or convert it before the upload |
 | `RESIZE_ORIGINAL_INSPECT_FAILED` | `true` | The file could not be read, and it is not clear that it is damaged (a timeout, for example) → retry once, then refuse it |
 | `RESIZE_ORIGINAL_INVALID` | `false` | The file is not a valid image → refuse it |
@@ -546,7 +556,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_S3_REF_INVALID` | `false` | An S3 `storageRef` is not `{ bucket, key }` → fix the ref |
 | `RESIZE_S3_VISIBILITY_INVALID` | `false` | `visibility` is not `'public'` or `'private'` → pass one of them |
 | `RESIZE_SECURITY` | `false` | A `ResizeSecurityError` without its own code → read the message |
-| `RESIZE_SETUP` | `true` | A `ResizeSetupError` without its own code, such as `ensure()` without an id → read the message |
+| `RESIZE_SETUP` | `true` | A `ResizeSetupError` without its own code → read the message. For a wrong argument, such as a missing media id, it is `false` |
 | `RESIZE_SIZE_INVALID` | `false` | An unknown profile name, or a task whose profile has other settings in this worker → fix the name, or deploy the same profiles everywhere |
 | `RESIZE_SOURCE_DAMAGED` | `false` | The stored original is cut or corrupt → replace it |
 | `RESIZE_SOURCE_DECODE_FAILED` | `true` | The original could not be decoded, and it is not clear that it is damaged → read `cause`; replace the original if it keeps failing |
@@ -570,7 +580,7 @@ Every error extends `ResizeError` and has `code`, `retryable` and often `cause`.
 | `RESIZE_TASK_MAX_ATTEMPTS` | `false` | The worker crashed or was killed on every attempt → check its memory and logs |
 | `RESIZE_TASK_TIMEOUT` | `true` | A task ran longer than `taskTimeoutMs` → raise it, or make slow steps faster |
 | `RESIZE_UPLOAD_ACCEPT_INVALID` | `false` | `accept` has an unknown key, or allows more than the config → only narrow the `upload` settings |
-| `RESIZE_WORKER_INCOMPLETE` | `true` | Some previews of a task failed; the others are stored → read `cause` |
+| `RESIZE_WORKER_INCOMPLETE` | `true` | Some previews of a task failed; the others are stored → read `cause`. When no retry can help, it is `false` |
 
 ### Symptoms without a code
 
@@ -612,7 +622,9 @@ The contracts are abstract classes in `…/drivers.js`. Extend one, or pass any 
 | `publicBaseUrl` | required | URL prefix: `'/media'`, or `''` for the site root |
 | `privateRootDir` | `rootDir` + `-private` | Private originals. Never inside `rootDir` |
 
-A file never changes after it is written, so serve it with a long cache time. The driver follows no symlinks and has no `signedUrl()`. In development the framework's own server can serve the files:
+Keep the two folders side by side, neither inside the other. The module compares only their paths: it does not see a symlink between them, or a name that differs only in case on a disk that ignores case.
+
+A file never changes after it is written, so serve it with a long cache time. The driver refuses a path that a symlink takes out of its folder, and has no `signedUrl()`. In development the framework's own server can serve the files:
 
 ```ts
 // src/bootHttp.ts, passed as new Server({ folders, bootHttp })
@@ -724,7 +736,7 @@ for (const { id } of due) {
 }
 ```
 
-With `cleanupRetentionMs: 0` the files are deleted right after the write.
+With `cleanupRetentionMs: 0` the files that a new preview replaces are deleted right after the write. Those of `invalidate()` still wait for `drainCleanup()`: call `revoke()` to delete them at once.
 
 Keep `cleanup: false`, and call neither `deleteMedia()` nor `revoke()`, when two documents or two databases can name the same preview file, such as a staging copy of the production database.
 

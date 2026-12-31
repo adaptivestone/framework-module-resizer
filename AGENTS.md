@@ -72,7 +72,8 @@ Readers get only stored previews, never the original.
      reads `publicBaseUrl` from `RESIZE_PUBLIC_BASE_URL`: set it in every deployed environment.
    - Changes for one environment go in `resize.<NODE_ENV>.ts`, with
      `satisfies PartialFrameworkResizeConfig`. The framework merges the two files key by key: a file
-     that changes `storage` to `s3` must set `publicBaseUrl` too, or it keeps the local one.
+     that changes `storage` to `s3` must set `publicBaseUrl` too, or it keeps the local one. It skips
+     `resize.test.ts`, as every `*.test.ts` file: tests use `resize.ts`.
    - An unknown image setting is refused at boot, but an unknown key in `storage` or `queues` is
      ignored. All keys are in the [Config reference](./README.md#config-reference).
 
@@ -85,6 +86,17 @@ Readers get only stored previews, never the original.
    ```
 
    Keep `minimize: false` on the schema. The framework's `BaseModel` already sets it.
+
+   If the collection already has documents, store the empty fields on them once, in the `up()` of a
+   migration (step 6 shows how to create one). Otherwise `save()` of a document that was loaded
+   earlier can write Mongoose's empty defaults over new previews:
+
+   ```ts
+   const File = this.app.getModel('File'); // your media model
+   for (const [field, value] of Object.entries({ previews: [], resizeCleanup: [], resizeGenerations: {} })) {
+     await File.updateMany({ [field]: { $exists: false } }, { $set: { [field]: value } }, { timestamps: false });
+   }
+   ```
 
 6. **Create the indexes of the database queue in a migration**, before the API and the worker start.
    The module never creates them, and the worker and `verify()` fail without the gate index. Create
@@ -256,13 +268,14 @@ waits for them, so keep them short.
   keep replacing each other's previews. Deploy the worker before the API requests a new pipeline.
 - Save the whole `original`, including `sourceRevision`, each time it is replaced. Upload to a new
   object, never over the old one.
-- Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`. SVG originals must be
-  private, and the module does not clean their markup.
+- Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`. List it only when you
+  trust the people who upload: to measure a hostile SVG can block the process for minutes. SVG
+  originals must be private, and the module does not clean their markup.
 - Build a `storageRef` only from your own records, never from client input. It could publish
   previews of another user's file.
 - Never adopt a preview's own file as an original. Copy it to a new key first.
-- Keep `cleanup` off, and never call `deleteMedia()`, when two documents or two databases (a staging
-  copy, for example) can name the same preview file.
+- Keep `cleanup` off, and never call `deleteMedia()` or `revoke()`, when two documents or two databases
+  (a staging copy, for example) can name the same preview file.
 - Call `deleteMedia()` after the document is gone, and outside a database transaction.
 - Put a watermark in `steps`, never in `beforeSteps`. Fit the logo on both sides, as above: Sharp
   refuses one that is larger than the preview.

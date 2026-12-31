@@ -107,6 +107,19 @@ never published: its changes are part of this release.
 - A stopping SQS worker gives back the task that its last long poll brings. Before, that task waited
   for a whole lease.
 - Rendering and queues keep working when the host's logger throws.
+- `uploadOriginal()` refuses markup and gzip unread when SVG is not accepted. Before, it measured
+  every file first, and a hostile SVG of a few KB could block the process for minutes. A web page or
+  an archive now gets `RESIZE_ORIGINAL_FORMAT_DISABLED`, not `RESIZE_ORIGINAL_INVALID`.
+- `invalidate()`, `revoke()` and `drainCleanup()` refuse a `mediaId` that is not a non-empty string.
+  Before, MongoDB read an object such as `{ $ne: null }` as a query, and another document lost its
+  previews.
+- `deleteMedia()` refuses an `originals` other than `'retain'` or `'delete'`. Before, it kept the
+  original without a word.
+- A task whose original was removed completes. Before it was dead, and the next original of that
+  document waited 10 minutes for its previews.
+- With the database queue, previews that join a waiting task get all its attempts.
+- The process that draws an SVG ends itself after its time limit, also when its worker was killed.
+- A hook set to `undefined` is ignored. Before, every event logged an error.
 
 # 0.8.1
 

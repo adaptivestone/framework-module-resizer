@@ -188,6 +188,6 @@ export class SqlMediaStore extends MediaStore {
 ## How deletion works
 
 - With `cleanup: true`, the write that removes rows also adds their files to `resizeCleanup`, so a crash loses nothing. When a write is refused (`superseded` or `gone`), the module deletes its own new files at once.
-- Before every delete `drainCleanup()` loads the document again and keeps a file that a preview or the original still names. A failed delete stays in the list. Two calls at the same time are safe.
+- `drainCleanup()` first loads the document again, and keeps every file that a preview or the original still names. A failed delete stays in the list. Two calls at the same time are safe.
 - With MongoDB, `notBefore` and the check use the clock of the database, unless you pass `now`.
 - `drainCleanup()` empties the list whether `cleanup` is on or off.
