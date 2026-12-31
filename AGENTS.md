@@ -270,6 +270,8 @@ waits for them, so keep them short.
   object, never over the old one.
 - Keep originals private. SVG is accepted only when `upload.formats` lists `'svg'`, also by
   `adoptOriginal()`. SVG originals must be private, and the module does not clean their markup.
+- Do not open an upload with Sharp before `uploadOriginal()` accepts it: a hostile SVG, under any
+  name, can crash the process. Or call `sharp.block({ operation: ['VipsForeignLoadSvg'] })` at start.
 - Build a `storageRef` only from your own records, never from client input. It could publish
   previews of another user's file.
 - Never adopt a preview's own file as an original. Copy it to a new key first.

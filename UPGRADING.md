@@ -52,7 +52,9 @@ sized in `mm`, `cm`, `in`, `pt` or `pc`, which 0.9.0 accepts.
    worker draws it. So the API needs what the worker needs: `--allow-child-process` under Node's
    permission model, and in a bundle `svgRasterChild.js` next to it. If you do not list `'svg'`,
    remove it from every `accept.formats`: a format that `upload.formats` does not list fails each
-   upload of that call, also of a JPEG, with `RESIZE_UPLOAD_ACCEPT_INVALID`.
+   upload of that call, also of a JPEG, with `RESIZE_UPLOAD_ACCEPT_INVALID`. If your own code opens
+   an upload with Sharp before the module does, a hostile SVG can still crash the process: see
+   [Stored originals](./README.md#stored-originals-svg-and-namespace).
 8. **Pass the media id as a string** to `invalidate()`, `revoke()` and `drainCleanup()`:
    `file.id`, not `file._id`. They now refuse an ObjectId, which TypeScript never allowed.
 

@@ -204,6 +204,8 @@ A refused file throws a `ResizeOriginalError`. With `retryable: false` the file 
 
 **SVG** is accepted only when `upload.formats` lists `'svg'`, also by `adoptOriginal()`. It is an input format only: its previews are normal raster images. An SVG can hold scripts, and the module does not clean it, so an SVG original must be private and a public upload is refused. The module measures and draws it in a process of its own, so a hostile file neither blocks nor crashes yours. That process can still use much memory, for up to `limits.processingTimeoutSeconds`.
 
+Your own Sharp calls have no such protection: `sharp(file).metadata()` of a hostile SVG can already crash the process, whatever name or MIME type the file has. So do not open an upload with Sharp before `uploadOriginal()` accepts it. Or switch SVG off in your own process at start, which does not affect the module: `sharp.block({ operation: ['VipsForeignLoadSvg'] })`.
+
 **To give a private original to an authorized user,** use `resizer.storage.signedUrl(original.storageRef, ttlSeconds)` with S3. With local storage, send the bytes of `resizer.storage.download(original.storageRef)` from your own route with `Content-Disposition: attachment`.
 
 ### `adoptOriginal()`
