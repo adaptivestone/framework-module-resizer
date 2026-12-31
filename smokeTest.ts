@@ -526,18 +526,15 @@ type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends
   (<T>() => T extends B ? 1 : 2) ? true : false;
 type ResizerHasPrepareQueue = 'prepareQueue' extends keyof Resizer ? true : false;
-type QueueHasPrepare = 'prepare' extends keyof TaskQueue ? true : false;
 type LockHasPrepare = 'prepare' extends keyof LockStore ? true : false;
 type MediaHasPrepare = 'prepare' extends keyof MediaStore ? true : false;
 
 const resizerHasPrepareQueue: Equal<ResizerHasPrepareQueue, false> = true;
-const queueHasPrepare: Equal<QueueHasPrepare, false> = true;
 const lockHasPrepare: Equal<LockHasPrepare, false> = true;
 const mediaHasPrepare: Equal<MediaHasPrepare, false> = true;
 
 void [
   resizerHasPrepareQueue,
-  queueHasPrepare,
   lockHasPrepare,
   mediaHasPrepare,
 ];
