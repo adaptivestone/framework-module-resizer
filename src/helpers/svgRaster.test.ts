@@ -51,6 +51,16 @@ function spawnSpy() {
   return mock.method(childProcess, 'spawn');
 }
 
+/** Starts a node process that runs `code` instead of the child script. */
+function childRuns(code: string) {
+  mock.method(
+    childProcess,
+    'spawn',
+    (command: string, _args: string[], spawnOptions: object) =>
+      realSpawn(command, ['--eval', code], spawnOptions),
+  );
+}
+
 afterEach(() => {
   mock.restoreAll();
 });
@@ -300,19 +310,28 @@ describe('measureSvg', () => {
   });
 
   test('an SVG that crashes the process is an error here', async () => {
-    mock.method(
-      childProcess,
-      'spawn',
-      (command: string, _args: string[], spawnOptions: object) =>
-        realSpawn(
-          command,
-          ['--eval', "process.kill(process.pid, 'SIGSEGV')"],
-          spawnOptions,
-        ),
-    );
+    childRuns("process.kill(process.pid, 'SIGSEGV')");
     await assert.rejects(measureSvg(redSvg, options), {
       code: 'RESIZE_SVG_RENDER_FAILED',
       message: /signal SIGSEGV/,
+    });
+  });
+
+  test('a process that ends before it has read the SVG is an error here', async () => {
+    childRuns('process.exit(1)');
+    // More than a pipe holds, so that the write meets the closed pipe.
+    const svg = Buffer.concat([redSvg, Buffer.alloc(4_000_000, ' ')]);
+    await assert.rejects(measureSvg(svg, options), {
+      code: 'RESIZE_SVG_RENDER_FAILED',
+      message: /exit code 1/,
+    });
+  });
+
+  test('a process that ends without an answer is an error here', async () => {
+    childRuns('process.exit(0)');
+    await assert.rejects(measureSvg(redSvg, options), {
+      code: 'RESIZE_SVG_RENDER_FAILED',
+      message: /no answer/,
     });
   });
 

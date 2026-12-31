@@ -8,10 +8,6 @@ import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ResizeMediaError, ResizeSetupError } from '../errors.ts';
 
-const PNG_SIGNATURE = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
-
 // How much of the child's stderr an error message carries (its end: the actual failure).
 const STDERR_TAIL = 2000;
 
@@ -64,18 +60,11 @@ export interface SvgRasterOptions extends SvgProcessOptions {
 }
 
 /** Render `svg` to a lossless PNG of the given size. */
-export async function rasterizeSvg(
+export function rasterizeSvg(
   svg: Buffer,
   { density = 72, ...options }: SvgRasterOptions,
 ): Promise<Buffer> {
-  const png = await inTurn(() => runChild(svg, { density, ...options }));
-  if (
-    png.length <= PNG_SIGNATURE.length ||
-    !png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
-  ) {
-    throw failed('the process produced no PNG');
-  }
-  return png;
+  return inTurn(() => runChild(svg, { density, ...options }));
 }
 
 export interface SvgSize {
@@ -171,7 +160,6 @@ function runChild(
     const answer: Buffer[] = [];
     let stderr = '';
     let killedFor: 'timeout' | 'abort' | undefined;
-    let settled = false;
 
     const kill = (reason: 'timeout' | 'abort') => {
       if (killedFor === undefined) {
@@ -183,17 +171,14 @@ function runChild(
     const onAbort = () => kill('abort');
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const settle = (error: Error | undefined, result?: Buffer) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
+    // A second call changes nothing.
+    const settle = (result: Buffer | Error) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      if (error) {
-        reject(error);
+      if (result instanceof Error) {
+        reject(result);
       } else {
-        resolve(result as Buffer);
+        resolve(result);
       }
     };
 
@@ -234,7 +219,8 @@ function runChild(
         settle(failed(`${status}: ${stderr.trim() || 'no error output'}`));
         return;
       }
-      settle(undefined, Buffer.concat(answer));
+      // Such as when a preload of the host ends the process.
+      settle(answer.length === 0 ? failed('no answer') : Buffer.concat(answer));
     });
 
     child.stdin?.end(svg);
